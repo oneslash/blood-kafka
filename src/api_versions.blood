@@ -64,6 +64,6 @@ priv fn read_api_range(mut r: std.bytes.Reader) -> ApiRange fails { Error } {
 /// Request body, v3 and v4.
 priv fn write_api_versions(mut w: std.bytes.Bytes) {
     write_bytes(mut w, "blood-kafka") // client software name
-    write_bytes(mut w, "0.2.1") // client software version
+    write_bytes(mut w, "0.3.0") // client software version
     write_no_tags(mut w)
 }

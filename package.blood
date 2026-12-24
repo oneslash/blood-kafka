@@ -1,7 +1,7 @@
 /// Kafka client in pure Blood.
 Package {
     name: "kafka"
-    version: "0.2.1"
+    version: "0.3.0"
     deps: [
         Dep { name: "lz4", source: .Blood }
         Dep { name: "snappy", source: .Blood }
