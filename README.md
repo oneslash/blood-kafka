@@ -26,7 +26,7 @@ You need Blood 0.0.22. Blood does not support repositories with SHA-256 commit I
 `blood pkg add` cannot download this one. Clone it into your project:
 
 ```sh
-git clone --branch v0.2.0 https://github.com/oneslash/blood-kafka
+git clone --branch v0.2.1 https://github.com/oneslash/blood-kafka
 ```
 
 Create `workspace.blood`:
