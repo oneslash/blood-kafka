@@ -199,10 +199,10 @@ fn Connection.offset_commit(mut c: Connection, group: str, partitions: [Partitio
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let version = common_version(c.apis, OFFSET_COMMIT, 8, 8)?
+    let version = common_version(c.apis, OFFSET_COMMIT, 8, 10)?
     let w = c.request(OFFSET_COMMIT, version)
-    write_offset_commit(mut w, group, partitions)
-    decode_offset_commit(c.round_trip(move w, 0)?)?
+    write_offset_commit(mut w, version, group, partitions)
+    decode_offset_commit(version, c.round_trip(move w, 0)?)?
 }
 
 /// Takes a connected socket and closes it if this fails.
