@@ -1,0 +1,94 @@
+/// The answers are from a real Kafka 4.4.0. Kafka 3.8.1 sends the same format.
+namespace kafka
+
+priv fn orders(offsets: [(i32, i64)]) -> Vec<PartitionOffset> {
+    let all: Vec<PartitionOffset> = []
+    for (partition, offset) in offsets { all.push(PartitionOffset { topic: "orders", partition, offset }) }
+    all
+}
+
+/// (partition, error code, offset)
+priv fn summary(results: [OffsetResult]) -> Vec<(i32, i16, i64)> {
+    let all: Vec<(i32, i16, i64)> = []
+    for r in results {
+        assert r.topic == "orders"
+        all.push((r.partition, r.error_code, r.offset))
+    }
+    all
+}
+
+priv fn decoded(api_key: i16, frame: [u8]) -> Result<Vec<(i32, i16, i64)>, Error> {
+    try {
+        let results = if api_key == LIST_OFFSETS {
+            decode_list_offsets(frame)?
+        } else if api_key == OFFSET_FETCH {
+            decode_offset_fetch(frame)?
+        } else {
+            decode_offset_commit(frame)?
+        }
+        .Ok(summary(results))
+    } catch { e => .Err(e) }
+}
+
+/// Every shorter frame and every longer frame is an error.
+priv fn assert_exact(api_key: i16, frame: [u8]) {
+    for n in 0..frame.len() { assert decoded(api_key, frame[0..n]) is .Err(_) }
+    let long = frame.to_vec()
+    long.push(0)
+    assert decoded(api_key, long) == .Err(.Malformed)
+}
+
+test "ListOffsets v6" {
+    let frame = b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x02\x07orders\x04\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00"
+    assert decoded(LIST_OFFSETS, frame) == .Ok([(0, 0, 0), (1, 0, 0), (2, 0, 3)])
+    assert_exact(LIST_OFFSETS, frame)
+
+    let w = std.bytes.Bytes.new()
+    write_list_offsets(mut w, orders([(0, -1), (2, -2)]))
+    assert w.view_of() == b"\xff\xff\xff\xff\x00\x02\x07orders\x03\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x02\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\x00\x00\x00"
+}
+
+test "OffsetFetch v8" {
+    // Partition 1 has no saved offset.
+    let frame = b"\x00\x00\x00\x08\x00\x00\x00\x00\x00\x02\x08billing\x02\x07orders\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\xff\xff\xff\xff\x01\x00\x00\x00\x00\x00\x00\x01\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x01\x2a\x05\xf2\x00\xff\xff\xff\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert decoded(OFFSET_FETCH, frame) == .Ok([(0, 0, 2), (1, 0, -1), (2, 0, 5_000_000_000)])
+    assert_exact(OFFSET_FETCH, frame)
+    // The error code of the group.
+    let refused = frame.to_vec()
+    refused[frame.len() - 3] = 16
+    assert decoded(OFFSET_FETCH, refused) == .Err(.Broker(16))
+
+    let w = std.bytes.Bytes.new()
+    write_offset_fetch(mut w, "billing", orders([(0, 0), (1, 0)]))
+    assert w.view_of() == b"\x02\x08billing\x02\x07orders\x03\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
+}
+
+test "OffsetCommit v8" {
+    let frame = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00\x02\x07orders\x03\x00\x00\x00\x00\x00\x10\x00\x00\x00\x00\x02\x00\x10\x00\x00\x00"
+    assert decoded(OFFSET_COMMIT, frame) == .Ok([(0, 16, -1), (2, 16, -1)])
+    assert_exact(OFFSET_COMMIT, frame)
+
+    // Two topics.
+    let partitions = orders([(0, 2), (2, 5_000_000_000)])
+    partitions.push(PartitionOffset { topic: "a", partition: 0, offset: 1 })
+    let w = std.bytes.Bytes.new()
+    write_offset_commit(mut w, "billing", partitions)
+    assert w.view_of() == b"\x08billing\xff\xff\xff\xff\x01\x00\x03\x07orders\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\xff\xff\xff\xff\x00\x00\x00\x00\x00\x02\x00\x00\x00\x01\x2a\x05\xf2\x00\xff\xff\xff\xff\x00\x00\x00\x02a\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\xff\xff\xff\xff\x00\x00\x00\x00"
+}
+
+priv fn coordinator(frame: [u8]) -> Result<Address, Error> {
+    try { .Ok(decode_find_coordinator(frame)?) } catch { e => .Err(e) }
+}
+
+test "FindCoordinator v4" {
+    let frame = b"\x00\x00\x00\x03\x00\x00\x00\x00\x00\x02\x08billing\x00\x00\x00\x01\x0alocalhost\x00\x00\x23\x84\x00\x00\x01\x00\x00"
+    assert coordinator(frame) == .Ok(Address { host: "localhost", port: 9092 })
+    for n in 0..frame.len() { assert coordinator(frame[0..n]) is .Err(_) }
+    // The first answer of a new cluster.
+    let not_ready = b"\x00\x00\x00\x02\x00\x00\x00\x00\x00\x02\x08billing\xff\xff\xff\xff\x01\xff\xff\xff\xff\x00\x0f\x01\x00\x00"
+    assert coordinator(not_ready) == .Err(.Broker(15))
+
+    let w = std.bytes.Bytes.new()
+    write_find_coordinator(mut w, "billing")
+    assert w.view_of() == b"\x00\x02\x08billing\x00"
+}

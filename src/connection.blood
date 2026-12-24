@@ -26,6 +26,13 @@ pub linear struct Connection {
     priv apis: Vec<ApiRange>,
 }
 
+/// A request that has no answer yet.
+@derive(Copy)
+priv struct Sent {
+    id: i32,
+    deadline: u64,
+}
+
 /// Connects to a broker and gets the API versions that it supports.
 pub fn Connection.connect(host: str, port: u16, config: Config) -> Connection
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
@@ -79,12 +86,73 @@ pub fn Connection.fetch(mut c: Connection, topics: [FetchTopicRequest], limits: 
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
+    let sent = c.send_fetch(topics, limits)?
+    c.receive_fetch(sent)?
+}
+
+/// The first half of `fetch`. Call `receive_fetch` before any other request.
+fn Connection.send_fetch(mut c: Connection, topics: [FetchTopicRequest], limits: FetchLimits) -> Sent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
     let version = common_version(c.apis, FETCH, 12, 18)?
     let w = c.request(FETCH, version)
     write_fetch(mut w, version, topics, limits)
-    let f = FetchResponse.decode(version, c.round_trip(move w, limits.max_wait_ms)?)?
+    c.send_request(move w, limits.max_wait_ms)?
+}
+
+fn Connection.receive_fetch(mut c: Connection, sent: Sent) -> FetchResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, FETCH, 12, 18)?
+    let f = FetchResponse.decode(version, c.receive_response(sent)?)?
     if f.error_code != 0 { fail .Broker(f.error_code) }
     f
+}
+
+/// Finds offsets by time. See `write_list_offsets`. This broker must be the leader.
+fn Connection.list_offsets(mut c: Connection, partitions: [PartitionOffset]) -> Vec<OffsetResult>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, LIST_OFFSETS, 6, 6)?
+    let w = c.request(LIST_OFFSETS, version)
+    write_list_offsets(mut w, partitions)
+    decode_list_offsets(c.round_trip(move w, 0)?)?
+}
+
+/// Finds the broker that keeps the offsets of the group. All brokers know it.
+fn Connection.find_coordinator(mut c: Connection, group: str) -> Address
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, FIND_COORDINATOR, 4, 4)?
+    let w = c.request(FIND_COORDINATOR, version)
+    write_find_coordinator(mut w, group)
+    decode_find_coordinator(c.round_trip(move w, 0)?)?
+}
+
+/// Gets the saved offsets of the group. This broker must be its coordinator.
+fn Connection.offset_fetch(mut c: Connection, group: str, partitions: [PartitionOffset]) -> Vec<OffsetResult>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, OFFSET_FETCH, 8, 8)?
+    let w = c.request(OFFSET_FETCH, version)
+    write_offset_fetch(mut w, group, partitions)
+    decode_offset_fetch(c.round_trip(move w, 0)?)?
+}
+
+/// Saves offsets of the group. This broker must be its coordinator.
+fn Connection.offset_commit(mut c: Connection, group: str, partitions: [PartitionOffset]) -> Vec<OffsetResult>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, OFFSET_COMMIT, 8, 8)?
+    let w = c.request(OFFSET_COMMIT, version)
+    write_offset_commit(mut w, group, partitions)
+    decode_offset_commit(c.round_trip(move w, 0)?)?
 }
 
 /// Takes a connected socket and closes it if this fails.
@@ -167,6 +235,16 @@ priv fn Connection.round_trip(mut c: Connection, move request: std.bytes.Bytes, 
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
+    let sent = c.send_request(move request, wait_ms)?
+    c.receive_response(sent)?
+}
+
+/// After this, the connection is not usable until `receive_response` has the full answer. An error
+/// leaves the stream in an unknown state, so then it stays not usable.
+priv fn Connection.send_request(mut c: Connection, move request: std.bytes.Bytes, wait_ms: u32) -> Sent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
     if !c.usable { fail .Closed }
     let size = request.len() - 4
     if size > std.i32.MAX.to_u64() { fail .InvalidInput }
@@ -175,15 +253,20 @@ priv fn Connection.round_trip(mut c: Connection, move request: std.bytes.Bytes, 
     let id = c.next_id
     c.next_id = if id == std.i32.MAX { 0 } else { id + 1 }
     let deadline = deadline_after(c.config.timeout_ms.to_u64() + wait_ms.to_u64())
-
-    // Each error below leaves the stream in an unknown state.
     c.usable = false
     c.send(request, deadline)?
-    let prefix = c.receive(4, deadline)?
+    Sent { id, deadline }
+}
+
+priv fn Connection.receive_response(mut c: Connection, sent: Sent) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let prefix = c.receive(4, sent.deadline)?
     let length = std.bytes.load_u32_be(prefix, 0).to_i32()
     if length < 4 || length > MAX_RESPONSE { fail .Malformed }
-    let frame = c.receive(length.to_u64(), deadline)?
-    if std.bytes.load_u32_be(frame, 0) != id.to_u32() { fail .Malformed }
+    let frame = c.receive(length.to_u64(), sent.deadline)?
+    if std.bytes.load_u32_be(frame, 0) != sent.id.to_u32() { fail .Malformed }
     c.usable = true
     frame
 }

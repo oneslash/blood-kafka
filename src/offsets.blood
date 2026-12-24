@@ -1,0 +1,194 @@
+/// ListOffsets v6, FindCoordinator v4, OffsetFetch v8 and OffsetCommit v8. We use one version of
+/// each, because all brokers that this client supports have it.
+namespace kafka
+
+priv const LIST_OFFSETS: i16 = 2
+priv const OFFSET_COMMIT: i16 = 8
+priv const OFFSET_FETCH: i16 = 9
+priv const FIND_COORDINATOR: i16 = 10
+
+/// The address of a broker.
+@derive(Eq, Show)
+priv struct Address {
+    host: str,
+    port: u16,
+}
+
+/// In a list, all partitions of a topic are next to each other.
+priv struct PartitionOffset {
+    topic: str,
+    partition: i32,
+    offset: i64,
+}
+
+/// The answer for one partition.
+priv struct OffsetResult {
+    topic: str,
+    partition: i32,
+    error_code: i16,
+    /// -1 if there is no offset, or if the API does not send one.
+    offset: i64,
+}
+
+/// The offsets in `partitions` are times here: -2 is the first offset, -1 is the next new offset.
+priv fn write_list_offsets(mut w: std.bytes.Bytes, partitions: [PartitionOffset]) {
+    write_i32(mut w, -1) // replica ID: a client
+    w.push_byte(0) // isolation level: read uncommitted
+    write_topics(mut w, partitions, { mut w, p =>
+        write_i32(mut w, p.partition)
+        write_i32(mut w, -1) // current leader epoch
+        write_i64(mut w, p.offset)
+        write_no_tags(mut w)
+    })
+    write_no_tags(mut w)
+}
+
+priv fn decode_list_offsets(frame: [u8]) -> Vec<OffsetResult> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let results = read_topics(LIST_OFFSETS, frame, mut r)?
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    results
+}
+
+priv fn write_find_coordinator(mut w: std.bytes.Bytes, group: str) {
+    w.push_byte(0) // key type: a consumer group
+    write_len(mut w, 1)
+    write_bytes(mut w, group)
+    write_no_tags(mut w)
+}
+
+priv fn decode_find_coordinator(frame: [u8]) -> Address fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    if read_len(mut r)? != 1 { fail .Malformed }
+    skip_nullable(mut r)? // the group
+    let _node_id = read_i32(mut r)?
+    let host = read_string(frame, mut r)?
+    let port = read_i32(mut r)?
+    let error_code = read_i16(mut r)?
+    skip_nullable(mut r)? // error message
+    skip_tags(mut r)?
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    if error_code != 0 { fail .Broker(error_code) }
+    address(move host, port)?
+}
+
+/// Does not use the offsets in `partitions`.
+priv fn write_offset_fetch(mut w: std.bytes.Bytes, group: str, partitions: [PartitionOffset]) {
+    write_len(mut w, 1)
+    write_bytes(mut w, group)
+    write_topics(mut w, partitions, { mut w, p =>
+        write_i32(mut w, p.partition)
+    })
+    write_no_tags(mut w)
+    w.push_byte(0) // do not wait for open transactions
+    write_no_tags(mut w)
+}
+
+priv fn decode_offset_fetch(frame: [u8]) -> Vec<OffsetResult> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    if read_len(mut r)? != 1 { fail .Malformed }
+    skip_nullable(mut r)? // the group
+    let results = read_topics(OFFSET_FETCH, frame, mut r)?
+    let error_code = read_i16(mut r)?
+    skip_tags(mut r)?
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    if error_code != 0 { fail .Broker(error_code) }
+    results
+}
+
+priv fn write_offset_commit(mut w: std.bytes.Bytes, group: str, partitions: [PartitionOffset]) {
+    write_bytes(mut w, group)
+    write_i32(mut w, -1) // generation: we are not a member of the group
+    write_bytes(mut w, "") // member ID
+    write_null(mut w) // group instance ID
+    write_topics(mut w, partitions, { mut w, p =>
+        write_i32(mut w, p.partition)
+        write_i64(mut w, p.offset)
+        write_i32(mut w, -1) // leader epoch
+        write_null(mut w) // metadata
+        write_no_tags(mut w)
+    })
+    write_no_tags(mut w)
+}
+
+priv fn decode_offset_commit(frame: [u8]) -> Vec<OffsetResult> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let results = read_topics(OFFSET_COMMIT, frame, mut r)?
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    results
+}
+
+priv fn address(move host: str, port: i32) -> Address fails { Error } {
+    if port < 1 || port > 65_535 { fail .Malformed }
+    Address { host: move host, port: port.to_u16() }
+}
+
+/// The correlation ID, the tags and the throttle time.
+priv fn skip_header(mut r: std.bytes.Reader) fails { Error } {
+    let _correlation_id = read_i32(mut r)?
+    skip_tags(mut r)?
+    let _throttle_time_ms = read_i32(mut r)?
+}
+
+/// An array of topics. `write` writes one partition.
+priv fn write_topics(
+    mut w: std.bytes.Bytes,
+    partitions: [PartitionOffset],
+    write: (mut std.bytes.Bytes, PartitionOffset) -> (),
+) {
+    let topics: Vec<Span> = []
+    for i in 0..partitions.len() {
+        if i > 0 && partitions[i].topic == partitions[i - 1].topic {
+            topics[topics.len() - 1].to = i + 1
+        } else {
+            topics.push(Span { from: i, to: i + 1 })
+        }
+    }
+    write_len(mut w, topics.len())
+    for t in topics {
+        write_bytes(mut w, partitions[t.from].topic)
+        write_len(mut w, t.to - t.from)
+        for i in t.from..t.to { write(mut w, partitions[i]) }
+        write_no_tags(mut w)
+    }
+}
+
+/// An array of topics in the response of this API.
+priv fn read_topics(api_key: i16, frame: [u8], mut r: std.bytes.Reader) -> Vec<OffsetResult> fails { Error } {
+    let results: Vec<OffsetResult> = []
+    for _ in 0..read_len(mut r)? {
+        let topic = read_string(frame, mut r)?
+        for _ in 0..read_len(mut r)? {
+            let partition = read_i32(mut r)?
+            let (error_code, offset) = read_partition(api_key, mut r)?
+            skip_tags(mut r)?
+            results.push(OffsetResult { topic: topic.clone(), partition, error_code, offset })
+        }
+        skip_tags(mut r)?
+    }
+    results
+}
+
+/// The fields after the partition number. Returns the error code and the offset.
+priv fn read_partition(api_key: i16, mut r: std.bytes.Reader) -> (i16, i64) fails { Error } {
+    if api_key == OFFSET_COMMIT { return (read_i16(mut r)?, -1) }
+    if api_key == LIST_OFFSETS {
+        let error_code = read_i16(mut r)?
+        let _timestamp = read_i64(mut r)?
+        let offset = read_i64(mut r)?
+        let _leader_epoch = read_i32(mut r)?
+        return (error_code, offset)
+    }
+    let offset = read_i64(mut r)?
+    let _leader_epoch = read_i32(mut r)?
+    skip_nullable(mut r)? // metadata
+    (read_i16(mut r)?, offset)
+}

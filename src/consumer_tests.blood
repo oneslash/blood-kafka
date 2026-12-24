@@ -1,0 +1,583 @@
+/// Topic "t" has partition 0 on broker 1 and partition 1 on broker 2. The brokers are simulated:
+/// each test sends the answers first, because it has only one thread.
+namespace kafka
+
+priv const TOPIC_ID: [u8; 16] = b"0123456789abcdef"
+priv const NOT_LEADER: i16 = 6
+
+/// The other end of an open connection.
+priv linear struct FakeBroker {
+    fd: std.os.Fd,
+    /// The next correlation ID.
+    next_id: i32,
+}
+
+priv fn address_of(broker: i32) -> Address { Address { host: "broker-${broker}", port: 9092 } }
+
+priv fn fake_broker(mut c: Consumer, broker: i32) -> FakeBroker
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    let poll = std.sys.Poll.open()?
+    let (client, server) = std.sim.SimNet.pair() catch { e => {
+        std.sys.Poll.close(mut poll) ?? ()
+        fail e
+    } }
+    let conn = Connection { fd: client, poll, config: Config { client_id: "me", timeout_ms: 1000 }, next_id: 0, usable: true, apis: [] }
+    for api in [FETCH, METADATA, LIST_OFFSETS, FIND_COORDINATOR, OFFSET_FETCH, OFFSET_COMMIT] {
+        conn.apis.push(ApiRange { api_key: api, min_version: 0, max_version: 99 })
+    }
+    c.peers.push_linear(Peer { address: address_of(broker), conn: move conn })
+    FakeBroker { fd: server, next_id: 0 }
+}
+
+priv fn FakeBroker.close(move b: FakeBroker) needs { std.sys.Net } {
+    let FakeBroker { fd, next_id: _ } = move b
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends the answer for the next request.
+priv fn FakeBroker.answer(mut b: FakeBroker, body: [u8]) needs { std.sys.Net } {
+    answer_with(b.fd, response(b.next_id, body))
+    b.next_id += 1
+}
+
+/// The API key and the body of each request that the consumer sent.
+priv fn FakeBroker.requests(b: FakeBroker) -> Vec<(i16, Vec<u8>)> needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = received(b.fd)?
+    let all: Vec<(i16, Vec<u8>)> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let end = at + 4 + std.bytes.load_u32_be(data, at).to_u64()
+        // The header ends after the client ID "me" and the tags.
+        all.push((std.bytes.load_u16_be(data, at + 4).to_i16(), data[at + 17..end].to_vec()))
+        at = end
+    }
+    all
+}
+
+priv fn position(partition: i32, leader: i32, offset: i64) -> Position {
+    Position { topic: Topic { name: "t", id: TOPIC_ID }, partition, leader, offset, saved: NO_OFFSET }
+}
+
+/// Starts at offset 10 in partition 0, and at offset 20 in partition 1.
+priv fn consumer(start: Start, move group: Option<str>) -> Consumer {
+    Consumer {
+        config: ConsumerConfig {
+            hosts: [],
+            topics: [ConsumerTopic { name: "t" }],
+            start,
+            group: move group,
+            connection: Config { client_id: "me", timeout_ms: 1000 },
+        },
+        hosts: [],
+        nodes: [Node { id: 1, address: address_of(1) }, Node { id: 2, address: address_of(2) }],
+        peers: Vec.new_linear(),
+        positions: [position(0, 1, 10), position(1, 2, 20)],
+        order: [0, 1],
+        coordinator: .None,
+        busy: false,
+    }
+}
+
+/// `count` records from this offset.
+priv fn records_from(offset: u64, count: u64) -> Vec<u8> fails { Error } { batch_of(count, b"x", offset, .None)? }
+
+/// Fetch v18: partition, error code and records.
+priv fn fetched(partitions: [(i32, i16, Vec<u8>)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00") // tags, throttle, error, session
+    write_len(mut w, 1)
+    w.push_bytes(TOPIC_ID)
+    write_len(mut w, partitions.len())
+    for (partition, error_code, set) in partitions {
+        write_i32(mut w, partition)
+        write_i16(mut w, error_code)
+        for _ in 0..3 { write_i64(mut w, 0) }
+        write_null(mut w) // aborted transactions
+        write_i32(mut w, -1)
+        write_bytes(mut w, set)
+        write_no_tags(mut w)
+    }
+    w.push_bytes(b"\x00\x00")
+    w.into_vec()
+}
+
+/// Metadata v13 with the leaders of the two partitions.
+priv fn metadata_with(topic_id: [u8; 16], leaders: [i32; 2]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00")
+    write_len(mut w, 2)
+    for id in 1..3i32 {
+        write_i32(mut w, id)
+        write_bytes(mut w, "broker-${id}")
+        write_i32(mut w, 9092)
+        w.push_bytes(b"\x00\x00")
+    }
+    w.push_bytes(b"\x00\x00\x00\x00\x01") // cluster ID, controller
+    write_len(mut w, 1)
+    w.push_bytes(b"\x00\x00\x02t")
+    w.push_bytes(topic_id)
+    w.push_byte(0)
+    write_len(mut w, 2)
+    for i in 0..2u64 {
+        write_i16(mut w, 0)
+        write_i32(mut w, i.to_i32())
+        write_i32(mut w, leaders[i])
+        write_i32(mut w, 0)
+        w.push_bytes(b"\x01\x01\x01\x00")
+    }
+    w.push_bytes(b"\x80\x00\x00\x00\x00\x00\x00\x00")
+    w.into_vec()
+}
+
+/// The answer to ListOffsets, OffsetFetch or OffsetCommit: partition, error code and offset.
+priv fn offsets_answer(api_key: i16, partitions: [(i32, i16, i64)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00")
+    if api_key == OFFSET_FETCH { w.push_bytes(b"\x02\x02g") }
+    w.push_bytes(b"\x02\x02t")
+    write_len(mut w, partitions.len())
+    for (partition, error_code, offset) in partitions {
+        write_i32(mut w, partition)
+        if api_key != OFFSET_FETCH { write_i16(mut w, error_code) }
+        if api_key == LIST_OFFSETS { write_i64(mut w, 0) }
+        if api_key != OFFSET_COMMIT {
+            write_i64(mut w, offset)
+            write_i32(mut w, 0)
+        }
+        if api_key == OFFSET_FETCH {
+            write_null(mut w)
+            write_i16(mut w, error_code)
+        }
+        write_no_tags(mut w)
+    }
+    w.push_bytes(if api_key == OFFSET_FETCH { b"\x00\x00\x00\x00\x00".to_vec() } else { b"\x00\x00".to_vec() })
+    w.into_vec()
+}
+
+priv fn coordinator_is(broker: u8) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00\x02\x02g\x00\x00\x00\x00\x09broker-")
+    w.push_byte(b"0"[0] + broker)
+    w.push_bytes(b"\x00\x00\x23\x84\x00\x00\x00\x00\x00")
+    w.into_vec()
+}
+
+/// The body of the fetch request for these partitions and offsets.
+priv fn fetch_of(partitions: [(i32, i64)], max_wait_ms: u32) -> Vec<u8> {
+    let t = FetchTopicRequest { topic: Topic { name: "t", id: TOPIC_ID }, partitions: [] }
+    for (partition, offset) in partitions { t.partitions.push(FetchPartitionRequest { partition, offset }) }
+    let w = std.bytes.Bytes.new()
+    write_fetch(mut w, 18, [move t], FetchLimits { max_wait_ms })
+    w.into_vec()
+}
+
+priv fn offsets_of(partitions: [(i32, i64)]) -> Vec<PartitionOffset> {
+    let all: Vec<PartitionOffset> = []
+    for (partition, offset) in partitions { all.push(PartitionOffset { topic: "t", partition, offset }) }
+    all
+}
+
+priv fn list_of(partitions: [(i32, i64)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_list_offsets(mut w, offsets_of(partitions))
+    w.into_vec()
+}
+
+priv fn commit_of(partitions: [(i32, i64)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_offset_commit(mut w, "g", offsets_of(partitions))
+    w.into_vec()
+}
+
+/// Partition, first offset and number of records of each result.
+priv fn poll_summary(mut c: Consumer) -> Result<Vec<(i32, i64, u64)>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+{
+    try {
+        let all: Vec<(i32, i64, u64)> = []
+        for p in c.poll()? {
+            assert p.topic == "t"
+            all.push((p.partition, p.records.record(0).offset, p.records.len()))
+        }
+        .Ok(all)
+    } catch { e => .Err(e) }
+}
+
+priv fn commit_error(mut c: Consumer) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+{
+    try {
+        c.commit()?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn next_offsets(c: Consumer) -> (i64, i64) { (c.positions[0].offset, c.positions[1].offset) }
+
+test "poll reads from all leaders and moves the position" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let two = fake_broker(mut c, 2)?
+        defer two.close()
+
+        one.answer(fetched([(0, 0, records_from(10, 3)?)]))
+        two.answer(fetched([(1, 0, records_from(20, 2)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 3), (1, 20, 2)])
+        assert one.requests()? == [(FETCH, fetch_of([(0, 10)], 500))]
+        assert two.requests()? == [(FETCH, fetch_of([(1, 20)], 500))]
+
+        // After records, a broker without new records does not make the other one wait.
+        one.answer(fetched([(0, 0, records_from(13, 1)?)]))
+        two.answer(fetched([(1, 0, [])]))
+        assert poll_summary(mut c) == .Ok([(0, 13, 1)])
+        assert one.requests()? == [(FETCH, fetch_of([(0, 13)], 0))]
+        assert two.requests()? == [(FETCH, fetch_of([(1, 22)], 0))]
+
+        // A control batch has no records, but it moves the position.
+        let control = build(TestBatch { base_offset: 22, attributes: CONTROL_FLAG }, RECORD_A)
+        one.answer(fetched([(0, 0, [])]))
+        two.answer(fetched([(1, 0, move control)]))
+        assert poll_summary(mut c) == .Ok([])
+        assert next_offsets(c) == (14, 23)
+
+        // Nothing new, so the next fetch waits again.
+        for _ in 0..2 {
+            one.answer(fetched([(0, 0, [])]))
+            two.answer(fetched([(1, 0, [])]))
+            assert poll_summary(mut c) == .Ok([])
+        }
+        assert one.requests()?[2].1 == fetch_of([(0, 14)], 500)
+    }
+}
+
+test "a partition with records goes to the end of the next request" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        c.positions[1].leader = 1
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        one.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, [])]))
+        one.answer(fetched([(1, 0, records_from(20, 1)?), (0, 0, [])]))
+        one.answer(fetched([(0, 0, []), (1, 0, [])]))
+        for _ in 0..3 { assert poll_summary(mut c) is .Ok(_) }
+        // With one broker, a fetch always waits for new records.
+        assert one.requests()? == [
+            (FETCH, fetch_of([(0, 10), (1, 20)], 500)),
+            (FETCH, fetch_of([(1, 20), (0, 11)], 500)),
+            (FETCH, fetch_of([(0, 11), (1, 21)], 500)),
+        ]
+    }
+}
+
+test "a leader moves, and no record is lost" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let two = fake_broker(mut c, 2)?
+        defer two.close()
+
+        // The records of partition 0 in the first answer are not used, so they come again.
+        one.answer(fetched([(0, 0, records_from(10, 3)?)]))
+        two.answer(fetched([(1, NOT_LEADER, [])]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(fetched([(0, 0, records_from(10, 3)?), (1, 0, records_from(20, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 3), (1, 20, 1)])
+        let asked = one.requests()?
+        assert asked.len() == 3 && asked[1].0 == METADATA
+        assert asked[2] == (FETCH, fetch_of([(0, 10), (1, 20)], 500))
+        assert next_offsets(c) == (13, 21)
+    }
+}
+
+test "poll tries only two times, and an error does not move the position" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let two = fake_broker(mut c, 2)?
+        defer two.close()
+        one.answer(fetched([(0, 0, records_from(10, 3)?)]))
+        two.answer(fetched([(1, NOT_LEADER, [])]))
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        one.answer(fetched([(0, 0, records_from(10, 3)?)]))
+        two.answer(fetched([(1, NOT_LEADER, [])]))
+        assert poll_summary(mut c) == .Err(.Broker(NOT_LEADER))
+        assert next_offsets(c) == (10, 20)
+        let _ = one.requests()?
+
+        // A new try does not help if a batch is damaged.
+        let damaged = records_from(10, 1)?
+        damaged[20] ^= 1
+        one.answer(fetched([(0, 0, move damaged)]))
+        two.answer(fetched([(1, 0, records_from(20, 1)?)]))
+        assert poll_summary(mut c) == .Err(.BadCrc)
+        assert next_offsets(c) == (10, 20)
+        assert one.requests()?.len() == 1
+    }
+}
+
+test "a partition without a leader gets new metadata" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        c.positions[1].leader = -1
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1, -1]))
+        assert poll_summary(mut c) == .Err(.Broker(LEADER_NOT_AVAILABLE))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(fetched([(0, 0, []), (1, 0, records_from(20, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(1, 20, 1)])
+    }
+}
+
+test "a broker stops, and the answer of the other broker is not mixed with later answers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        one.close()
+        let two = fake_broker(mut c, 2)?
+        defer two.close()
+        // Broker 1 is still the leader in the metadata, but nobody can connect to it.
+        two.answer(fetched([(1, 0, records_from(20, 1)?)]))
+        two.answer(metadata_with(TOPIC_ID, [1, 2]))
+        assert poll_summary(mut c) == .Err(.HostNotFound)
+        assert next_offsets(c) == (10, 20)
+
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, records_from(20, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1), (1, 20, 1)])
+    }
+}
+
+test "Kafka does not have the offset any more" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        for (start, time) in [(Start.Earliest, -2i64), (Start.Latest, -1i64)] {
+            let c = consumer(start, .None)
+            defer c.close()
+            c.positions[1].leader = 1
+            let one = fake_broker(mut c, 1)?
+            defer one.close()
+            one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, []), (1, 0, records_from(20, 1)?)]))
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 100)]))
+            one.answer(fetched([(0, 0, records_from(100, 2)?), (1, 0, records_from(20, 1)?)]))
+            assert poll_summary(mut c) == .Ok([(0, 100, 2), (1, 20, 1)])
+            assert one.requests()?[2] == (LIST_OFFSETS, list_of([(0, time)]))
+        }
+
+        let c = consumer(.Fail, .Some("g"))
+        defer c.close()
+        c.positions[1].leader = 1
+        c.positions[0].saved = 10
+        c.positions[1].saved = 20
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, []), (1, 0, records_from(20, 1)?)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        assert poll_summary(mut c) == .Err(.NoOffset)
+        assert poll_summary(mut c) == .Err(.NoOffset)
+        // The saved offset stays in Kafka: there is no new one.
+        assert commit_error(mut c) is .None
+        assert one.requests()?.len() == 2
+        c.seek("t", 0, 5)?
+        one.answer(fetched([(0, 0, records_from(5, 1)?), (1, 0, [])]))
+        assert poll_summary(mut c) == .Ok([(0, 5, 1)])
+    }
+}
+
+test "a topic that is created again does not use the old offsets" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        let c = consumer(.Fail, .Some("g"))
+        defer c.close()
+        c.positions[0].saved = 10
+        c.positions[1].leader = 1
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let unknown_topic_id: i16 = 100
+        one.answer(fetched([(0, unknown_topic_id, []), (1, unknown_topic_id, [])]))
+        one.answer(metadata_with(b"fedcba9876543210", [1, 1]))
+        assert poll_summary(mut c) == .Err(.NoOffset)
+        for p in c.positions {
+            assert p.topic.id == b"fedcba9876543210" && p.offset == NO_OFFSET && p.saved == NO_OFFSET
+        }
+        // There is nothing to save.
+        assert commit_error(mut c) is .None
+    }
+}
+
+test "the consumer starts at the saved offsets, and uses `start` for the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        let c = consumer(.Latest, .Some("g"))
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let two = fake_broker(mut c, 2)?
+        defer two.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        one.answer(coordinator_is(2))
+        two.answer(offsets_answer(OFFSET_FETCH, [(0, 0, 7), (1, 0, -1)]))
+        two.answer(offsets_answer(LIST_OFFSETS, [(1, 0, 50)]))
+        c.order = []
+        c.prepare()?
+        assert next_offsets(c) == (7, 50)
+
+        // Kafka has the offset of partition 0 already.
+        two.answer(offsets_answer(OFFSET_COMMIT, [(1, 0, 0)]))
+        assert commit_error(mut c) is .None
+        assert two.requests()?[2] == (OFFSET_COMMIT, commit_of([(1, 50)]))
+
+        // With `.Fail`, the consumer opens, so that the caller can use `seek`.
+        let other = consumer(.Fail, .None)
+        defer other.close()
+        let three = fake_broker(mut other, 1)?
+        defer three.close()
+        three.answer(metadata_with(TOPIC_ID, [1, 1]))
+        other.order = []
+        other.prepare()?
+        assert poll_summary(mut other) == .Err(.NoOffset)
+    }
+}
+
+test "commit saves the offsets that changed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        let c = consumer(.Fail, .Some("g"))
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        one.answer(coordinator_is(1))
+        // Partition 1 has an error, so only partition 0 is saved.
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 29, 0)]))
+        assert commit_error(mut c) == .Some(.Broker(29))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(1, 0, 0)]))
+        assert commit_error(mut c) is .None
+        // Nothing changed.
+        assert commit_error(mut c) is .None
+        c.seek("t", 0, 3)?
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0)]))
+        assert commit_error(mut c) is .None
+
+        let asked = one.requests()?
+        assert asked.len() == 4 && asked[0].0 == FIND_COORDINATOR
+        assert asked[1] == (OFFSET_COMMIT, commit_of([(0, 10), (1, 20)]))
+        assert asked[2] == (OFFSET_COMMIT, commit_of([(1, 20)]))
+        assert asked[3] == (OFFSET_COMMIT, commit_of([(0, 3)]))
+    }
+}
+
+test "commit waits for the coordinator" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        let c = consumer(.Fail, .Some("g"))
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let two = fake_broker(mut c, 2)?
+        defer two.close()
+        one.answer(coordinator_is(1))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, NOT_COORDINATOR, 0), (1, NOT_COORDINATOR, 0)]))
+        one.answer(coordinator_is(2))
+        two.answer(offsets_answer(OFFSET_COMMIT, [(0, COORDINATOR_LOAD_IN_PROGRESS, 0), (1, COORDINATOR_LOAD_IN_PROGRESS, 0)]))
+        one.answer(coordinator_is(2))
+        two.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 0, 0)]))
+        let before = std.sys.Clock.now()
+        assert commit_error(mut c) is .None
+        assert std.sys.Clock.now() - before == 200_000_000
+
+        // It stops at the time limit, which is 1 second.
+        c.seek("t", 0, 3)?
+        for _ in 0..20 {
+            two.answer(offsets_answer(OFFSET_COMMIT, [(0, NOT_COORDINATOR, 0)]))
+            one.answer(coordinator_is(2))
+        }
+        assert commit_error(mut c) == .Some(.Broker(NOT_COORDINATOR))
+        assert std.sys.Clock.now() - before == 1_200_000_000
+    }
+}
+
+test "wrong answers are errors" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        // Not all partitions, one of them two times, and one that we did not ask for.
+        let answers: Vec<Vec<(i32, i16, i64)>> = [[(0, 0, 0)], [(0, 0, 0), (0, 0, 0)], [(0, 0, 0), (2, 0, 0)]]
+        for answer in answers {
+            let c = consumer(.Fail, .Some("g"))
+            defer c.close()
+            let one = fake_broker(mut c, 1)?
+            defer one.close()
+            one.answer(coordinator_is(1))
+            one.answer(offsets_answer(OFFSET_COMMIT, answer))
+            assert commit_error(mut c) == .Some(.Malformed)
+        }
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        c.positions[1].leader = 1
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        one.answer(fetched([(0, 0, []), (2, 0, [])]))
+        assert poll_summary(mut c) == .Err(.Malformed)
+    }
+}
+
+test "wrong input" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        assert commit_error(mut c) == .Some(.InvalidInput)
+        for (topic, partition, offset) in [("t", 0i32, -1i64), ("t", 2, 0), ("u", 0, 0)] {
+            assert seek_error(mut c, topic, partition, offset) == .Some(.InvalidInput)
+        }
+        assert next_offsets(c) == (10, 20)
+
+        assert open_error(["localhost:9092"], []) == .Some(.InvalidInput)
+        assert open_error([], ["t"]) == .Some(.InvalidInput)
+        for host in ["localhost", "localhost:", ":9092", "localhost:0", "localhost:65536", "localhost:x"] {
+            assert open_error([host.clone()], ["t"]) == .Some(.InvalidInput)
+        }
+        assert open_error(["unknown.test:9092"], ["t"]) == .Some(.HostNotFound)
+    }
+}
+
+priv fn seek_error(mut c: Consumer, topic: str, partition: i32, offset: i64) -> Option<Error> {
+    try {
+        c.seek(topic, partition, offset)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn open_error(move hosts: Vec<str>, names: [str]) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+{
+    let topics: Vec<ConsumerTopic> = []
+    for name in names { topics.push(ConsumerTopic { name: name.clone() }) }
+    try {
+        let c = Consumer.open(ConsumerConfig { hosts: move hosts, topics: move topics, start: .Fail })?
+        c.close()
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn chosen(topics: [ConsumerTopic]) -> Result<Vec<i32>, Error> {
+    try {
+        let m = Metadata.decode(13, response(0, metadata_with(TOPIC_ID, [1, 2]))[4..])?
+        let all: Vec<i32> = []
+        for p in first_positions(topics, m)? { all.push(p.partition) }
+        .Ok(all)
+    } catch { e => .Err(e) }
+}
+
+test "the partitions of a topic" {
+    assert chosen([ConsumerTopic { name: "t" }]) == .Ok([0, 1])
+    assert chosen([ConsumerTopic { name: "t", partitions: [1] }]) == .Ok([1])
+    assert chosen([ConsumerTopic { name: "t", partitions: [1, 1] }]) == .Err(.InvalidInput)
+    assert chosen([ConsumerTopic { name: "t", partitions: [0] }, ConsumerTopic { name: "t", partitions: [1] }]) == .Err(.InvalidInput)
+    assert chosen([ConsumerTopic { name: "u" }]) == .Err(.Malformed)
+}

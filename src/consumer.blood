@@ -1,0 +1,555 @@
+/// Reads topics from all their brokers, and saves the offsets of a group in Kafka.
+namespace kafka
+
+priv const OFFSET_OUT_OF_RANGE: i16 = 1
+priv const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3
+priv const LEADER_NOT_AVAILABLE: i16 = 5
+priv const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14
+priv const COORDINATOR_NOT_AVAILABLE: i16 = 15
+priv const NOT_COORDINATOR: i16 = 16
+
+/// Kafka also uses -1 if a group has no saved offset.
+priv const NO_OFFSET: i64 = -1
+priv const COORDINATOR_RETRY_MS: i64 = 100
+
+/// Where to start if the group has no saved offset, or if Kafka does not have the offset any more.
+@derive(Copy, Eq, Show)
+pub enum Start {
+    /// The first record that Kafka still has.
+    Earliest,
+    /// Only new records.
+    Latest,
+    /// `poll` fails with `NoOffset`. Then use `seek`.
+    Fail,
+}
+
+pub struct ConsumerTopic {
+    pub name: str,
+    /// Empty means all partitions that the topic has when the consumer opens.
+    pub partitions: Vec<i32> = [],
+}
+
+pub struct ConsumerConfig {
+    /// Some brokers of the cluster, for example "localhost:9092". The consumer finds the others.
+    pub hosts: Vec<str>,
+    /// Use each topic one time, and each partition one time in a topic.
+    pub topics: Vec<ConsumerTopic>,
+    pub start: Start,
+    /// The name for the saved offsets. Kafka does not share the partitions between the consumers of
+    /// this group: you choose the partitions of each consumer.
+    pub group: Option<str> = .None,
+    pub limits: FetchLimits = FetchLimits {},
+    pub connection: Config = Config {},
+}
+
+/// New records of one partition. There is at least one.
+pub struct PartitionRecords {
+    pub topic: str,
+    pub partition: i32,
+    pub records: RecordSet,
+}
+
+/// A broker of the cluster.
+priv struct Node {
+    id: i32,
+    address: Address,
+}
+
+priv linear struct Peer {
+    address: Address,
+    conn: Connection,
+}
+
+priv struct Position {
+    topic: Topic,
+    partition: i32,
+    /// The `node_id` of the leader, or -1.
+    leader: i32,
+    /// The next offset to read, or `NO_OFFSET`.
+    offset: i64,
+    /// The offset that Kafka has for the group, or `NO_OFFSET`.
+    saved: i64,
+}
+
+/// An open consumer. Close it with `close`.
+///
+/// `poll` returns new records and moves the position. `commit` saves the position in Kafka. If the
+/// program stops before `commit`, the next consumer of the group gets the same records again.
+pub linear struct Consumer {
+    priv config: ConsumerConfig,
+    priv hosts: Vec<Address>,
+    priv nodes: Vec<Node>,
+    /// At most one connection for each address.
+    priv peers: Vec<Peer>,
+    /// All partitions of a topic are next to each other.
+    priv positions: Vec<Position>,
+    /// Indexes in `positions`, in the order for the next fetch.
+    priv order: Vec<u64>,
+    /// The broker that keeps the offsets of the group.
+    priv coordinator: Option<Address>,
+    /// The last `poll` returned records.
+    priv busy: bool,
+}
+
+/// Connects, and finds the first offset of each partition.
+pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if config.topics.is_empty() { fail .InvalidInput }
+    let hosts: Vec<Address> = []
+    for h in config.hosts { hosts.push(parse_host(h)?) }
+    let c = Consumer {
+        config: move config,
+        hosts: move hosts,
+        nodes: [],
+        peers: Vec.new_linear(),
+        positions: [],
+        order: [],
+        coordinator: .None,
+        busy: false,
+    }
+    let ready: Result<(), Error> = try { .Ok(c.prepare()?) } catch { e => .Err(e) }
+    if ready is .Err(e) {
+        c.close()
+        fail e
+    }
+    c
+}
+
+/// Does not save the position. Call `commit` before it.
+pub fn Consumer.close(move c: Consumer) needs { std.sys.Net, std.sys.Poll } {
+    let Consumer { peers, config: _, hosts: _, nodes: _, positions: _, order: _, coordinator: _, busy: _ } = move c
+    Vec.drain_with(move peers) { move p => close_peer(move p) }
+}
+
+/// Returns the new records of all partitions. Empty if there are none after `limits.max_wait_ms`.
+///
+/// If a leader moved or a connection broke, it tries one more time with new metadata. After an
+/// error the position is the same as before, so you can wait a short time and call it again.
+pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let first: Result<Vec<PartitionRecords>, Error> = try { .Ok(c.poll_once()?) } catch { e => .Err(e) }
+    match move first {
+        .Ok(records) => records,
+        .Err(e) => {
+            if !can_retry(e) { fail e }
+            c.refresh()?
+            c.poll_once()?
+        }
+    }
+}
+
+/// Saves the position of all partitions, so call it after you used all records from `poll`.
+///
+/// Fails with `InvalidInput` if the consumer has no group. It waits for the group for at most
+/// `connection.timeout_ms`. After an error, you can call it again.
+pub fn Consumer.commit(mut c: Consumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let .Some(group) = c.config.group.clone() else { fail .InvalidInput }
+    let deadline = deadline_after(c.config.connection.timeout_ms.to_u64())
+    while true {
+        let done: Result<(), Error> = try { .Ok(c.commit_once(group)?) } catch { e => .Err(e) }
+        let .Err(e) = done else { return }
+        c.wait_for_coordinator(e, deadline)?
+    }
+}
+
+/// The next `poll` reads the partition from this offset. The next `commit` saves this position.
+pub fn Consumer.seek(mut c: Consumer, topic: str, partition: i32, offset: i64) fails { Error } {
+    if offset < 0 { fail .InvalidInput }
+    let .Some(i) = position_of(c.positions, topic, partition) else { fail .InvalidInput }
+    c.positions[i].offset = offset
+}
+
+/// "host:port"
+priv fn parse_host(s: str) -> Address fails { Error } {
+    let pair = std.text.rsplit_once(s, ":") catch { std.NotFound {} => fail Error.InvalidInput }
+    let port = std.text.parse_u64(pair.after) catch { _ => fail Error.InvalidInput }
+    if pair.before.is_empty() || port < 1 || port > 65_535 { fail .InvalidInput }
+    Address { host: pair.before.clone(), port: port.to_u16() }
+}
+
+/// The part of `open` that needs the network.
+fn Consumer.prepare(mut c: Consumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let m = c.load_metadata()?
+    c.positions = first_positions(c.config.topics, m)?
+    for i in 0..c.positions.len() { c.order.push(i) }
+    c.use_metadata(m)?
+    if c.config.group.clone() is .Some(group) { c.load_saved_offsets(group)? }
+
+    // `poll` reports this one, so that the caller can use `seek`.
+    if c.config.start == .Fail { return }
+    let found: Result<(), Error> = try { .Ok(c.find_offsets()?) } catch { e => .Err(e) }
+    if found is .Err(e) {
+        if !can_retry(e) { fail e }
+        c.refresh()?
+        c.find_offsets()?
+    }
+}
+
+priv fn first_positions(topics: [ConsumerTopic], m: Metadata) -> Vec<Position> fails { Error } {
+    let positions: Vec<Position> = []
+    for t in topics {
+        let found = topic_metadata(m, t.name)?
+        let partitions = t.partitions.clone()
+        if partitions.is_empty() {
+            for p in found.partitions { partitions.push(p.partition) }
+        }
+        if positions.find_index({ p => p.topic.name == t.name }) is .Some(_) { fail .InvalidInput }
+        for partition in partitions {
+            if position_of(positions, t.name, partition) is .Some(_) { fail .InvalidInput }
+            positions.push(Position {
+                topic: found.topic.clone(),
+                partition,
+                leader: -1,
+                offset: NO_OFFSET,
+                saved: NO_OFFSET,
+            })
+        }
+    }
+    positions
+}
+
+priv fn topic_metadata(m: Metadata, name: str) -> view TopicMetadata from { m } fails { Error } {
+    let .Some(i) = m.topics.find_index { t => t.topic.name == name } else { fail .Malformed }
+    let t = m.topics[i]
+    if t.error_code != 0 { fail .Broker(t.error_code) }
+    t
+}
+
+priv fn position_of(positions: [Position], topic: str, partition: i32) -> Option<u64> {
+    positions.find_index { p => p.partition == partition && p.topic.name == topic }
+}
+
+/// A new connection or new metadata can help.
+priv fn can_retry(e: Error) -> bool { e is .Broker(_) | .HostNotFound | .TimedOut | .Closed | .Io(_) }
+
+/// Gets new metadata.
+priv fn Consumer.refresh(mut c: Consumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let m = c.load_metadata()?
+    c.use_metadata(m)?
+}
+
+priv fn Consumer.load_metadata(mut c: Consumer) -> Metadata
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let names: Vec<str> = []
+    for t in c.config.topics { names.push(t.name.clone()) }
+    let last: Error = .InvalidInput // no hosts
+    for a in c.all_addresses() {
+        try {
+            let i = c.peer(a)?
+            return c.peers[i].conn.metadata(names)?
+        } catch { e => last = e }
+    }
+    fail last
+}
+
+/// For questions that each broker can answer. The open connections are first.
+priv fn Consumer.all_addresses(c: Consumer) -> Vec<Address> {
+    let all: Vec<Address> = []
+    for p in c.peers { all.push(p.address.clone()) }
+    for n in c.nodes { if !all.contains(n.address) { all.push(n.address.clone()) } }
+    for a in c.hosts { if !all.contains(a) { all.push(a.clone()) } }
+    all
+}
+
+/// Updates the brokers, the leaders and the topic IDs.
+priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) fails { Error } {
+    c.nodes = []
+    for b in m.brokers { c.nodes.push(Node { id: b.node_id, address: address(b.host.clone(), b.port)? }) }
+    for i in 0..c.positions.len() {
+        let t = topic_metadata(m, c.positions[i].topic.name)?
+        let partition = c.positions[i].partition
+        let .Some(j) = t.partitions.find_index { p => p.partition == partition } else {
+            fail .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+        }
+        c.positions[i].leader = t.partitions[j].leader
+        if c.positions[i].topic.id != t.topic.id {
+            // The topic was deleted and created again, so the old offsets are wrong.
+            c.positions[i].topic.id = t.topic.id
+            c.positions[i].offset = NO_OFFSET
+            c.positions[i].saved = NO_OFFSET
+        }
+    }
+}
+
+/// The index of an open connection to this address. This can change the other indexes.
+priv fn Consumer.peer(mut c: Consumer, a: Address) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if c.peers.find_index({ p => p.address == a }) is .Some(i) {
+        if c.peers[i].conn.usable { return i }
+        let broken: Option<Peer> = try { .Some(c.peers.swap_remove(i)?) } catch { std.NotFound {} => .None }
+        if move broken is .Some(p) { close_peer(move p) }
+    }
+    let conn = Connection.connect(a.host, a.port, c.config.connection)?
+    c.peers.push_linear(Peer { address: a.clone(), conn: move conn })
+    c.peers.len() - 1
+}
+
+priv fn close_peer(move p: Peer) needs { std.sys.Net, std.sys.Poll } {
+    let Peer { address: _, conn } = move p
+    conn.close()
+}
+
+/// Same as `peer`, for the broker with this `node_id`.
+priv fn Consumer.leader(mut c: Consumer, id: i32) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let .Some(i) = c.nodes.find_index { n => n.id == id } else { fail .Broker(LEADER_NOT_AVAILABLE) }
+    let a = c.nodes[i].address.clone()
+    c.peer(a)?
+}
+
+/// The leaders of all positions, or only of the positions without an offset.
+priv fn Consumer.leaders(c: Consumer, only_no_offset: bool) -> Vec<i32> {
+    let ids: Vec<i32> = []
+    for p in c.positions {
+        if only_no_offset && p.offset != NO_OFFSET { continue }
+        if !ids.contains(p.leader) { ids.push(p.leader) }
+    }
+    ids
+}
+
+/// Uses `start` for the positions without an offset.
+priv fn Consumer.find_offsets(mut c: Consumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    for id in c.leaders(true) {
+        let time: i64 = match c.config.start { .Earliest => -2, .Latest => -1, .Fail => fail .NoOffset }
+        let wanted: Vec<PartitionOffset> = []
+        for p in c.positions {
+            if p.offset == NO_OFFSET && p.leader == id {
+                wanted.push(PartitionOffset { topic: p.topic.name.clone(), partition: p.partition, offset: time })
+            }
+        }
+        let i = c.leader(id)?
+        let results = c.peers[i].conn.list_offsets(wanted)?
+        for r in c.checked(wanted, move results)? {
+            if r.error_code != 0 { fail .Broker(r.error_code) }
+            if r.offset < 0 { fail .Malformed }
+            c.positions[r.position].offset = r.offset
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Checked {
+    position: u64,
+    error_code: i16,
+    offset: i64,
+}
+
+/// Fails if the broker did not answer for exactly the partitions in `wanted`.
+priv fn Consumer.checked(
+    c: Consumer,
+    wanted: [PartitionOffset],
+    move results: Vec<OffsetResult>,
+) -> Vec<Checked> fails { Error } {
+    if results.len() != wanted.len() { fail .Malformed }
+    let all: Vec<Checked> = []
+    for r in results {
+        let .Some(position) = position_of(c.positions, r.topic, r.partition) else { fail .Malformed }
+        if all.find_index({ a => a.position == position }) is .Some(_) { fail .Malformed }
+        all.push(Checked { position, error_code: r.error_code, offset: r.offset })
+    }
+    all
+}
+
+/// One fetch from each leader. Changes the positions only if all of them are successful.
+priv fn Consumer.poll_once(mut c: Consumer) -> Vec<PartitionRecords>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    c.find_offsets()?
+    let ids = c.leaders(false)
+    // First open all connections. After this, the indexes do not change.
+    for id in ids { let _ = c.leader(id)? }
+    let peers: Vec<u64> = []
+    for id in ids { peers.push(c.leader(id)?) }
+
+    let limits = c.config.limits
+    // A broker without new records must not slow down a broker that has more.
+    if c.busy && ids.len() > 1 { limits.max_wait_ms = 0 }
+
+    // All brokers wait at the same time. Read each answer, also after an error, because an open
+    // connection must not have an old answer.
+    let error: Option<Error> = .None
+    let sent: Vec<(u64, Sent)> = []
+    for i in 0..ids.len() {
+        let topics = c.fetch_topics(ids[i])
+        try { sent.push((peers[i], c.peers[peers[i]].conn.send_fetch(topics, limits)?)) } catch { e => error = .Some(e) }
+    }
+    let responses: Vec<FetchResponse> = []
+    for (i, s) in sent {
+        try { responses.push(c.peers[i].conn.receive_fetch(s)?) } catch { e => error = .Some(e) }
+    }
+    if error is .Some(e) { fail e }
+    c.use_responses(responses)?
+}
+
+/// The fetch request for one leader.
+priv fn Consumer.fetch_topics(c: Consumer, leader: i32) -> Vec<FetchTopicRequest> {
+    let topics: Vec<FetchTopicRequest> = []
+    for i in c.order {
+        let p = c.positions[i]
+        if p.leader != leader { continue }
+        let wanted = FetchPartitionRequest { partition: p.partition, offset: p.offset }
+        match topics.find_index({ t => t.topic.name == p.topic.name }) {
+            .Some(t) => topics[t].partitions.push(wanted),
+            .None => topics.push(FetchTopicRequest { topic: p.topic.clone(), partitions: [wanted] }),
+        }
+    }
+    topics
+}
+
+priv fn Consumer.use_responses(mut c: Consumer, responses: [FetchResponse]) -> Vec<PartitionRecords> fails { Error } {
+    let error: Option<Error> = .None
+    let records: Vec<PartitionRecords> = []
+    let moved: Vec<(u64, i64)> = []
+    for f in responses {
+        for t in 0..f.topics.len() {
+            for n in 0..f.topics[t].partitions.len() {
+                let p = f.topics[t].partitions[n]
+                let .Some(i) = c.positions.find_index { x => x.partition == p.partition && f.topics[t].key.matches(x.topic) } else {
+                    fail .Malformed
+                }
+                if p.error_code != 0 {
+                    // The next try uses `start`.
+                    if p.error_code == OFFSET_OUT_OF_RANGE { c.positions[i].offset = NO_OFFSET }
+                    error = .Some(.Broker(p.error_code))
+                    continue
+                }
+                let set = f.record_set(t, n)
+                if set.len() == 0 { continue }
+                let rs = RecordSet.decode(set, c.positions[i].offset)?
+                moved.push((i, rs.next_offset))
+                if rs.len() > 0 {
+                    records.push(PartitionRecords {
+                        topic: c.positions[i].topic.name.clone(),
+                        partition: p.partition,
+                        records: move rs,
+                    })
+                }
+            }
+        }
+    }
+    if error is .Some(e) { fail e }
+
+    // Kafka can return only the first partitions of a request, so the partitions that had records
+    // go to the end.
+    for (i, next_offset) in moved {
+        c.positions[i].offset = next_offset
+        c.order.retain { x => x != i }
+        c.order.push(i)
+    }
+    c.busy = !moved.is_empty()
+    records
+}
+
+priv fn Consumer.load_saved_offsets(mut c: Consumer, group: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let wanted: Vec<PartitionOffset> = []
+    for p in c.positions {
+        wanted.push(PartitionOffset { topic: p.topic.name.clone(), partition: p.partition, offset: 0 })
+    }
+    let deadline = deadline_after(c.config.connection.timeout_ms.to_u64())
+    while true {
+        let loaded: Result<Vec<OffsetResult>, Error> = try {
+            let i = c.coordinator_peer(group)?
+            .Ok(c.peers[i].conn.offset_fetch(group, wanted)?)
+        } catch { e => .Err(e) }
+        match move loaded {
+            .Err(e) => c.wait_for_coordinator(e, deadline)?,
+            .Ok(results) => {
+                for r in c.checked(wanted, move results)? {
+                    if r.error_code != 0 { fail .Broker(r.error_code) }
+                    c.positions[r.position].offset = r.offset
+                    c.positions[r.position].saved = r.offset
+                }
+                return
+            }
+        }
+    }
+}
+
+priv fn Consumer.commit_once(mut c: Consumer, group: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let wanted: Vec<PartitionOffset> = []
+    for p in c.positions {
+        if p.offset != NO_OFFSET && p.offset != p.saved {
+            wanted.push(PartitionOffset { topic: p.topic.name.clone(), partition: p.partition, offset: p.offset })
+        }
+    }
+    if wanted.is_empty() { return }
+    let i = c.coordinator_peer(group)?
+    let results = c.peers[i].conn.offset_commit(group, wanted)?
+    let error: Option<Error> = .None
+    for r in c.checked(wanted, move results)? {
+        if r.error_code == 0 {
+            c.positions[r.position].saved = c.positions[r.position].offset
+        } else {
+            error = .Some(.Broker(r.error_code))
+        }
+    }
+    if error is .Some(e) { fail e }
+}
+
+/// The index of an open connection to the coordinator.
+priv fn Consumer.coordinator_peer(mut c: Consumer, group: str) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if c.coordinator is .None { c.coordinator = .Some(c.find_coordinator(group)?) }
+    let .Some(a) = c.coordinator.clone() else { fail .Broker(COORDINATOR_NOT_AVAILABLE) }
+    c.peer(a)?
+}
+
+priv fn Consumer.find_coordinator(mut c: Consumer, group: str) -> Address
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let last: Error = .Broker(COORDINATOR_NOT_AVAILABLE)
+    for a in c.all_addresses() {
+        try {
+            let i = c.peer(a)?
+            return c.peers[i].conn.find_coordinator(group)?
+        } catch { e => last = e }
+    }
+    fail last
+}
+
+/// Kafka needs some seconds for the first group of a cluster, or if the coordinator stops. Returns
+/// if it is useful to try again, and fails with `e` if not.
+priv fn Consumer.wait_for_coordinator(mut c: Consumer, e: Error, deadline: u64)
+    needs { std.sys.Clock }
+    fails { Error }
+{
+    let moved = match e {
+        .Broker(code) => code == COORDINATOR_LOAD_IN_PROGRESS || code == COORDINATOR_NOT_AVAILABLE || code == NOT_COORDINATOR,
+        _ => can_retry(e),
+    }
+    if !moved || std.sys.Clock.now() >= deadline { fail e }
+    c.coordinator = .None
+    std.sys.Clock.sleep(std.time.millis(COORDINATOR_RETRY_MS))
+}

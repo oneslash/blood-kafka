@@ -19,7 +19,10 @@ pub fn broker_tests.main()
     }
     fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
 {
-    create_topics("records large from-java compressed java-gzip java-snappy java-lz4 java-zstd")?
+    // Broker 1 is the leader of both partitions.
+    create_topics("1,1", "records large from-java compressed java-gzip java-snappy java-lz4 java-zstd turns")?
+    // Each broker is the leader of one partition. Both brokers have both partitions.
+    create_topics("1:2,2:1", "two-brokers one-is-quiet")?
 
     let c = kafka.Connection.connect(HOST, PORT, kafka.Config { timeout_ms: 20_000 })?
     defer c.close()
@@ -40,6 +43,7 @@ pub fn broker_tests.main()
     passed("requests and responses of 2 MB")
     nothing_to_fetch(mut c)?
     passed("fetch without new records, and an offset out of range")
+    test_consumer(mut c)?
     broker_stops(mut c)?
     passed("the broker stops")
 }
@@ -52,14 +56,15 @@ priv fn metadata(mut c: kafka.Connection)
     assert unknown.topics.len() == 1 && unknown.topics[0].error_code == UNKNOWN_TOPIC
 
     let m = c.metadata(["records"])?
-    assert m.brokers.len() == 1 && m.topics.len() == 1
+    assert m.brokers.len() == 2 && m.topics.len() == 1
     let t = m.topics[0]
     assert t.error_code == 0 && t.topic.name == "records"
     assert t.partitions.len() == 2
-    for p in t.partitions { assert p.error_code == 0 && p.leader == m.brokers[0].node_id }
+    for p in t.partitions { assert p.error_code == 0 && p.leader == 1 }
 
     // The address in the metadata is correct.
-    let leader = kafka.Connection.connect(m.brokers[0].host, m.brokers[0].port.to_u16(), kafka.Config {})?
+    let b = m.brokers[if m.brokers[0].node_id == 1 { 0u64 } else { 1u64 }]
+    let leader = kafka.Connection.connect(b.host, b.port.to_u16(), kafka.Config {})?
     defer leader.close()
     let found = false
     for topic in leader.metadata([])?.topics { found = found || topic.topic == t.topic }
@@ -300,9 +305,10 @@ priv fn fetch(mut c: kafka.Connection, topic: kafka.Topic, offsets: [i64; 2]) ->
     f
 }
 
-/// `names` has a space between the names. If a topic is not created, its test fails.
-priv fn create_topics(names: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    let create = "${TOOLS}/kafka-topics.sh ${SERVER} --create --partitions 2 --topic"
+/// `brokers` has the brokers of each partition. The first one is the leader. `names` has a space
+/// between the names. If a topic is not created, its test fails.
+priv fn create_topics(brokers: str, names: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let create = "${TOOLS}/kafka-topics.sh ${SERVER} --create --replica-assignment ${brokers} --topic"
     let _ = in_container("for t in ${names}; do ${create} $$t & done; wait")?
 }
 
