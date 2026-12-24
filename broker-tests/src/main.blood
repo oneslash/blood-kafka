@@ -23,7 +23,7 @@ pub fn broker_tests.main()
     // Broker 1 is the leader of both partitions.
     create_topics("1,1", "records large large-tls from-java compressed java-gzip java-snappy java-lz4 java-zstd turns sizes")?
     // Each broker is the leader of one partition. Both brokers have both partitions.
-    create_topics("1:2,2:1", "two-brokers one-is-quiet idle")?
+    create_topics("1:2,2:1", "two-brokers one-is-quiet idle ipv6")?
     // The same, but each partition is only on its leader.
     create_topics("1,2", "one-copy")?
     create_topics("1,2,1,2,1,2", "keys")?
@@ -51,7 +51,15 @@ pub fn broker_tests.main()
     test_security()?
     test_producer(mut c)?
     test_consumer(mut c)?
-    broker_stops(mut c)?
+    rolling_restart()?
+    passed("both brokers restart, and the producer and the consumer do not lose a record")
+
+    // The restart closed the first connection.
+    let next = kafka.Connection.connect(HOST, PORT, kafka.Config { timeout_ms: 20_000 })?
+    defer next.close()
+    leader_stops(mut next)?
+    passed("a broker stops, and the consumer and the producer continue with the other broker")
+    broker_stops(mut next)?
     passed("the broker stops")
 }
 
