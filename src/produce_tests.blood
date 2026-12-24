@@ -63,7 +63,7 @@ test "Produce reads record errors and the error message" {
 test "Produce request" {
     let b = BatchBuilder.new()
     b.push(1000, .None, .Some("a"), [])?
-    let batch = b.finish()?
+    let batch = b.finish(.None)?
     let topics: Vec<ProduceTopicRequest> = [ProduceTopicRequest {
         topic: Topic { name: "smoke", id: SOME_ID },
         partitions: [ProducePartitionRequest { partition: 0, batch: move batch }],

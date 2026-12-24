@@ -1,0 +1,184 @@
+namespace kafka
+
+priv const COMPRESSED: [Compression; 4] = [.Gzip, .Snappy, .Lz4, .Zstd]
+
+/// `count` records with this value, from offset `base_offset`.
+priv fn batch_of(count: u64, value: [u8], base_offset: u64, c: Compression) -> Vec<u8> fails { Error } {
+    let b = BatchBuilder.new()
+    for _ in 0..count { b.push(1000, .None, .Some(value), [])? }
+    let w = std.bytes.Bytes.from_vec(b.finish(c)?)
+    // The broker sets the base offset. The CRC does not include it.
+    w.put_u64_be(0, base_offset)
+    w.into_vec()
+}
+
+priv fn limit_error(set: [u8], max_bytes: u64) -> Option<Error> {
+    try {
+        let _ = RecordSet.decode_with_limit(set, 0, max_bytes)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+/// The "java" files are from the console producer of Kafka 4.4.0. "librdkafka_snappy" is from
+/// librdkafka 2.16.0, and has no Java snappy header.
+test "real compressed batches" {
+    provide { std.sys.SystemFs } {
+        for name in ["java_gzip", "java_snappy", "java_lz4", "java_zstd", "librdkafka_snappy"] {
+            let set = std.sys.Fs.read("test-data/batches/${name}.bin")?
+            let rs = RecordSet.decode(set, 0)?
+            assert rs.len() == 2000 && rs.next_offset == 2000
+            for i in 0..rs.len() {
+                let r = rs.record(i)
+                let text = "record number ${i}"
+                let want: [u8] = text
+                assert r.offset == i.to_i64()
+                assert r.value is .Some(v) && v == want
+            }
+        }
+    }
+}
+
+test "all formats read back the same" {
+    for c in [Compression.None, .Gzip, .Snappy, .Lz4, .Zstd] {
+        let b = BatchBuilder.new()
+        // Longer than one LZ4 block (64 KiB) and one zstd block (128 KiB).
+        let long: Vec<u8> = []
+        for i in 0..200_000u64 { long.push((i * i / 7).to_u8()) }
+        b.push(1000, .Some("key"), .Some(long), [Header { key: "h", value: .Some("1") }])?
+        b.push(2000, .None, .Some(""), [])?
+        let set = b.finish(c)?
+        assert std.bytes.load_u16_be(set, 21) == compression_bits(c).to_u16()
+
+        let rs = RecordSet.decode(set, 0)?
+        assert rs.len() == 2 && rs.next_offset == 2
+        assert rs.record(0).key is .Some(k) && k == b"key"
+        assert rs.record(0).value is .Some(v) && v == long.view_of()
+        assert rs.header(0, 0).value is .Some(h) && h == b"1"
+        assert rs.record(1).timestamp == 2000
+        assert rs.record(1).value is .Some(e) && e.len() == 0
+        // The positions are also correct if the first record is dropped.
+        let second = RecordSet.decode(set, 1)?
+        assert second.len() == 1 && second.record(0).offset == 1
+    }
+}
+
+test "a small batch cannot use much memory" {
+    let zeros = Vec.filled<u8>(5_000_000, 0)
+    for c in COMPRESSED {
+        let bomb = batch_of(1, zeros, 0, c)?
+        assert bomb.len() < 300_000
+        assert limit_error(bomb, 4_000_000) == .Some(.TooLarge)
+        assert limit_error(bomb, 6_000_000) is .None
+    }
+    // Not compressed.
+    assert limit_error(batch_of(1, zeros, 0, .None)?, 4_000_000) == .Some(.TooLarge)
+
+    // The records use more memory than their bytes.
+    let small = batch_of(1000, b"", 0, .Gzip)?
+    assert limit_error(small, 20_000) == .Some(.TooLarge)
+    assert limit_error(small, 1_000_000) is .None
+
+    // So do the headers.
+    let b = BatchBuilder.new()
+    b.push(0, .None, .None, Vec.filled<Header>(1000, Header { key: "", value: .None }))?
+    let headers = b.finish(.Gzip)?
+    assert limit_error(headers, 20_000) == .Some(.TooLarge)
+    assert limit_error(headers, 1_000_000) is .None
+}
+
+test "at the limit, the next fetch continues with the next batch" {
+    let value = Vec.filled<u8>(10_000, 7)
+    for c in [Compression.None, .Gzip, .Snappy, .Lz4, .Zstd] {
+        let set = batch_of(3, value, 0, c)?
+        set.push_bytes(batch_of(3, value, 3, c)?)
+        set.push_bytes(batch_of(1, value, 6, c)?)
+
+        let first = RecordSet.decode_with_limit(set, 0, 50_000)?
+        assert first.len() == 3 && first.next_offset == 3
+        // The dropped batches 1 and 2 do not count.
+        let rest = RecordSet.decode_with_limit(set, first.next_offset, 50_000)?
+        assert rest.len() == 4 && rest.next_offset == 7
+        assert rest.record(0).offset == 3
+        assert rest.record(3).value is .Some(v) && v == value.view_of()
+        // The limit is less than one batch.
+        assert limit_error(set, 20_000) == .Some(.TooLarge)
+    }
+
+    // The limit is in the middle of the second batch. The records before it must not stay, because
+    // the next fetch reads them again.
+    let two = batch_of(100, b"", 0, .None)?
+    two.push_bytes(batch_of(100, b"", 100, .None)?)
+    let half = RecordSet.decode_with_limit(two, 0, 150 * (std.mem.size_of<RecordPos>() + 8))?
+    assert half.len() == 100 && half.next_offset == 100
+}
+
+/// Every value of every byte, with a correct CRC, and every shorter length. A trap stops the test.
+test "damaged compressed data cannot cause a trap" {
+    for c in COMPRESSED {
+        let b = BatchBuilder.new()
+        for _ in 0..4 { b.push(1000, .None, .Some("aaaaaaaaaaaaaaaaaaaaaaaa"), [])? }
+        let payload = compress(b.records.view_of(), c)?
+        let batch = TestBatch { attributes: compression_bits(c), count: 4, last_offset_delta: 3 }
+        assert records_error(build(batch, payload)) is .None
+
+        for n in 0..payload.len() { assert records_error(build(batch, payload[0..n])) is .Some(_) }
+        for i in 0..payload.len() {
+            let bad = payload.clone()
+            for value in 0..256 {
+                bad[i] = value.to_u8()
+                let error = records_error(build(batch, bad))
+                assert error is .None || bad[i] != payload[i]
+            }
+        }
+    }
+}
+
+test "the limit is exact for all formats" {
+    for c in [Compression.None, .Gzip, .Snappy, .Lz4, .Zstd] {
+        let data = compress(b"aaaaaaaaaaaaaaaaaaaa", c)?
+        assert decompress_error(data, c, 20) is .None
+        assert decompress_error(data, c, 19) == .Some(.TooLarge)
+    }
+}
+
+test "the two forms of snappy" {
+    let one = snappy.compress(b"\x0e\x00\x00\x00\x01\x02a\x00")?
+    let two = snappy.compress(b"\x0e\x00\x00\x02\x01\x02b\x00")?
+    let batch = TestBatch { attributes: 2, count: 2, last_offset_delta: 1 }
+
+    let java = std.bytes.Bytes.new()
+    java.push_bytes(JAVA_SNAPPY_HEADER)
+    java.push_u32_be(one.len().to_u32())
+    java.push_bytes(one)
+    java.push_u32_be(two.len().to_u32())
+    java.push_bytes(two)
+    let rs = RecordSet.decode(build(batch, java.view_of()), 0)?
+    assert rs.len() == 2
+    assert rs.record(1).value is .Some(v) && v == b"b"
+
+    // The limit is for all chunks together.
+    let out: Vec<u8> = []
+    decompress(java.view_of(), .Snappy, 16, mut out)?
+    assert out.len() == 16
+    assert decompress_error(java.view_of(), .Snappy, 15) == .Some(.TooLarge)
+
+    // Without the Java header, it is one block.
+    let plain = snappy.compress(b"\x0e\x00\x00\x00\x01\x02a\x00\x0e\x00\x00\x02\x01\x02b\x00")?
+    assert RecordSet.decode(build(batch, plain), 0)?.len() == 2
+
+    // With the Java magic bytes, it is never one block: version 2, then a cut header.
+    let version2 = java.view_of().to_vec()
+    version2[11] = 2
+    assert decompress_error(version2, .Snappy, 100) == .Some(.Malformed)
+    assert decompress_error(java.view_of()[0..12], .Snappy, 100) == .Some(.UnexpectedEof)
+    // A chunk that is longer than the data.
+    assert decompress_error(java.view_of()[0..java.len() - 1], .Snappy, 100) == .Some(.UnexpectedEof)
+}
+
+priv fn decompress_error(data: [u8], c: Compression, limit: u64) -> Option<Error> {
+    let out: Vec<u8> = []
+    try {
+        decompress(data, c, limit, mut out)?
+        .None
+    } catch { e => .Some(e) }
+}

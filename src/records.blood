@@ -1,12 +1,13 @@
-/// RecordBatch v2, not compressed.
+/// Decoder for RecordBatch v2.
 namespace kafka
 
 priv const MAGIC_V2: u8 = 2
 /// Size of the base offset and the batch length.
 priv const BATCH_PREFIX: u64 = 12
-priv const COMPRESSION_MASK: i16 = 0x07
 priv const LOG_APPEND_TIME_FLAG: i16 = 0x08
 priv const CONTROL_FLAG: i16 = 0x20
+/// 64 MiB.
+pub const DEFAULT_MAX_BYTES: u64 = 67_108_864
 
 @derive(Copy, Eq, Show)
 pub enum TimestampType {
@@ -30,11 +31,10 @@ priv struct RecordPos {
     headers: Span,
 }
 
-/// The decoded records of one partition.
-///
-/// It keeps positions and not bytes, so it can move freely. Give `record` and `header` the same
-/// bytes that `decode` got.
+/// The decoded records of one partition. It owns the bytes of the records.
 pub struct RecordSet {
+    /// The records of all batches, not compressed. All positions are positions in this.
+    priv data: Vec<u8>,
     priv records: Vec<RecordPos>,
     priv headers: Vec<HeaderPos>,
     /// The offset for the next fetch.
@@ -63,7 +63,16 @@ pub struct Header {
 ///
 /// Brokers can cut the last batch, so an incomplete last batch is not an error.
 pub fn RecordSet.decode(set: [u8], requested: i64) -> RecordSet fails { Error } {
-    let out = RecordSet { records: [], headers: [], next_offset: requested }
+    RecordSet.decode_with_limit(set, requested, DEFAULT_MAX_BYTES)?
+}
+
+/// Same as `decode`, but with your own limit for the memory of the decompressed bytes, the records
+/// and the headers.
+///
+/// At the limit, it stops after the last complete batch. The next fetch from `next_offset` gets the
+/// other batches. It fails with `TooLarge` only if the first batch is larger than the limit.
+pub fn RecordSet.decode_with_limit(set: [u8], requested: i64, max_bytes: u64) -> RecordSet fails { Error } {
+    let out = RecordSet { data: [], records: [], headers: [], next_offset: requested }
     let r = std.bytes.Reader.new(set)
     while r.remaining() >= BATCH_PREFIX {
         let base_offset = read_i64(mut r)?
@@ -71,32 +80,50 @@ pub fn RecordSet.decode(set: [u8], requested: i64) -> RecordSet fails { Error } 
         if base_offset < 0 || length < 0 { fail .Malformed }
         if length.to_u64() > r.remaining() { break }
         let batch = read_span(mut r, length.to_u64())?
-        read_batch(set, batch, base_offset, requested, mut out)?
+
+        let (data, records, headers) = (out.data.len(), out.records.len(), out.headers.len())
+        let complete = try {
+            read_batch(set, batch, base_offset, requested, max_bytes, mut out)?
+            true
+        } catch { e => if e == .TooLarge && out.next_offset > requested { false } else { fail e } }
+        if !complete || out.records.len() == records {
+            out.data.truncate(data)
+            out.records.truncate(records)
+            out.headers.truncate(headers)
+        }
+        if !complete { break }
     }
     out
 }
 
 pub fn RecordSet.len(rs: RecordSet) -> u64 { rs.records.len() }
 
-/// Record `i` of `rs`. Traps if `i` is not less than `rs.len()`.
-pub fn RecordSet.record(rs: RecordSet, set: [u8], i: u64) -> Record from { set } {
+/// Record `i`. Traps if `i` is not less than `rs.len()`.
+pub fn RecordSet.record(rs: RecordSet, i: u64) -> Record from { rs } {
     let p = rs.records[i]
     Record {
         offset: p.offset,
         timestamp: p.timestamp,
         timestamp_type: p.timestamp_type,
-        key: view_span(set, p.key),
-        value: view_span(set, p.value),
+        key: view_span(rs.data, p.key),
+        value: view_span(rs.data, p.value),
         header_count: p.headers.to - p.headers.from,
     }
 }
 
 /// Header `j` of record `i`. Traps if `j` is not less than the `header_count` of the record.
-pub fn RecordSet.header(rs: RecordSet, set: [u8], i: u64, j: u64) -> Header from { set } {
+pub fn RecordSet.header(rs: RecordSet, i: u64, j: u64) -> Header from { rs } {
     let range = rs.records[i].headers
     assert j < range.to - range.from
     let p = rs.headers[range.from + j]
-    Header { key: set[p.key.from..p.key.to], value: view_span(set, p.value) }
+    Header { key: rs.data[p.key.from..p.key.to], value: view_span(rs.data, p.value) }
+}
+
+/// The memory that the limit counts.
+priv fn RecordSet.size(rs: RecordSet) -> u64 {
+    rs.data.len()
+        + rs.records.len() * std.mem.size_of<RecordPos>()
+        + rs.headers.len() * std.mem.size_of<HeaderPos>()
 }
 
 priv fn view_span(set: [u8], span: Option<Span>) -> Option<[u8]> from { set } {
@@ -117,6 +144,7 @@ priv fn read_batch(
     batch: Span,
     base_offset: i64,
     requested: i64,
+    max_bytes: u64,
     mut out: RecordSet,
 ) fails { Error } {
     let r = reader_at(set, batch)?
@@ -137,17 +165,24 @@ priv fn read_batch(
     if last_offset_delta < 0 || count < 0 { fail .Malformed }
 
     // Control batches and compacted batches also move the offset.
-    let end_offset = add(base_offset, last_offset_delta + 1)?
-    out.next_offset = std.num.max(out.next_offset, end_offset)
+    let next_offset = std.num.max(out.next_offset, add(base_offset, last_offset_delta + 1)?)
+    if attributes & CONTROL_FLAG != 0 {
+        out.next_offset = next_offset
+        return
+    }
 
-    if attributes & CONTROL_FLAG != 0 { return }
-    if attributes & COMPRESSION_MASK != 0 { fail .UnsupportedCompression }
+    let used = out.size()
+    if used > max_bytes { fail .TooLarge }
+    let records = Span { from: out.data.len(), to: 0 }
+    decompress(set[r.pos()..batch.to], compression_of(attributes)?, max_bytes - used, mut out.data)?
+    records.to = out.data.len()
+    r = reader_at(out.data, records)?
 
     let previous_delta: i64 = -1
     for _ in 0..count.to_u64() {
         let length = read_varint(mut r)?
         if length < 0 { fail .Malformed }
-        let body = reader_at(set, read_span(mut r, length.to_u64())?)?
+        let body = reader_at(out.data, read_span(mut r, length.to_u64())?)?
 
         let _attributes = read_u8(mut body)?
         let timestamp_delta = read_varlong(mut body)?
@@ -167,7 +202,10 @@ priv fn read_batch(
         for _ in 0..header_count.to_u64() {
             let .Some(header_key) = read_record_bytes(mut body)? else { fail .Malformed }
             let header_value = read_record_bytes(mut body)?
-            if keep { out.headers.push(HeaderPos { key: header_key, value: header_value }) }
+            if keep {
+                out.headers.push(HeaderPos { key: header_key, value: header_value })
+                if out.size() > max_bytes { fail .TooLarge }
+            }
         }
         if !body.is_empty() { fail .Malformed }
 
@@ -181,9 +219,11 @@ priv fn read_batch(
                 value,
                 headers: Span { from: first_header, to: out.headers.len() },
             })
+            if out.size() > max_bytes { fail .TooLarge }
         }
     }
     if !r.is_empty() { fail .Malformed }
+    out.next_offset = next_offset
 }
 
 /// Bytes with a signed varint length. A negative length is null.

@@ -17,7 +17,7 @@ priv fn assert_real_record(f: FetchResponse) fails { Error } {
     let set = f.record_set(0, 0)
     let rs = RecordSet.decode(set, 0)?
     assert rs.len() == 1 && rs.next_offset == 1
-    let r = rs.record(set, 0)
+    let r = rs.record(0)
     assert r.offset == 0 && r.header_count == 0
     assert r.timestamp == 1_797_752_972_493 && r.timestamp_type == .CreateTime
     assert r.key is .None

@@ -1,4 +1,4 @@
-/// Encoder for RecordBatch v2, not compressed.
+/// Encoder for RecordBatch v2.
 namespace kafka
 
 /// Collects the records of one partition for a produce request.
@@ -44,7 +44,7 @@ pub fn BatchBuilder.push(
 }
 
 /// The encoded batch. Fails with `InvalidInput` if there are no records.
-pub fn BatchBuilder.finish(move b: BatchBuilder) -> Vec<u8> fails { Error } {
+pub fn BatchBuilder.finish(move b: BatchBuilder, compression: Compression) -> Vec<u8> fails { Error } {
     if b.count == 0 { fail .InvalidInput }
     let w = std.bytes.Bytes.new()
     write_i64(mut w, 0) // base offset: the broker sets it
@@ -52,7 +52,7 @@ pub fn BatchBuilder.finish(move b: BatchBuilder) -> Vec<u8> fails { Error } {
     write_i32(mut w, -1) // leader epoch
     w.push_byte(MAGIC_V2)
     write_i32(mut w, 0) // CRC
-    write_i16(mut w, 0) // attributes: no compression, create time
+    write_i16(mut w, compression_bits(compression)) // attributes. The other bits are 0: create time.
     write_i32(mut w, b.count - 1) // last offset delta
     write_i64(mut w, b.base_timestamp)
     write_i64(mut w, b.max_timestamp)
@@ -60,7 +60,7 @@ pub fn BatchBuilder.finish(move b: BatchBuilder) -> Vec<u8> fails { Error } {
     write_i16(mut w, -1) // producer epoch
     write_i32(mut w, -1) // base sequence
     write_i32(mut w, b.count)
-    w.push_bytes(b.records.view_of())
+    w.push_bytes(compress(b.records.view_of(), compression)?)
 
     w.put_u32_be(BATCH_LENGTH_AT, (w.len() - BATCH_PREFIX).to_u32())
     let crc = std.hash.crc32c(w.view_of()[CRC_END..])

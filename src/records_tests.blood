@@ -41,7 +41,7 @@ priv fn records_error(set: [u8]) -> Option<Error> {
     try {
         let rs = RecordSet.decode(set, 0)?
         for i in 0..rs.len() {
-            for j in 0..rs.record(set, i).header_count { let _ = rs.header(set, i, j) }
+            for j in 0..rs.record(i).header_count { let _ = rs.header(i, j) }
         }
         .None
     } catch { e => .Some(e) }
@@ -51,7 +51,7 @@ test "one record" {
     let set = build(TestBatch {}, RECORD_A)
     let rs = RecordSet.decode(set, 0)?
     assert rs.len() == 1 && rs.next_offset == 1
-    let r = rs.record(set, 0)
+    let r = rs.record(0)
     assert r.offset == 0
     assert r.timestamp == 1000
     assert r.timestamp_type == .CreateTime
@@ -67,10 +67,10 @@ test "null is different from empty" {
         b"\x0c\x00\x00\x00\x00\x01\x00\x0c\x00\x00\x02\x01\x00\x00",
     )
     let rs = RecordSet.decode(set, 0)?
-    let first = rs.record(set, 0)
+    let first = rs.record(0)
     assert first.key is .Some(k) && k.len() == 0
     assert first.value is .None
-    let second = rs.record(set, 1)
+    let second = rs.record(1)
     assert second.key is .None
     assert second.value is .Some(v) && v.len() == 0
 }
@@ -82,14 +82,14 @@ test "headers keep their order, duplicates and nulls" {
         b"\x1a\x00\x00\x00\x01\x01\x04\x02h\x021\x02h\x01\x12\x00\x00\x02\x01\x01\x02\x02x\x00",
     )
     let rs = RecordSet.decode(set, 0)?
-    assert rs.record(set, 0).header_count == 2
-    let h0 = rs.header(set, 0, 0)
+    assert rs.record(0).header_count == 2
+    let h0 = rs.header(0, 0)
     assert h0.key == b"h"
     assert h0.value is .Some(v) && v == b"1"
-    let h1 = rs.header(set, 0, 1)
+    let h1 = rs.header(0, 1)
     assert h1.key == b"h" && h1.value is .None
-    assert rs.record(set, 1).header_count == 1
-    let h2 = rs.header(set, 1, 0)
+    assert rs.record(1).header_count == 1
+    let h2 = rs.header(1, 0)
     assert h2.key == b"x"
     assert h2.value is .Some(e) && e.len() == 0
 }
@@ -98,10 +98,10 @@ test "timestamps" {
     // Timestamp delta -5.
     let earlier: [u8; 8] = b"\x0e\x00\x09\x00\x01\x02a\x00"
     let created = build(TestBatch {}, earlier)
-    assert RecordSet.decode(created, 0)?.record(created, 0).timestamp == 995
+    assert RecordSet.decode(created, 0)?.record(0).timestamp == 995
 
     let appended = build(TestBatch { attributes: 0x08 }, earlier)
-    let r = RecordSet.decode(appended, 0)?.record(appended, 0)
+    let r = RecordSet.decode(appended, 0)?.record(0)
     assert r.timestamp == 2000 && r.timestamp_type == .LogAppendTime
 
     assert records_error(build(TestBatch { base_timestamp: std.i64.MIN }, earlier)) == .Some(.Malformed)
@@ -112,7 +112,7 @@ test "records before the requested offset are dropped" {
     let set = build(TestBatch { base_offset: 10, count: 2, last_offset_delta: 1 }, two)
     let rs = RecordSet.decode(set, 11)?
     assert rs.len() == 1 && rs.next_offset == 12
-    let r = rs.record(set, 0)
+    let r = rs.record(0)
     assert r.offset == 11
     assert r.value is .Some(v) && v == b"b"
 
@@ -162,7 +162,7 @@ test "a change in the CRC or after it gives BadCrc" {
 
 test "unsupported batches" {
     assert records_error(build(TestBatch { magic: 1 }, RECORD_A)) == .Some(.UnsupportedMagic)
-    assert records_error(build(TestBatch { attributes: 1 }, RECORD_A)) == .Some(.UnsupportedCompression)
+    assert records_error(build(TestBatch { attributes: 5 }, RECORD_A)) == .Some(.UnsupportedCompression)
 }
 
 test "record offsets must be in the batch and must increase" {
