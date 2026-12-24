@@ -40,12 +40,17 @@ fn Cluster.close(move c: Cluster) needs { std.sys.Net, std.sys.Poll } {
     Vec.drain_with(move peers) { move p => close_peer(move p) }
 }
 
-/// "host:port"
+/// "host:port", or "[address]:port" for an IPv6 address.
 priv fn parse_host(s: str) -> Address fails { Error } {
     let pair = std.text.rsplit_once(s, ":") catch { std.NotFound {} => fail Error.InvalidInput }
     let port = std.text.parse_u64(pair.after) catch { _ => fail Error.InvalidInput }
-    if pair.before.is_empty() || port < 1 || port > 65_535 { fail .InvalidInput }
-    Address { host: pair.before.clone(), port: port.to_u16() }
+    let host = if std.text.starts_with(pair.before, "[") && std.text.ends_with(pair.before, "]") {
+        pair.before[1..pair.before.len() - 1].clone()
+    } else {
+        pair.before.clone()
+    }
+    if host.is_empty() || port < 1 || port > 65_535 { fail .InvalidInput }
+    Address { host, port: port.to_u16() }
 }
 
 /// Gets the metadata of these topics from any broker, and updates the brokers.

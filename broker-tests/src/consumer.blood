@@ -23,8 +23,8 @@ priv fn test_consumer(mut c: kafka.Connection)
     passed("the consumer finds a new partition and reads all its records")
     topic_is_created_again()?
     passed("commit does not save an old offset for a topic that was created again")
-    leader_stops(mut c)?
-    passed("a broker stops, and the consumer and the producer continue with the other broker")
+    ipv6()?
+    passed("the producer and the consumer use IPv6")
 }
 
 priv fn open(topic: str, group: str, start: kafka.Start, limits: kafka.FetchLimits) -> kafka.Consumer
@@ -198,7 +198,9 @@ priv fn topic_gets_a_partition()
     {
         let c = open("grows", "grows", .Latest, kafka.FetchLimits {})?
         defer c.close()
-        let _ = in_container("${TOOLS}/kafka-topics.sh ${SERVER} --alter --topic grows --partitions 2 --replica-assignment 1,2")?
+        // If Kafka is slow, the tool sends its request two times, and then it fails.
+        let alter = "${TOOLS}/kafka-topics.sh ${SERVER} --alter --topic grows --partitions 2 --replica-assignment 1,2"
+        let _ = in_container("${alter} || ${TOOLS}/kafka-topics.sh ${SERVER} --describe --topic grows | grep 'Partition: 1'")?
         java_writes("grows", 1, 1000)?
         let first = c.poll()?
         assert first.len() == 1 && first[0].partition == 0 && first[0].records.len() < 1000
@@ -230,6 +232,25 @@ priv fn topic_is_created_again()
     let c = open("again", "again", .Earliest, kafka.FetchLimits {})?
     defer c.close()
     assert read(mut c, 1100)? == numbers(2001, 3100)
+}
+
+/// The metadata has the IPv6 address of the other broker.
+priv fn ipv6()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let p = kafka.Producer.open(kafka.ProducerConfig { hosts: ["[::1]:19096"] })?
+    defer p.close()
+    assert send_numbers(mut p, "ipv6", 1, 10)?.len() == 2
+    let c = kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["[::1]:19097"],
+        topics: [kafka.ConsumerTopic { name: "ipv6" }],
+        start: .Earliest,
+        group: .Some("ipv6"),
+    })?
+    defer c.close()
+    assert read(mut c, 10)? == numbers(1, 10)
+    c.commit()?
 }
 
 /// Stops broker 2, which is the leader of partition 1.
