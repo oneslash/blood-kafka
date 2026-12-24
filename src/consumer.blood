@@ -41,6 +41,9 @@ pub struct ConsumerConfig {
     /// this group: you choose the partitions of each consumer.
     pub group: Option<str> = .None,
     pub limits: FetchLimits = FetchLimits {},
+    /// The most memory for the decompressed records of one partition in one `poll`. If one batch needs
+    /// more, `poll` fails with `TooLarge`.
+    pub max_records_bytes: u64 = DEFAULT_MAX_BYTES,
     pub connection: Config = Config {},
 }
 
@@ -92,6 +95,7 @@ pub linear struct Consumer {
     priv start: Start,
     priv group: Option<str>,
     priv limits: FetchLimits,
+    priv max_records_bytes: u64,
     priv cluster: Cluster,
     priv positions: Vec<Position>,
     /// Indexes in `positions`, in the order for the next fetch.
@@ -115,7 +119,7 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let ConsumerConfig { hosts, topics, start, group, limits, connection } = move config
+    let ConsumerConfig { hosts, topics, start, group, limits, max_records_bytes, connection } = move config
     if topics.is_empty() { fail .InvalidInput }
     let cluster = Cluster.new(hosts, move connection)?
     let c = Consumer {
@@ -123,6 +127,7 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
         start,
         group: move group,
         limits,
+        max_records_bytes,
         cluster: move cluster,
         positions: [],
         order: [],
@@ -145,7 +150,7 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
 /// Does not save the position. Call `commit` before it.
 pub fn Consumer.close(move c: Consumer) needs { std.sys.Net, std.sys.Poll } {
     let Consumer {
-        save_all_at: _,
+        save_all_at: _, max_records_bytes: _,
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
         retry: _, valid_until: _,
     } = move c
@@ -510,7 +515,7 @@ priv fn Consumer.use_response(mut c: Consumer, f: FetchResponse, mut records: Ve
             c.order.retain { x => x != i }
             c.order.push(i)
 
-            let rs = RecordSet.decode(set, c.positions[i].offset) catch { e => {
+            let rs = RecordSet.decode_with_limit(set, c.positions[i].offset, c.max_records_bytes) catch { e => {
                 c.report(e, .Some(i))
                 continue
             } }

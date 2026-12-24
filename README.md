@@ -120,6 +120,8 @@ pub fn main()
 - `ConsumerTopic { name: "events", partitions: [0, 1] }` reads only these partitions. Without
   `partitions`, the consumer reads all of them. It finds new partitions after at most 5 minutes, and
   reads them from their first record, also with `.Latest`.
+- If one batch needs more than 64 MiB after decompression, `poll` fails with `TooLarge`. Then use a
+  higher `max_records_bytes`.
 
 ## TLS and login
 
