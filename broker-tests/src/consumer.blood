@@ -219,14 +219,18 @@ priv fn topic_is_created_again()
 {
     create_topics("1", "again")?
     java_writes("again", 1, 1000)?
+    let p = open_producer()?
+    defer p.close()
+    let _ = send_numbers(mut p, "again", 1001, 1001)?
     {
         let c = open("again", "again", .Earliest, kafka.FetchLimits {})?
         defer c.close()
-        assert read(mut c, 1000)?.len() == 1000
+        assert read(mut c, 1001)?.len() == 1001
         let _ = in_container("${TOOLS}/kafka-topics.sh ${SERVER} --delete --topic again")?
         create_topics("1", "again")?
         // The old offset is also an offset of the new topic.
-        java_writes("again", 2001, 3100)?
+        java_writes("again", 2001, 3099)?
+        let _ = send_numbers(mut p, "again", 3100, 3100)?
         c.commit()?
     }
     let c = open("again", "again", .Earliest, kafka.FetchLimits {})?
@@ -239,7 +243,7 @@ priv fn ipv6()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error, kafka.PollError }
 {
-    let p = kafka.Producer.open(kafka.ProducerConfig { hosts: ["[::1]:19096"] })?
+    let p = kafka.Producer.open(kafka.ProducerConfig { hosts: ["[::1]:19096"], acks: .Leader })?
     defer p.close()
     assert send_numbers(mut p, "ipv6", 1, 10)?.len() == 2
     let c = kafka.Consumer.open(kafka.ConsumerConfig {

@@ -94,6 +94,9 @@ priv fn batch_too_large()
     let results = p.send([large, kafka.ProducerRecord.new("sizes", .None, .Some("small"), [])])?
     assert results.len() == 2
     assert results[0].offset == .Err(.Broker(MESSAGE_TOO_LARGE)) && results[1].offset == .Ok(0)
+    // The next batch of each partition is good.
+    let results = send_numbers(mut p, "sizes", 1, 2)?
+    assert results[0].offset == .Ok(0) && results[1].offset == .Ok(1)
 }
 
 /// Kafka moves a partition between the brokers while the producer sends. The old leader can store the

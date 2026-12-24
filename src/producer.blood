@@ -5,6 +5,7 @@ priv const NOT_LEADER: i16 = 6
 priv const REQUEST_TIMED_OUT: i16 = 7
 priv const NOT_ENOUGH_REPLICAS: i16 = 19
 priv const NOT_ENOUGH_REPLICAS_AFTER_APPEND: i16 = 20
+priv const KAFKA_STORAGE_ERROR: i16 = 56
 priv const UNKNOWN_TOPIC_ID: i16 = 100
 
 priv const SEND_AGAIN_MS: u64 = 100
@@ -14,7 +15,8 @@ pub struct ProducerConfig {
     /// the others.
     pub hosts: Vec<str>,
     /// With `.All`, `send` can try again after each temporary problem, because Kafka does not store the
-    /// same batch two times (idempotent producer). With `.Leader`, Kafka cannot do this.
+    /// same batch two times (idempotent producer). With `.Leader`, it tries again only if Kafka surely
+    /// does not have the records.
     pub acks: Acks = .All,
     pub compression: Compression = .None,
     pub connection: Config = Config {},
@@ -144,8 +146,7 @@ pub fn Producer.send(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResu
 {
     if records.is_empty() { return [] }
     let until = deadline_after(p.cluster.config.timeout_ms.to_u64())
-    p.load_producer_id(until)?
-    p.load_topics(records, until)?
+    p.prepare(records, until)?
     let batches = p.batches(records)?
     p.send_once(mut batches, until)
     while batches.find_index({ b => !b.done }) is .Some(_) && deadline_after(SEND_AGAIN_MS) < until {
@@ -170,34 +171,54 @@ pub fn Producer.send(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResu
     results
 }
 
+/// Gets the metadata and the producer ID, if we need them. Tries again after a temporary problem.
+priv fn Producer.prepare(mut p: Producer, records: [ProducerRecord], until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    while true {
+        let ready: Result<(), Error> = try {
+            // The metadata comes first, because it can have more brokers.
+            p.load_topics(records, share(until, 2))?
+            p.load_producer_id(share(until, 2))?
+            .Ok(())
+        } catch { e => .Err(e) }
+        let .Err(e) = ready else { return }
+        let temporary = match e {
+            // A broker gets many IDs at one time from the controller. This means that it waits for them.
+            .Broker(code) => code == COORDINATOR_LOAD_IN_PROGRESS,
+            _ => can_retry(e),
+        }
+        if !temporary || deadline_after(SEND_AGAIN_MS) >= until { fail e }
+        std.sys.Clock.sleep(std.time.millis(SEND_AGAIN_MS.to_i64()))
+    }
+}
+
 /// Gets a producer ID if we need one.
 priv fn Producer.load_producer_id(mut p: Producer, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    while p.acks == .All && p.first_sequence is .None {
-        p.cluster.check_peers()
-        try { p.first_sequence = .Some(p.cluster.init_producer_id(until)?) } catch { e => {
-            // A broker gets many IDs at one time from the controller. While it waits for them, it
-            // answers with this error.
-            if e != .Broker(COORDINATOR_LOAD_IN_PROGRESS) || deadline_after(SEND_AGAIN_MS) >= until { fail e }
-            std.sys.Clock.sleep(std.time.millis(SEND_AGAIN_MS.to_i64()))
-        } }
-    }
+    if p.acks != .All || p.first_sequence is .Some(_) { return }
+    p.cluster.check_peers()
+    p.first_sequence = .Some(p.cluster.init_producer_id(until)?)
 }
 
 /// Call this when the result of the batch is final.
 priv fn Producer.set_next_sequence(mut p: Producer, b: Batch) {
     let .Some(t) = p.topic_index(b.topic.name) else { return }
-    p.topics[t].sequences.retain { s => s.0 != b.partition }
     // After an error, Kafka can still get an old request. With a new epoch, it does not matter if it
     // stored that request or not.
-    let next = match b.result {
-        .Ok(_) => Option.Some(b.sequence.after(b.records.len())),
-        .Err(_) => b.sequence.next_epoch(),
-    }
+    let same_epoch = b.result is .Ok(_) && b.topic == p.topics[t].metadata.topic
+    let next = if same_epoch { Option.Some(b.sequence.after(b.records.len())) } else { b.sequence.next_epoch() }
+    p.set_sequence(t, b.partition, next)
+}
+
+/// With `.None`, the next `send` gets a new producer ID.
+priv fn Producer.set_sequence(mut p: Producer, t: u64, partition: i32, next: Option<Sequence>) {
+    p.topics[t].sequences.retain { s => s.0 != partition }
     match next {
-        .Some(s) => p.topics[t].sequences.push((b.partition, s)),
+        .Some(s) => p.topics[t].sequences.push((partition, s)),
         .None => p.first_sequence = .None,
     }
 }
@@ -228,6 +249,11 @@ priv fn Producer.use_metadata(mut p: Producer, t: TopicMetadata) needs { std.sys
     let valid_until = deadline_after(METADATA_MAX_AGE_MS)
     match p.topic_index(t.topic.name) {
         .Some(i) => {
+            if p.topics[i].metadata.topic != t.topic {
+                // The topic was created again, so the numbers must start at 0. The new epoch is for a
+                // broker that still knows only the old topic: after it, we can come back to this topic.
+                for (partition, s) in p.topics[i].sequences.clone() { p.set_sequence(i, partition, s.next_epoch()) }
+            }
             p.topics[i].metadata = t.clone()
             p.topics[i].valid_until = valid_until
         }
@@ -276,8 +302,8 @@ priv fn Producer.batches(mut p: Producer, records: [ProducerRecord]) -> Vec<Batc
         batches[i].records.push(n)
     }
     for i in 0..batches.len() {
-        let builder = std.mem.replace(mut builders[i], BatchBuilder.new())
-        batches[i].data = (move builder).finish_as(p.compression, batches[i].sequence)?
+        let data = std.mem.replace(mut builders[i], BatchBuilder.new()).finish(p.compression)?
+        batches[i].data = with_sequence(move data, batches[i].sequence)
     }
     batches
 }
@@ -336,13 +362,23 @@ priv fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>, until: u64)
         try {
             let t = topic_metadata(m, batches[i].topic.name)?
             batches[i].leader = leader_of(t, batches[i].partition)?
-            batches[i].topic = t.topic.clone()
+            if batches[i].topic != t.topic { batches[i].use_new_topic(t.topic) }
             p.use_metadata(t)
         } catch { e => {
             batches[i].failed(e, false)
             batches[i].done = true
         } }
     }
+}
+
+/// The topic was created again. See `use_metadata`.
+priv fn Batch.use_new_topic(mut b: Batch, topic: Topic) {
+    b.topic = topic.clone()
+    if b.sequence == NO_SEQUENCE { return }
+    // Without a next epoch, only the next `send` can get a new producer ID.
+    let .Some(s) = b.sequence.next_epoch() else { b.done = true; return }
+    b.sequence = s
+    b.data = with_sequence(std.mem.replace(mut b.data, []), s)
 }
 
 /// One try failed. `unknown` means that Kafka can have the records. The batch is done if a new try
@@ -353,7 +389,7 @@ priv fn Batch.failed(mut b: Batch, e: Error, unknown: bool) {
     b.unknown = b.unknown || unknown
     let temporary = match e {
         .Broker(UNKNOWN_TOPIC_OR_PARTITION | LEADER_NOT_AVAILABLE | NOT_LEADER | UNKNOWN_TOPIC_ID) => true,
-        .Broker(NOT_ENOUGH_REPLICAS | NOT_ENOUGH_REPLICAS_AFTER_APPEND | REQUEST_TIMED_OUT) => true,
+        .Broker(NOT_ENOUGH_REPLICAS | NOT_ENOUGH_REPLICAS_AFTER_APPEND | REQUEST_TIMED_OUT | KAFKA_STORAGE_ERROR) => true,
         .Broker(_) => false,
         _ => can_retry(e),
     }
@@ -396,7 +432,8 @@ priv fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
 
 /// If a new try is possible after a missing answer, there must be time for it.
 priv fn Producer.answer_until(p: Producer, until: u64) -> u64 needs { std.sys.Clock } {
-    if p.first_sequence is .None { until } else { share(until, 2) }
+    let last_try = p.first_sequence is .None || deadline_after(2 * SEND_AGAIN_MS) >= until
+    if last_try { until } else { share(until, 2) }
 }
 
 /// `until` is not more than `timeout_ms` away.
@@ -435,10 +472,13 @@ priv fn Batch.use_answer(mut b: Batch, r: ProduceResponse) {
                 b.done = true
                 return
             }
-            // With an offset, the leader had the records before the error, so a new leader can also have
-            // them. The two codes mean that the leader has them, but not all replicas.
-            let unknown = p.base_offset >= 0
-                || p.error_code == REQUEST_TIMED_OUT || p.error_code == NOT_ENOUGH_REPLICAS_AFTER_APPEND
+            let unknown = match p.error_code {
+                REQUEST_TIMED_OUT | NOT_ENOUGH_REPLICAS_AFTER_APPEND => true, // Not all replicas have them.
+                KAFKA_STORAGE_ERROR => true, // The disk failed before or after it stored them.
+                // With an offset, the leader had the records before the error, so a new leader can also
+                // have them.
+                _ => p.base_offset >= 0,
+            }
             b.failed(.Broker(p.error_code), unknown)
             return
         }

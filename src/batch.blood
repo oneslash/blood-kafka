@@ -52,10 +52,6 @@ fn BatchBuilder.push_encoded(
 
 /// The encoded batch. Fails with `InvalidInput` if there are no records.
 pub fn BatchBuilder.finish(move b: BatchBuilder, compression: Compression) -> Vec<u8> fails { Error } {
-    b.finish_as(compression, NO_SEQUENCE)?
-}
-
-fn BatchBuilder.finish_as(move b: BatchBuilder, compression: Compression, s: Sequence) -> Vec<u8> fails { Error } {
     if b.count == 0 { fail .InvalidInput }
     let w = std.bytes.Bytes.new()
     write_i64(mut w, 0) // base offset: the broker sets it
@@ -67,9 +63,9 @@ fn BatchBuilder.finish_as(move b: BatchBuilder, compression: Compression, s: Seq
     write_i32(mut w, b.count - 1) // last offset delta
     write_i64(mut w, b.base_timestamp)
     write_i64(mut w, b.max_timestamp)
-    write_i64(mut w, s.producer_id)
-    write_i16(mut w, s.epoch)
-    write_i32(mut w, s.number)
+    write_i64(mut w, -1) // producer ID
+    write_i16(mut w, -1) // producer epoch
+    write_i32(mut w, -1) // base sequence
     write_i32(mut w, b.count)
     w.push_bytes(compress(b.records.view_of(), compression)?)
 
@@ -82,6 +78,18 @@ fn BatchBuilder.finish_as(move b: BatchBuilder, compression: Compression, s: Seq
 priv const BATCH_LENGTH_AT: u64 = 8
 priv const CRC_AT: u64 = 17
 priv const CRC_END: u64 = 21
+priv const PRODUCER_ID_AT: u64 = 43
+
+/// The same batch with this sequence.
+priv fn with_sequence(move batch: Vec<u8>, s: Sequence) -> Vec<u8> {
+    let w = std.bytes.Bytes.from_vec(move batch)
+    w.put_u64_be(PRODUCER_ID_AT, s.producer_id.to_u64())
+    w.put_u16_be(PRODUCER_ID_AT + 8, s.epoch.to_u16())
+    w.put_u32_be(PRODUCER_ID_AT + 10, s.number.to_u32())
+    let crc = std.hash.crc32c(w.view_of()[CRC_END..])
+    w.put_u32_be(CRC_AT, crc)
+    w.into_vec()
+}
 
 /// The headers of one record, with their number.
 priv fn encode_headers(headers: [Header]) -> Vec<u8> {

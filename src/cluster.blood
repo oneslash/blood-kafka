@@ -95,8 +95,9 @@ fn Cluster.init_producer_id(mut c: Cluster, until: u64) -> Sequence
             return c.peers[i].conn.init_producer_id()?
         } catch { e => {
             last = e
-            // The other brokers would say the same.
-            if e is .Broker(_) { break }
+            // Each broker has its own IDs, so another one can have an ID now. For all other error codes,
+            // the other brokers would say the same.
+            if e is .Broker(_) && e != .Broker(COORDINATOR_LOAD_IN_PROGRESS) { break }
         } }
     }
     fail last
