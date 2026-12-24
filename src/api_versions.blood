@@ -1,0 +1,61 @@
+namespace kafka
+
+priv const UNSUPPORTED_VERSION: i16 = 35
+
+/// The versions of one API that a broker supports.
+@derive(Copy, Eq, Show)
+pub struct ApiRange {
+    pub api_key: i16,
+    pub min_version: i16,
+    pub max_version: i16,
+}
+
+/// ApiVersions response, v3 and v4. The two versions have the same format.
+pub struct ApiVersions {
+    pub correlation_id: i32,
+    pub error_code: i16,
+    pub apis: Vec<ApiRange>,
+}
+
+/// Decodes a response frame without its 4-byte length prefix.
+pub fn ApiVersions.decode(frame: [u8]) -> ApiVersions fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    // This response always has header v0, which has no tags.
+    let correlation_id = read_i32(mut r)?
+    let error_code = read_i16(mut r)?
+    let apis: Vec<ApiRange> = []
+
+    if error_code == UNSUPPORTED_VERSION {
+        // KIP-511: a broker that does not know our version answers in the v0 format.
+        let count = read_i32(mut r)?
+        if count < 0 { fail .Malformed }
+        for _ in 0..count.to_u64() {
+            apis.push(read_api_range(mut r)?)
+        }
+    } else {
+        for _ in 0..read_len(mut r)? {
+            apis.push(read_api_range(mut r)?)
+            skip_tags(mut r)?
+        }
+        let _throttle_time_ms = read_i32(mut r)?
+        skip_tags(mut r)?
+    }
+
+    if !r.is_empty() { fail .Malformed }
+    ApiVersions { correlation_id, error_code, apis: move apis }
+}
+
+/// The supported versions of one API, or `.None` if the broker does not have it.
+pub fn ApiVersions.range(v: ApiVersions, api_key: i16) -> Option<ApiRange> {
+    for api in v.apis {
+        if api.api_key == api_key { return .Some(api) }
+    }
+    .None
+}
+
+priv fn read_api_range(mut r: std.bytes.Reader) -> ApiRange fails { Error } {
+    let api_key = read_i16(mut r)?
+    let min_version = read_i16(mut r)?
+    let max_version = read_i16(mut r)?
+    ApiRange { api_key, min_version, max_version }
+}

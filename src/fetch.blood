@@ -1,0 +1,92 @@
+namespace kafka
+
+/// Brokers use names before v13 and topic IDs from v13 (KIP-516).
+@derive(Eq, Show)
+pub enum FetchTopicKey {
+    Name(str),
+    Id([u8; 16]),
+}
+
+@derive(Copy)
+pub struct FetchPartition {
+    pub partition: i32,
+    pub error_code: i16,
+    pub high_watermark: i64,
+    /// Position in the frame. `.None` is null.
+    priv records: Option<Span>,
+}
+
+pub struct FetchTopic {
+    pub key: FetchTopicKey,
+    pub partitions: Vec<FetchPartition>,
+}
+
+/// Fetch response, v12 to v18. It owns the frame that it came from.
+pub struct FetchResponse {
+    pub correlation_id: i32,
+    pub error_code: i16,
+    pub topics: Vec<FetchTopic>,
+    priv frame: Vec<u8>,
+}
+
+/// Decodes a response frame without its 4-byte length prefix. Does not decode the records.
+pub fn FetchResponse.decode(version: i16, move frame: Vec<u8>) -> FetchResponse fails { Error } {
+    if version < 12 || version > 18 { fail .UnsupportedVersion }
+    let r = std.bytes.Reader.new(frame)
+    let correlation_id = read_i32(mut r)?
+    skip_tags(mut r)?
+    let _throttle_time_ms = read_i32(mut r)?
+    let error_code = read_i16(mut r)?
+    let _session_id = read_i32(mut r)?
+
+    let topics: Vec<FetchTopic> = []
+    for _ in 0..read_len(mut r)? {
+        let key = read_topic_key(version, frame, mut r)?
+        let partitions: Vec<FetchPartition> = []
+        for _ in 0..read_len(mut r)? {
+            partitions.push(read_partition(mut r)?)
+        }
+        skip_tags(mut r)?
+        topics.push(FetchTopic { key: move key, partitions: move partitions })
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    FetchResponse { correlation_id, error_code, topics: move topics, frame: move frame }
+}
+
+/// The record batches of one partition, for `RecordSet.decode`. Empty if there are none.
+/// The arguments are indexes in `topics` and `partitions`.
+pub fn FetchResponse.record_set(f: FetchResponse, topic: u64, partition: u64) -> [u8] from { f } {
+    let .Some(s) = f.topics[topic].partitions[partition].records else { return f.frame[0..0] }
+    f.frame[s.from..s.to]
+}
+
+priv fn read_topic_key(version: i16, frame: [u8], mut r: std.bytes.Reader) -> FetchTopicKey fails { Error } {
+    if version >= 13 {
+        let id: [u8; 16] = [0; 16]
+        for i in 0..16 { id[i] = read_u8(mut r)? }
+        return .Id(id)
+    }
+    let s = read_span(mut r, read_len(mut r)?)?
+    let name = std.text.from_utf8_slice(frame[s.from..s.to]) catch { std.Malformed { .. } => fail Error.Malformed }
+    .Name(move name)
+}
+
+priv fn read_partition(mut r: std.bytes.Reader) -> FetchPartition fails { Error } {
+    let partition = read_i32(mut r)?
+    let error_code = read_i16(mut r)?
+    let high_watermark = read_i64(mut r)?
+    let _last_stable_offset = read_i64(mut r)?
+    let _log_start_offset = read_i64(mut r)?
+    // Aborted transactions. Null is the same as empty here.
+    for _ in 0..(read_compact_len(mut r)? ?? 0) {
+        let _producer_id = read_i64(mut r)?
+        let _first_offset = read_i64(mut r)?
+        skip_tags(mut r)?
+    }
+    let _preferred_read_replica = read_i32(mut r)?
+    let records: Option<Span> = .None
+    if read_compact_len(mut r)? is .Some(n) { records = .Some(read_span(mut r, n)?) }
+    skip_tags(mut r)?
+    FetchPartition { partition, error_code, high_watermark, records }
+}

@@ -1,0 +1,18 @@
+namespace kafka
+
+/// Why a response could not be decoded.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The input ends before the value does.
+    UnexpectedEof,
+    /// The input has a value that the protocol does not allow.
+    Malformed,
+    /// The CRC32C of a record batch does not match its content.
+    BadCrc,
+    /// The record batch is not format v2 (magic 2).
+    UnsupportedMagic,
+    /// The record batch is compressed.
+    UnsupportedCompression,
+    /// The decoder does not support this version of the response.
+    UnsupportedVersion,
+}

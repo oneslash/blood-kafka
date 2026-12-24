@@ -1,0 +1,113 @@
+namespace kafka
+
+priv fn fetch_error(version: i16, frame: [u8]) -> Option<Error> {
+    try {
+        let _ = FetchResponse.decode(version, frame.to_vec())?
+        .None
+    } catch { e => .Some(e) }
+}
+
+/// The two real responses have the same record.
+priv fn assert_real_record(f: FetchResponse) fails { Error } {
+    assert f.error_code == 0
+    assert f.topics.len() == 1 && f.topics[0].partitions.len() == 1
+    let p = f.topics[0].partitions[0]
+    assert p.partition == 0 && p.error_code == 0 && p.high_watermark == 1
+
+    let set = f.record_set(0, 0)
+    let rs = RecordSet.decode(set, 0)?
+    assert rs.len() == 1 && rs.next_offset == 1
+    let r = rs.record(set, 0)
+    assert r.offset == 0 && r.header_count == 0
+    assert r.timestamp == 1_797_752_972_493 && r.timestamp_type == .CreateTime
+    assert r.key is .None
+    assert r.value is .Some(v) && v == b"a"
+}
+
+test "real Kafka 4.4.0 Fetch v12 response" {
+    provide { std.sys.SystemFs } {
+        let frame = std.sys.Fs.read("test-data/k4/fetch_v12_k440.bin")?
+        let f = FetchResponse.decode(12, frame.clone())?
+        assert f.topics[0].key == .Name("kafka-rust-test")
+        assert_real_record(f)?
+        for n in 0..frame.len() { assert fetch_error(12, frame[0..n]) is .Some(_) }
+    }
+}
+
+test "real Kafka 4.4.0 Fetch v18 response" {
+    provide { std.sys.SystemFs } {
+        let frame = std.sys.Fs.read("test-data/k4/fetch_v18_k440.bin")?
+        let f = FetchResponse.decode(18, frame.clone())?
+        let id: [u8; 16] = b"\x62\xd6\x15\x81\x8f\x28\x49\xd9\x9a\x12\x29\xbd\xfd\xe1\xca\xe7"
+        assert f.topics[0].key == .Id(id)
+        assert_real_record(f)?
+        for n in 0..frame.len() { assert fetch_error(18, frame[0..n]) is .Some(_) }
+    }
+}
+
+/// `aborted` is the aborted transactions array. `tail` is the records and the partition tags.
+priv fn push_partition(
+    mut w: std.bytes.Writer,
+    partition: u32,
+    error_code: u16,
+    high_watermark: u64,
+    aborted: [u8],
+    tail: [u8],
+) {
+    w.push_u32_be(partition)
+    w.push_u16_be(error_code)
+    w.push_u64_be(high_watermark)
+    w.push_u64_be(0) // last stable offset
+    w.push_u64_be(0) // log start offset
+    w.push_bytes(aborted)
+    w.push_u32_be(std.u32.MAX) // no preferred replica
+    w.push_bytes(tail)
+}
+
+test "a partition with an error does not hide the next one" {
+    let w = std.bytes.Writer.new()
+    w.push_bytes(b"\x00\x00\x00\x09\x01\x00\x01\xaa") // correlation ID 9, one tag
+    w.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00") // throttle time, error, session
+    w.push_bytes(b"\x02\x02t\x03") // one topic "t", two partitions
+    // Error 1, one aborted transaction, null records, one tag.
+    let aborted = b"\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00"
+    push_partition(mut w, 0, 1, std.u64.MAX, aborted, b"\x00\x01\x00\x01\xbb")
+    push_partition(mut w, 1, 0, 5, b"\x00", b"\x03zz\x00")
+    w.push_bytes(b"\x00\x00") // topic tags, response tags
+
+    let frame = w.into_vec()
+    let f = FetchResponse.decode(12, move frame)?
+    assert f.correlation_id == 9
+    assert f.topics[0].partitions.len() == 2
+    let bad = f.topics[0].partitions[0]
+    assert bad.partition == 0 && bad.error_code == 1 && bad.high_watermark == -1
+    assert f.record_set(0, 0).len() == 0
+    let good = f.topics[0].partitions[1]
+    assert good.partition == 1 && good.error_code == 0 && good.high_watermark == 5
+    assert f.record_set(0, 1) == b"zz"
+}
+
+test "Fetch refuses other versions and extra bytes" {
+    provide { std.sys.SystemFs } {
+        let frame = std.sys.Fs.read("test-data/k4/fetch_v12_k440.bin")?
+        assert fetch_error(11, frame) == .Some(.UnsupportedVersion)
+        assert fetch_error(19, frame) == .Some(.UnsupportedVersion)
+        frame.push(0)
+        assert fetch_error(12, frame) == .Some(.Malformed)
+    }
+}
+
+/// Every value of every byte. A trap stops the test.
+test "no changed byte can cause a trap in Fetch" {
+    provide { std.sys.SystemFs } {
+        let frame = std.sys.Fs.read("test-data/k4/fetch_v12_k440.bin")?
+        for i in 0..frame.len() {
+            let bad = frame.clone()
+            for value in 0..256 {
+                bad[i] = value.to_u8()
+                let error = fetch_error(12, bad)
+                assert error is .None || bad[i] != frame[i]
+            }
+        }
+    }
+}

@@ -1,0 +1,68 @@
+namespace kafka
+
+priv fn api_versions_error(frame: [u8]) -> Option<Error> {
+    try {
+        let _ = ApiVersions.decode(frame)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn max_version(v: ApiVersions, api_key: i16) -> i16 {
+    let .Some(range) = v.range(api_key) else { return -1 }
+    range.max_version
+}
+
+test "real Kafka 4.4.0 ApiVersions response" {
+    provide { std.sys.SystemFs } {
+        let frame = std.sys.Fs.read("test-data/k4/api_versions_v4_k440.bin")?
+        let v = ApiVersions.decode(frame)?
+        assert v.error_code == 0
+        assert max_version(v, 0) == 13 // Produce
+        assert max_version(v, 1) == 18 // Fetch
+        assert max_version(v, 2) == 11 // ListOffsets
+        assert max_version(v, 3) == 13 // Metadata
+        assert max_version(v, 8) == 10 // OffsetCommit
+        assert max_version(v, 9) == 10 // OffsetFetch
+        assert max_version(v, 10) == 6 // FindCoordinator
+        assert max_version(v, 17) == 1 // SaslHandshake
+        assert max_version(v, 18) == 5 // ApiVersions
+        assert max_version(v, 36) == 2 // SaslAuthenticate
+        assert v.range(9999) is .None
+
+        for n in 0..frame.len() { assert api_versions_error(frame[0..n]) is .Some(_) }
+    }
+}
+
+test "real Kafka 4.1.2 ApiVersions response" {
+    provide { std.sys.SystemFs } {
+        let frame = std.sys.Fs.read("test-data/k4/api_versions_v4_k412.bin")?
+        let v = ApiVersions.decode(frame)?
+        assert v.error_code == 0
+        assert max_version(v, 2) == 10
+        assert max_version(v, 8) == 9
+        assert max_version(v, 9) == 9
+        assert max_version(v, 18) == 4
+
+        for n in 0..frame.len() { assert api_versions_error(frame[0..n]) is .Some(_) }
+    }
+}
+
+test "KIP-511: an old broker answers in the v0 format" {
+    let v = ApiVersions.decode(b"\x00\x00\x00\x07\x00\x23\x00\x00\x00\x01\x00\x12\x00\x00\x00\x02")?
+    assert v.correlation_id == 7
+    assert v.error_code == 35
+    assert v.range(18) == .Some(ApiRange { api_key: 18, min_version: 0, max_version: 2 })
+
+    let empty = ApiVersions.decode(b"\x00\x00\x00\x07\x00\x23\x00\x00\x00\x00")?
+    assert empty.apis.is_empty()
+    assert api_versions_error(b"\x00\x00\x00\x07\x00\x23\xff\xff\xff\xff") == .Some(.Malformed)
+}
+
+test "ApiVersions refuses bad counts and extra bytes" {
+    // Header, no error, then the array.
+    assert api_versions_error(b"\x00\x00\x00\x07\x00\x00\x00") == .Some(.Malformed)
+    assert api_versions_error(b"\x00\x00\x00\x07\x00\x00\xff\xff\xff\xff\x0f") == .Some(.UnexpectedEof)
+    // Empty array, throttle time, no tags, then one extra byte.
+    assert api_versions_error(b"\x00\x00\x00\x07\x00\x00\x01\x00\x00\x00\x00\x00") is .None
+    assert api_versions_error(b"\x00\x00\x00\x07\x00\x00\x01\x00\x00\x00\x00\x00\x00") == .Some(.Malformed)
+}
