@@ -4,6 +4,9 @@ namespace kafka
 priv const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3
 priv const LEADER_NOT_AVAILABLE: i16 = 5
 
+/// After this time, a topic can have more partitions. The Java client uses the same time.
+priv const METADATA_MAX_AGE_MS: u64 = 300_000
+
 /// A broker of the cluster.
 priv struct Node {
     id: i32,

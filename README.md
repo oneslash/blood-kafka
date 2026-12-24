@@ -26,7 +26,7 @@ You need Blood 0.0.22. Blood does not support repositories with SHA-256 commit I
 `blood pkg add` cannot download this one. Clone it into your project:
 
 ```sh
-git clone https://github.com/oneslash/blood-kafka
+git clone --branch v0.1.0 https://github.com/oneslash/blood-kafka
 ```
 
 Create `workspace.blood`:
@@ -113,7 +113,9 @@ pub fn main()
   continues after the last record.
 - If the program stops before `commit`, the next consumer gets the same records again.
 - An error of `poll` does not lose records. You can wait a short time and call it again.
-- `ConsumerTopic { name: "events", partitions: [0, 1] }` reads only these partitions.
+- `ConsumerTopic { name: "events", partitions: [0, 1] }` reads only these partitions. Without
+  `partitions`, the consumer reads all of them. It finds new partitions after at most 5 minutes, and
+  reads them from their first record, also with `.Latest`.
 
 ## TLS and login
 

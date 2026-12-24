@@ -68,9 +68,10 @@ test "OffsetCommit v8" {
     assert decoded(OFFSET_COMMIT, frame) == .Ok([(0, 16, -1), (2, 16, -1)])
     assert_exact(OFFSET_COMMIT, frame)
 
-    // Two topics.
-    let partitions = orders([(0, 2), (2, 5_000_000_000)])
+    // Two topics. The partitions of a topic do not have to be next to each other.
+    let partitions = orders([(0, 2)])
     partitions.push(PartitionOffset { topic: "a", partition: 0, offset: 1 })
+    partitions.push(PartitionOffset { topic: "orders", partition: 2, offset: 5_000_000_000 })
     let w = std.bytes.Bytes.new()
     write_offset_commit(mut w, "billing", partitions)
     assert w.view_of() == b"\x08billing\xff\xff\xff\xff\x01\x00\x03\x07orders\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\xff\xff\xff\xff\x00\x00\x00\x00\x00\x02\x00\x00\x00\x01\x2a\x05\xf2\x00\xff\xff\xff\xff\x00\x00\x00\x02a\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\xff\xff\xff\xff\x00\x00\x00\x00"
