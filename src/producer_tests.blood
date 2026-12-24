@@ -343,6 +343,49 @@ test "each partition of a topic that is created again gets a new epoch" {
     }
 }
 
+test "a batch that Kafka can have does not go to another topic" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        // The metadata can be old. Then the batch would come back to this topic with a new epoch, and
+        // Kafka would store it two times.
+        let old_id: [u8; 16] = b"fedcba9876543210"
+        p.topics[0].turn = 1
+        one.answer(produced(TOPIC_ID, [(0, REQUEST_TIMED_OUT, -1)]))
+        one.answer(metadata_with(old_id, [1, 1]))
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Broker(REQUEST_TIMED_OUT)))])
+        assert one.requests()?.len() == 2
+        // The next batch has a new epoch.
+        p.topics[0].turn = 1
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(0, 0, 101)]))
+        assert send(mut p, values(["b"])) == .Ok([(0, [0], .Ok(101))])
+        assert sequence_in(sets_in(one.requests()?[1], -1, TOPIC_ID)?[0].1) == (7000, 2, 0)
+    }
+}
+
+test "a partition that needs a new producer ID does not take the time of the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        let new_id: [u8; 16] = b"fedcba9876543210"
+        p.topics[0].sequences = [(0, Sequence { producer_id: 7000, epoch: std.i16.MAX, number: 5 })]
+        p.topics[0].turn = 1
+        one.answer(produced(TOPIC_ID, [(0, UNKNOWN_TOPIC_ID, -1), (1, UNKNOWN_TOPIC_ID, -1)]))
+        one.answer(metadata_with(new_id, [1, 1]))
+        // Now broker 1 does not answer any more, and broker 2 is the new leader.
+        two.answer(metadata_with(new_id, [2, 2]))
+        two.answer(produced(new_id, [(1, 0, 0)]))
+        assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Err(.Broker(UNKNOWN_TOPIC_ID))), (1, [1], .Ok(0))])
+    }
+}
+
 test "send does not try again if Kafka could store the records two times, or if it does not help" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = producer_without_id()
@@ -849,6 +892,25 @@ test "the last try has all the time that is left" {
         one.answer(produced(TOPIC_ID, [(0, 0, 100)]))
         std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
         assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(100))])
+
+        // The same for the metadata and for the producer ID.
+        for with_topic in [true, false] {
+            let p = producer([1, 1])
+            defer p.close()
+            p.cluster.config.timeout_ms = 200
+            p.cluster.nodes.truncate(1)
+            p.first_sequence = .None
+            if !with_topic { p.topics = [] }
+            let one = fake_broker(mut p.cluster, 1)?
+            defer one.close()
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 150_000_000 })
+            if !with_topic { one.answer(metadata_with(TOPIC_ID, [1, 1])) }
+            one.answer(new_producer_id(0, 9))
+            let partition: i32 = if with_topic { 0 } else { 1 }
+            one.answer(produced(TOPIC_ID, [(partition, 0, 100)]))
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            assert send(mut p, values(["a"])) == .Ok([(partition, [0], .Ok(100))])
+        }
     }
 }
 
