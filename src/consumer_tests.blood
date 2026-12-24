@@ -77,6 +77,7 @@ priv fn consumer(start: Start, move group: Option<str>) -> Consumer {
         start,
         group: move group,
         limits: FetchLimits {},
+        max_records_bytes: DEFAULT_MAX_BYTES,
         cluster: two_brokers(),
         positions: [position(0, 1, 10), position(1, 2, 20)],
         order: [0, 1],
@@ -435,6 +436,14 @@ test "a poll error has the partition with the problem" {
         assert poll_summary(mut c) == .Ok([(1, 20, 3)])
         one.answer(fetched([(0, 0, []), (1, 0, damaged(23)?)]))
         assert poll_error(mut c) == in_partition(.BadCrc, 1, 23)
+        c.seek("t", 1, 20)?
+
+        // The same batch is too large, and then it is not.
+        for limit in [1u64, DEFAULT_MAX_BYTES] {
+            c.max_records_bytes = limit
+            one.answer(fetched([(0, 0, []), (1, 0, records_from(20, 1)?)]))
+            assert poll_error(mut c) == if limit == 1 { in_partition(.TooLarge, 1, 20) } else { .None }
+        }
         c.seek("t", 1, 20)?
 
         // The partition has no leader, or is not in the metadata.
