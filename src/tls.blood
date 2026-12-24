@@ -43,7 +43,7 @@ fn Connection.start_tls(mut c: Connection, host: str, trusted: Tls)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let deadline = deadline_after(c.timeout_ms.to_u64())
+    let deadline = c.deadline(0)
     let server_name = tls.ServerName.parse(host) catch { _ => fail Error.InvalidInput }
     let seed: [u8; 32] = [0; 32]
     let _ = std.slice.copy_bytes(mut seed, random_bytes(32)?)

@@ -75,6 +75,8 @@ pub fn main()
   positions of its records in your list.
 - `send` waits for Kafka, so give many records to each call. All records of one partition go in one
   batch, and Kafka refuses a batch of more than about 1 MB.
+- `send` ends after at most `connection.timeout_ms`, by default 30 seconds. Only a DNS lookup can take
+  longer.
 - `send` tries again only if Kafka surely does not have the records. After an error like `Closed` or
   `TimedOut`, Kafka can have them. If you send them again, Kafka can have them two times.
 

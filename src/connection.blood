@@ -7,10 +7,13 @@ priv const READ_CHUNK: u64 = 262_144
 /// One TLS record. Each record moves the encrypted data after it, so a larger value is slower.
 const TLS_READ_CHUNK: u64 = tls.RECORD_HEADER_LEN + tls.RECORD_MAX_CIPHER
 priv const SOCKET: std.sys.Token = std.sys.Token { raw: 0 }
+/// Each step has its own time limit, but all steps together have none.
+const NO_LIMIT: u64 = std.u64.MAX
 
 pub struct Config {
     pub client_id: str = "blood-kafka",
-    /// Time limit to open the TCP connection, for the TLS handshake, and for each request. The DNS
+    /// For a `Producer`, the time limit of one `open` or `send`. For a `Connection` and a `Consumer`,
+    /// the time limit to open the TCP connection, for the TLS handshake, and for each request. The DNS
     /// lookup has no time limit.
     pub timeout_ms: u32 = 30_000,
     /// `.None` means no encryption.
@@ -34,6 +37,8 @@ pub linear struct Connection {
     priv secure: Option<Secure>,
     /// When to stop using the connection, because Kafka ends the login soon after it.
     priv login_until: u64 = std.u64.MAX,
+    /// All requests end at this time, also if `timeout_ms` is longer.
+    priv until: u64 = NO_LIMIT,
 }
 
 /// A request that has no answer yet.
@@ -48,12 +53,22 @@ pub fn Connection.connect(host: str, port: u16, config: Config) -> Connection
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let fd = dial(host, port, deadline_after(config.timeout_ms.to_u64()))?
-    open_connection(move fd, host, config)?
+    Connection.connect_until(host, port, config, NO_LIMIT)?
+}
+
+/// The same, but all steps together end at `until`.
+fn Connection.connect_until(host: str, port: u16, config: Config, until: u64) -> Connection
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let fd = dial(host, port, std.num.min(deadline_after(config.timeout_ms.to_u64()), until))?
+    open_connection(move fd, host, config, until)?
 }
 
 pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
-    let Connection { fd, poll, client_id: _, timeout_ms: _, next_id: _, usable, apis: _, secure, login_until: _ } = move c
+    let Connection {
+        fd, poll, client_id: _, timeout_ms: _, next_id: _, usable, apis: _, secure, login_until: _, until: _,
+    } = move c
     if move secure is .Some(s) {
         let bye = s.close()
         // After an error, the last TLS record can be incomplete. Then nothing can follow it.
@@ -87,23 +102,23 @@ pub fn Connection.produce(mut c: Connection, acks: Acks, topics: [ProduceTopicRe
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let sent = c.send_produce(acks, topics)?
+    let wait_ms = c.timeout_ms
+    let sent = c.send_produce(acks, topics, wait_ms)?
     c.receive_produce(sent)?
 }
 
-/// The first half of `produce`. Call `receive_produce` before any other request.
+/// The first half of `produce`. Call `receive_produce` before any other request. The broker can use
+/// `wait_ms` to wait for the replicas.
 ///
 /// If this fails, the broker does not have the full request, so Kafka does not have the records.
-fn Connection.send_produce(mut c: Connection, acks: Acks, topics: [ProduceTopicRequest]) -> Sent
+fn Connection.send_produce(mut c: Connection, acks: Acks, topics: [ProduceTopicRequest], wait_ms: u32) -> Sent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
     let version = common_version(c.apis, PRODUCE, 9, 13)?
     let w = c.request(PRODUCE, version)
-    let timeout_ms = c.timeout_ms
-    write_produce(mut w, version, acks, timeout_ms, topics)
-    // The broker can use `timeout_ms` to wait for the replicas.
-    c.send_request(move w, timeout_ms)?
+    write_produce(mut w, version, acks, wait_ms, topics)
+    c.send_request(move w, wait_ms)?
 }
 
 fn Connection.receive_produce(mut c: Connection, sent: Sent) -> ProduceResponse
@@ -191,7 +206,7 @@ fn Connection.offset_commit(mut c: Connection, group: str, partitions: [Partitio
 }
 
 /// Takes a connected socket and closes it if this fails.
-priv fn open_connection(move fd: std.os.Fd, host: str, config: Config) -> Connection
+priv fn open_connection(move fd: std.os.Fd, host: str, config: Config, until: u64 = NO_LIMIT) -> Connection
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
@@ -204,7 +219,7 @@ priv fn open_connection(move fd: std.os.Fd, host: str, config: Config) -> Connec
         }
     }
     let (client_id, timeout_ms) = (config.client_id.clone(), config.timeout_ms)
-    let c = Connection { fd, poll, client_id, timeout_ms, next_id: 0, usable: false, apis: [], secure: .None }
+    let c = Connection { fd, poll, client_id, timeout_ms, next_id: 0, usable: false, apis: [], secure: .None, until }
     let ready: Result<(), Error> = try { .Ok(c.handshake(host, config)?) } catch { e => .Err(e) }
     if ready is .Err(e) {
         c.close()
@@ -295,13 +310,20 @@ priv fn Connection.send_request(mut c: Connection, move request: std.bytes.Bytes
     let size = request.len() - 4
     if size > std.i32.MAX.to_u64() { fail .InvalidInput }
     request.put_u32_be(0, size.to_u32())
+    let deadline = c.deadline(wait_ms)
+    // The broker gets nothing, so the connection is still usable.
+    if std.sys.Clock.now() >= deadline { fail .TimedOut }
 
     let id = c.next_id
     c.next_id = if id == std.i32.MAX { 0 } else { id + 1 }
-    let deadline = deadline_after(c.timeout_ms.to_u64() + wait_ms.to_u64())
     c.usable = false
     c.send(request, deadline)?
     Sent { id, deadline }
+}
+
+/// When a step that starts now must end.
+fn Connection.deadline(c: Connection, wait_ms: u32) -> u64 needs { std.sys.Clock } {
+    std.num.min(deadline_after(c.timeout_ms.to_u64() + wait_ms.to_u64()), c.until)
 }
 
 priv fn Connection.receive_response(mut c: Connection, sent: Sent) -> Vec<u8>
@@ -367,6 +389,7 @@ priv fn Connection.receive(mut c: Connection, size: u64, deadline: u64) -> Vec<u
         return buf.into_vec()
     }
     let filled: Result<(), Error> = try {
+        let late = false
         while true {
             let out = std.bytes.Bytes.new()
             let full = s.fill(size, mut out) catch { e => {
@@ -376,8 +399,10 @@ priv fn Connection.receive(mut c: Connection, size: u64, deadline: u64) -> Vec<u
             } }
             c.send_raw(out, deadline)?
             if full { break }
-            // A broker can send TLS messages without end, and then `wait` never checks the time.
-            if std.sys.Clock.now() >= deadline { fail .TimedOut }
+            // A broker can send TLS messages without end, and then `wait` never checks the time. But
+            // the answer can be there already, so read one more time.
+            if late { fail .TimedOut }
+            late = std.sys.Clock.now() >= deadline
             c.receive_some(mut s.encrypted, TLS_READ_CHUNK, deadline)?
         }
         .Ok(())
@@ -439,6 +464,7 @@ priv fn dial(host: str, port: u16, deadline: u64) -> std.os.Fd
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock }
     fails { Error }
 {
+    if std.sys.Clock.now() >= deadline { fail .TimedOut }
     let hosts = std.sys.Dns.resolve(host) catch { _ => fail Error.HostNotFound }
     let addrs = std.sys.SocketAddr.from_dns(hosts, port) catch { std.Malformed { .. } => fail Error.HostNotFound }
     let last: Error = .HostNotFound
