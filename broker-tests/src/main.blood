@@ -17,7 +17,7 @@ pub fn broker_tests.main()
     needs {
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio,
     }
-    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
     // Broker 1 is the leader of both partitions.
     create_topics("1,1", "records large from-java compressed java-gzip java-snappy java-lz4 java-zstd turns")?

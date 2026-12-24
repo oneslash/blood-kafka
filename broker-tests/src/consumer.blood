@@ -7,7 +7,7 @@ priv fn test_consumer(mut c: kafka.Connection)
     needs {
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio,
     }
-    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
     saved_offsets()?
     passed("the consumer continues at its saved offsets, and Java sees them")
@@ -39,7 +39,7 @@ priv fn open(topic: str, group: str, start: kafka.Start, limits: kafka.FetchLimi
 /// Reads this number of records and returns the sorted values. Fails if there are more records.
 priv fn read(mut c: kafka.Consumer, count: u64) -> Vec<str>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
-    fails { kafka.Error }
+    fails { kafka.PollError }
 {
     let values: Vec<str> = []
     let end = std.sys.Clock.now() + 20 * SECOND
@@ -82,7 +82,7 @@ priv fn java_describes(group: str) -> Vec<(str, str)> needs { std.sys.Process } 
 
 priv fn saved_offsets()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process }
-    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
     java_writes("two-brokers", 1, 1000)?
     {
@@ -114,7 +114,7 @@ priv fn saved_offsets()
 
 priv fn offsets_from_java()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process }
-    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
     let reset = "--reset-offsets --to-offset 5 --topic two-brokers --execute --group from-java"
     let _ = in_container("${TOOLS}/kafka-consumer-groups.sh ${SERVER} ${reset}")?
@@ -141,7 +141,7 @@ priv fn write_batches(mut c: kafka.Connection, topic: str, partition: i32, count
 /// With this limit, each fetch gets one batch of one partition.
 priv fn partitions_take_turns(mut c: kafka.Connection)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
-    fails { kafka.Error }
+    fails { kafka.Error, kafka.PollError }
 {
     for partition in 0..2i32 { write_batches(mut c, "turns", partition, 3)? }
     let consumer = open("turns", "turns", .Earliest, kafka.FetchLimits { partition_max_bytes: 1 })?
@@ -159,7 +159,7 @@ priv fn partitions_take_turns(mut c: kafka.Connection)
 
 priv fn quiet_broker(mut c: kafka.Connection)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
-    fails { kafka.Error }
+    fails { kafka.Error, kafka.PollError }
 {
     write_batches(mut c, "one-is-quiet", 0, 10)?
     let consumer = open("one-is-quiet", "quiet", .Earliest, kafka.FetchLimits { partition_max_bytes: 1 })?
@@ -173,7 +173,7 @@ priv fn quiet_broker(mut c: kafka.Connection)
 /// Broker 2 closes connections that are idle for 2 seconds.
 priv fn idle_connection()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
-    fails { kafka.Error }
+    fails { kafka.Error, kafka.PollError }
 {
     let c = open("two-brokers", "idle", .Latest, kafka.FetchLimits {})?
     defer c.close()
@@ -184,7 +184,7 @@ priv fn idle_connection()
 /// Stops broker 2, which is the leader of partition 1.
 priv fn leader_stops()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process }
-    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
     let c = open("two-brokers", "readers", .Fail, kafka.FetchLimits {})?
     defer c.close()
@@ -196,7 +196,7 @@ priv fn leader_stops()
     while true {
         let works = try { c.poll()?.is_empty() } catch {
             e => {
-                assert e is .Broker(_) | .Closed | .Io(_)
+                assert e.error is .Broker(_) | .Closed | .Io(_)
                 false
             }
         }

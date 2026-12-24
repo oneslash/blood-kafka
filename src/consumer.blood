@@ -49,6 +49,23 @@ pub struct PartitionRecords {
     pub records: RecordSet,
 }
 
+/// Why `poll` failed.
+@derive(Eq, Show)
+pub struct PollError {
+    pub error: Error,
+    /// The partition with the problem. `.None` if the problem is not in one partition, for example
+    /// if a connection breaks.
+    pub partition: Option<PartitionPosition>,
+}
+
+@derive(Eq, Show)
+pub struct PartitionPosition {
+    pub topic: str,
+    pub partition: i32,
+    /// The next offset to read, or -1 if there is none.
+    pub offset: i64,
+}
+
 /// A broker of the cluster.
 priv struct Node {
     id: i32,
@@ -89,6 +106,8 @@ pub linear struct Consumer {
     priv coordinator: Option<Address>,
     /// The last `poll` returned records.
     priv busy: bool,
+    /// For `PollError`: the index in `positions` of the partition with the problem.
+    priv failed: Option<u64>,
 }
 
 /// Connects, and finds the first offset of each partition.
@@ -108,6 +127,7 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
         order: [],
         coordinator: .None,
         busy: false,
+        failed: .None,
     }
     let ready: Result<(), Error> = try { .Ok(c.prepare()?) } catch { e => .Err(e) }
     if ready is .Err(e) {
@@ -119,7 +139,8 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
 
 /// Does not save the position. Call `commit` before it.
 pub fn Consumer.close(move c: Consumer) needs { std.sys.Net, std.sys.Poll } {
-    let Consumer { peers, config: _, hosts: _, nodes: _, positions: _, order: _, coordinator: _, busy: _ } = move c
+    let Consumer { peers, config: _, hosts: _, nodes: _, positions: _, order: _, coordinator: _, busy: _, failed: _ } =
+        move c
     Vec.drain_with(move peers) { move p => close_peer(move p) }
 }
 
@@ -127,19 +148,21 @@ pub fn Consumer.close(move c: Consumer) needs { std.sys.Net, std.sys.Poll } {
 ///
 /// If a leader moved or a connection broke, it tries one more time with new metadata. After an
 /// error the position is the same as before, so you can wait a short time and call it again.
+///
+/// If a batch is damaged or too large, all tries fail. Then use `seek` to go past the end of this
+/// batch. Kafka always sends full batches, so a small step can give the same batch again.
 pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
-    fails { Error }
+    fails { PollError }
 {
-    let first: Result<Vec<PartitionRecords>, Error> = try { .Ok(c.poll_once()?) } catch { e => .Err(e) }
-    match move first {
-        .Ok(records) => records,
-        .Err(e) => {
-            if !can_retry(e) { fail e }
-            c.refresh()?
-            c.poll_once()?
+    try { c.poll_twice()? } catch { e => {
+        let partition: Option<PartitionPosition> = .None
+        if c.failed is .Some(i) {
+            let p = c.positions[i]
+            partition = .Some(PartitionPosition { topic: p.topic.name.clone(), partition: p.partition, offset: p.offset })
         }
-    }
+        fail PollError { error: e, partition: move partition }
+    } }
 }
 
 /// Saves the position of all partitions, so call it after you used all records from `poll`.
@@ -271,9 +294,13 @@ priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) fails { Error } {
     c.nodes = []
     for b in m.brokers { c.nodes.push(Node { id: b.node_id, address: address(b.host.clone(), b.port)? }) }
     for i in 0..c.positions.len() {
-        let t = topic_metadata(m, c.positions[i].topic.name)?
+        let t = topic_metadata(m, c.positions[i].topic.name) catch { e => {
+            c.failed = .Some(i)
+            fail e
+        } }
         let partition = c.positions[i].partition
         let .Some(j) = t.partitions.find_index { p => p.partition == partition } else {
+            c.failed = .Some(i)
             fail .Broker(UNKNOWN_TOPIC_OR_PARTITION)
         }
         c.positions[i].leader = t.partitions[j].leader
@@ -311,7 +338,10 @@ priv fn Consumer.leader(mut c: Consumer, id: i32) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let .Some(i) = c.nodes.find_index { n => n.id == id } else { fail .Broker(LEADER_NOT_AVAILABLE) }
+    let .Some(i) = c.nodes.find_index { n => n.id == id } else {
+        c.failed = c.positions.find_index { p => p.leader == id }
+        fail .Broker(LEADER_NOT_AVAILABLE)
+    }
     let a = c.nodes[i].address.clone()
     c.peer(a)?
 }
@@ -332,7 +362,14 @@ priv fn Consumer.find_offsets(mut c: Consumer)
     fails { Error }
 {
     for id in c.leaders(true) {
-        let time: i64 = match c.config.start { .Earliest => -2, .Latest => -1, .Fail => fail .NoOffset }
+        let time: i64 = match c.config.start {
+            .Earliest => -2,
+            .Latest => -1,
+            .Fail => {
+                c.failed = c.positions.find_index { p => p.offset == NO_OFFSET }
+                fail .NoOffset
+            }
+        }
         let wanted: Vec<PartitionOffset> = []
         for p in c.positions {
             if p.offset == NO_OFFSET && p.leader == id {
@@ -342,7 +379,10 @@ priv fn Consumer.find_offsets(mut c: Consumer)
         let i = c.leader(id)?
         let results = c.peers[i].conn.list_offsets(wanted)?
         for r in c.checked(wanted, move results)? {
-            if r.error_code != 0 { fail .Broker(r.error_code) }
+            if r.error_code != 0 {
+                c.failed = .Some(r.position)
+                fail .Broker(r.error_code)
+            }
             if r.offset < 0 { fail .Malformed }
             c.positions[r.position].offset = r.offset
         }
@@ -370,6 +410,23 @@ priv fn Consumer.checked(
         all.push(Checked { position, error_code: r.error_code, offset: r.offset })
     }
     all
+}
+
+priv fn Consumer.poll_twice(mut c: Consumer) -> Vec<PartitionRecords>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    c.failed = .None
+    let first: Result<Vec<PartitionRecords>, Error> = try { .Ok(c.poll_once()?) } catch { e => .Err(e) }
+    match move first {
+        .Ok(records) => records,
+        .Err(e) => {
+            if !can_retry(e) { fail e }
+            c.failed = .None
+            c.refresh()?
+            c.poll_once()?
+        }
+    }
 }
 
 /// One fetch from each leader. Changes the positions only if all of them are successful.
@@ -434,11 +491,15 @@ priv fn Consumer.use_responses(mut c: Consumer, responses: [FetchResponse]) -> V
                     // The next try uses `start`.
                     if p.error_code == OFFSET_OUT_OF_RANGE { c.positions[i].offset = NO_OFFSET }
                     error = .Some(.Broker(p.error_code))
+                    c.failed = .Some(i)
                     continue
                 }
                 let set = f.record_set(t, n)
                 if set.len() == 0 { continue }
-                let rs = RecordSet.decode(set, c.positions[i].offset)?
+                let rs = RecordSet.decode(set, c.positions[i].offset) catch { e => {
+                    c.failed = .Some(i)
+                    fail e
+                } }
                 moved.push((i, rs.next_offset))
                 if rs.len() > 0 {
                     records.push(PartitionRecords {
