@@ -77,6 +77,7 @@ priv fn consumer(start: Start, move group: Option<str>) -> Consumer {
         order: [0, 1],
         coordinator: .None,
         busy: false,
+        failed: .None,
     }
 }
 
@@ -202,7 +203,21 @@ priv fn poll_summary(mut c: Consumer) -> Result<Vec<(i32, i64, u64)>, Error>
             all.push((p.partition, p.records.record(0).offset, p.records.len()))
         }
         .Ok(all)
-    } catch { e => .Err(e) }
+    } catch { e => .Err(e.error) }
+}
+
+/// The error, with the topic, the partition and the offset.
+priv fn poll_error(mut c: Consumer) -> Option<PollError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+{
+    try {
+        let _ = c.poll()?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn in_partition(error: Error, partition: i32, offset: i64) -> Option<PollError> {
+    .Some(PollError { error, partition: .Some(PartitionPosition { topic: "t", partition, offset }) })
 }
 
 priv fn commit_error(mut c: Consumer) -> Option<Error>
@@ -322,6 +337,68 @@ test "poll tries only two times, and an error does not move the position" {
         assert poll_summary(mut c) == .Err(.BadCrc)
         assert next_offsets(c) == (10, 20)
         assert one.requests()?.len() == 1
+    }
+}
+
+test "a poll error has the partition with the problem" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+        let c = consumer(.Earliest, .None)
+        defer c.close()
+        c.positions[1].leader = 1
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let metadata = metadata_with(TOPIC_ID, [1, 1])
+        let refused = fetched([(0, 0, []), (1, 29, [])])
+
+        // The broker refuses one partition.
+        one.answer(refused)
+        one.answer(metadata)
+        one.answer(refused)
+        assert poll_error(mut c) == in_partition(.Broker(29), 1, 20)
+
+        let damaged = records_from(20, 1)?
+        damaged[20] ^= 1
+        one.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, move damaged)]))
+        assert poll_error(mut c) == in_partition(.BadCrc, 1, 20)
+
+        // The partition has no leader, or is not in the metadata.
+        one.answer(refused)
+        one.answer(metadata_with(TOPIC_ID, [1, -1]))
+        assert poll_error(mut c) == in_partition(.Broker(LEADER_NOT_AVAILABLE), 1, 20)
+        c.positions[1].partition = 7
+        one.answer(metadata)
+        assert poll_error(mut c) == in_partition(.Broker(UNKNOWN_TOPIC_OR_PARTITION), 7, 20)
+        c.positions[1].partition = 1
+
+        // The topic does not exist. Its error code comes before its name.
+        let unknown = metadata.clone()
+        assert unknown[50..54] == b"\x00\x00\x02t"
+        unknown[51] = 3
+        one.answer(unknown)
+        assert poll_error(mut c) == in_partition(.Broker(UNKNOWN_TOPIC_OR_PARTITION), 0, 10)
+
+        // ListOffsets fails.
+        c.positions[1].leader = 1
+        c.positions[1].offset = NO_OFFSET
+        one.answer(offsets_answer(LIST_OFFSETS, [(1, 29, 0)]))
+        one.answer(metadata)
+        one.answer(offsets_answer(LIST_OFFSETS, [(1, 29, 0)]))
+        assert poll_error(mut c) == in_partition(.Broker(29), 1, NO_OFFSET)
+        c.config.start = .Fail
+        assert poll_error(mut c) == in_partition(.NoOffset, 1, NO_OFFSET)
+
+        // The next error is not in one partition. It is in the first try, and then in the second one.
+        c.positions[1].offset = 20
+        one.answer([])
+        assert poll_error(mut c) == .Some(PollError { error: .UnexpectedEof, partition: .None })
+        one.answer(refused)
+        one.answer(metadata)
+        one.answer([])
+        assert poll_error(mut c) == .Some(PollError { error: .UnexpectedEof, partition: .None })
+        // The same if there is no new metadata. Nobody can connect to broker 2.
+        one.answer(refused)
+        one.answer([])
+        assert poll_error(mut c) == .Some(PollError { error: .HostNotFound, partition: .None })
     }
 }
 
