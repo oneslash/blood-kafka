@@ -1,10 +1,29 @@
 namespace kafka
 
-/// Brokers use names before v13 and topic IDs from v13 (KIP-516).
-@derive(Eq, Show)
-pub enum FetchTopicKey {
-    Name(str),
-    Id([u8; 16]),
+priv const FETCH: i16 = 1
+
+@derive(Copy)
+pub struct FetchPartitionRequest {
+    pub partition: i32,
+    /// The first offset to read.
+    pub offset: i64,
+}
+
+/// Use each topic one time in a request, and each partition one time in a topic.
+pub struct FetchTopicRequest {
+    pub topic: Topic,
+    pub partitions: Vec<FetchPartitionRequest>,
+}
+
+/// Limits of one fetch. The broker can send more than the byte limits, because it always sends
+/// the full first batch.
+@derive(Copy)
+pub struct FetchLimits {
+    /// The broker waits this time for `min_bytes`.
+    pub max_wait_ms: u32 = 500,
+    pub min_bytes: i32 = 1,
+    pub max_bytes: i32 = 52_428_800,
+    pub partition_max_bytes: i32 = 1_048_576,
 }
 
 @derive(Copy)
@@ -17,7 +36,7 @@ pub struct FetchPartition {
 }
 
 pub struct FetchTopic {
-    pub key: FetchTopicKey,
+    pub key: TopicKey,
     pub partitions: Vec<FetchPartition>,
 }
 
@@ -44,7 +63,7 @@ pub fn FetchResponse.decode(version: i16, move frame: Vec<u8>) -> FetchResponse 
         let key = read_topic_key(version, frame, mut r)?
         let partitions: Vec<FetchPartition> = []
         for _ in 0..read_len(mut r)? {
-            partitions.push(read_partition(mut r)?)
+            partitions.push(read_fetch_partition(mut r)?)
         }
         skip_tags(mut r)?
         topics.push(FetchTopic { key: move key, partitions: move partitions })
@@ -61,18 +80,7 @@ pub fn FetchResponse.record_set(f: FetchResponse, topic: u64, partition: u64) ->
     f.frame[s.from..s.to]
 }
 
-priv fn read_topic_key(version: i16, frame: [u8], mut r: std.bytes.Reader) -> FetchTopicKey fails { Error } {
-    if version >= 13 {
-        let id: [u8; 16] = [0; 16]
-        for i in 0..16 { id[i] = read_u8(mut r)? }
-        return .Id(id)
-    }
-    let s = read_span(mut r, read_len(mut r)?)?
-    let name = std.text.from_utf8_slice(frame[s.from..s.to]) catch { std.Malformed { .. } => fail Error.Malformed }
-    .Name(move name)
-}
-
-priv fn read_partition(mut r: std.bytes.Reader) -> FetchPartition fails { Error } {
+priv fn read_fetch_partition(mut r: std.bytes.Reader) -> FetchPartition fails { Error } {
     let partition = read_i32(mut r)?
     let error_code = read_i16(mut r)?
     let high_watermark = read_i64(mut r)?
@@ -89,4 +97,33 @@ priv fn read_partition(mut r: std.bytes.Reader) -> FetchPartition fails { Error 
     if read_compact_len(mut r)? is .Some(n) { records = .Some(read_span(mut r, n)?) }
     skip_tags(mut r)?
     FetchPartition { partition, error_code, high_watermark, records }
+}
+
+/// Request body, v12 to v18.
+priv fn write_fetch(mut w: std.bytes.Bytes, version: i16, topics: [FetchTopicRequest], limits: FetchLimits) {
+    if version < 15 { write_i32(mut w, -1) } // replica ID: a client
+    w.push_u32_be(limits.max_wait_ms)
+    write_i32(mut w, limits.min_bytes)
+    write_i32(mut w, limits.max_bytes)
+    w.push_byte(0) // isolation level: read uncommitted
+    write_i32(mut w, 0) // session ID
+    write_i32(mut w, -1) // session epoch: no session
+    write_len(mut w, topics.len())
+    for t in topics {
+        write_topic_key(mut w, version, t.topic)
+        write_len(mut w, t.partitions.len())
+        for p in t.partitions {
+            write_i32(mut w, p.partition)
+            write_i32(mut w, -1) // current leader epoch
+            write_i64(mut w, p.offset)
+            write_i32(mut w, -1) // last fetched epoch
+            write_i64(mut w, -1) // log start offset: only for followers
+            write_i32(mut w, limits.partition_max_bytes)
+            write_no_tags(mut w)
+        }
+        write_no_tags(mut w)
+    }
+    write_len(mut w, 0) // forgotten topics
+    write_bytes(mut w, "") // rack ID
+    write_no_tags(mut w)
 }

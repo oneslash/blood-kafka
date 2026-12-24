@@ -1,0 +1,249 @@
+/// The server side of each test sends its answers first, because the test has only one thread.
+namespace kafka
+
+priv fn answer_with(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    let sent: Result<(), std.sys.IoError> = try { .Ok(std.sys.Net.send(fd, data)?) } catch { e => .Err(e) }
+    assert sent is .Ok(_)
+}
+
+/// Everything that the client sent.
+priv fn received(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Net.readable(fd)? > 0 {
+        let _ = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+    }
+    buf.into_vec()
+}
+
+/// A response with its length and correlation ID.
+priv fn response(id: i32, body: [u8]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_i32(mut w, body.len().to_i32() + 4)
+    write_i32(mut w, id)
+    w.push_bytes(body)
+    w.into_vec()
+}
+
+/// The broker supports Metadata v0 to v13, and Fetch v4 to v18.
+priv const APIS: [u8; 22] =
+    b"\x00\x00\x03\x00\x03\x00\x00\x00\x0d\x00\x00\x01\x00\x04\x00\x12\x00\x00\x00\x00\x00\x00"
+
+/// Metadata v13 without brokers or topics. The error code is 0.
+priv const EMPTY_METADATA: [u8; 15] = b"\x00\x00\x00\x00\x00\x01\x00\xff\xff\xff\xff\x01\x00\x00\x00"
+
+priv fn start_error(move fd: std.os.Fd, config: Config) -> Option<Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    try {
+        let c = open_connection(move fd, config)?
+        c.close()
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn metadata_call_error(mut c: Connection) -> Option<Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    try {
+        let _ = c.metadata([])?
+        .None
+    } catch { e => .Some(e) }
+}
+
+/// -1 if there is no common version.
+priv fn version_for(broker_min: i16, broker_max: i16) -> i16 {
+    let apis: Vec<ApiRange> = [ApiRange { api_key: FETCH, min_version: broker_min, max_version: broker_max }]
+    try { common_version(apis, FETCH, 12, 18)? } catch {
+        e => {
+            assert e == .UnsupportedVersion
+            -1
+        }
+    }
+}
+
+test "the newest common version" {
+    assert version_for(4, 18) == 18
+    assert version_for(4, 20) == 18
+    assert version_for(4, 13) == 13
+    assert version_for(4, 12) == 12
+    assert version_for(18, 20) == 18
+    assert version_for(4, 11) == -1
+    assert version_for(19, 20) == -1
+}
+
+test "the connection sends complete frames and increases the correlation ID" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        answer_with(server, response(0, APIS))
+        let c = open_connection(move client, Config { client_id: "me" })?
+        defer c.close()
+        // Length 32, API 18 v4, ID 0, client "me", no tags, name, version, no tags.
+        let hello = b"\x00\x00\x00\x20\x00\x12\x00\x04\x00\x00\x00\x00\x00\x02me\x00\x0cblood-kafka\x060.1.0\x00"
+        assert received(server)? == hello
+
+        answer_with(server, response(1, EMPTY_METADATA))
+        assert c.metadata([])?.correlation_id == 1
+        assert received(server)? == b"\x00\x00\x00\x11\x00\x03\x00\x0d\x00\x00\x00\x01\x00\x02me\x00\x00\x00\x00\x00"
+
+        // The broker does not have Produce, so we send nothing and the connection stays open.
+        let produced: Option<Error> = try {
+            let _ = c.produce(.All, [])?
+            .None
+        } catch { e => .Some(e) }
+        assert produced == .Some(.UnsupportedVersion)
+        assert received(server)?.len() == 0
+        answer_with(server, response(2, EMPTY_METADATA))
+        assert c.metadata([])?.correlation_id == 2
+    }
+}
+
+test "KIP-511: the connection uses ApiVersions v3 for an old broker" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        // Error 35, one API in the v0 format: ApiVersions v0 to v3.
+        answer_with(server, response(0, b"\x00\x23\x00\x00\x00\x01\x00\x12\x00\x00\x00\x03"))
+        answer_with(server, response(1, APIS))
+        let c = open_connection(move client, Config {})?
+        defer c.close()
+        let sent = received(server)?
+        let second = sent.len() / 2
+        assert std.bytes.load_u16_be(sent, 6) == 4
+        assert std.bytes.load_u16_be(sent, second + 6) == 3
+        assert std.bytes.load_u32_be(sent, second + 8) == 1
+    }
+}
+
+test "the handshake fails and closes the socket" {
+    let cases: Vec<(Vec<u8>, Error)> = [
+        // ApiVersions only v0 to v2.
+        (response(0, b"\x00\x23\x00\x00\x00\x01\x00\x12\x00\x00\x00\x02"), .UnsupportedVersion),
+        // Error 58.
+        (response(0, b"\x00\x3a\x01\x00\x00\x00\x00\x00"), .Broker(58)),
+        // Wrong correlation ID.
+        (response(1, APIS), .Malformed),
+        // Lengths -1, 3 and 100 MiB + 1.
+        (b"\xff\xff\xff\xff".to_vec(), .Malformed),
+        (b"\x00\x00\x00\x03\x00\x00\x00".to_vec(), .Malformed),
+        (b"\x06\x40\x00\x01".to_vec(), .Malformed),
+        // No answer, or only a part of it.
+        ([], .TimedOut),
+        (response(0, APIS)[0..20].to_vec(), .TimedOut),
+    ]
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        for (answer, want) in cases {
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move server)
+            answer_with(server, answer)
+            assert start_error(move client, Config {}) == .Some(want)
+        }
+        let (client, server) = std.sim.SimNet.pair()?
+        std.sys.Net.close_quiet(move server)
+        let long_id = Config { client_id: std.text.repeat("x", 32_768) }
+        assert start_error(move client, long_id) == .Some(.InvalidInput)
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "a request stops at its time limit, and the connection is not usable after it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        answer_with(server, response(0, APIS))
+        let c = open_connection(move client, Config { timeout_ms: 2000 })?
+        defer c.close()
+
+        let before = std.sys.Clock.now()
+        let fetched: Option<Error> = try {
+            let _ = c.fetch([], FetchLimits { max_wait_ms: 700 })?
+            .None
+        } catch { e => .Some(e) }
+        assert fetched == .Some(.TimedOut)
+        let waited_ms = (std.sys.Clock.now() - before) / 1_000_000
+        assert waited_ms == 2700
+
+        // The late answer must not go to the next request.
+        answer_with(server, response(1, EMPTY_METADATA))
+        let _ = received(server)?
+        assert metadata_call_error(mut c) == .Some(.Closed)
+        assert received(server)?.len() == 0
+    }
+}
+
+test "the broker closes the connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        answer_with(server, response(0, APIS))
+        let c = open_connection(move client, Config {})?
+        defer c.close()
+        // Half of an answer, then the end of the stream.
+        answer_with(server, response(1, EMPTY_METADATA)[0..10])
+        std.sys.Net.shutdown_write(server)?
+        assert metadata_call_error(mut c) == .Some(.Closed)
+        assert metadata_call_error(mut c) == .Some(.Closed)
+    }
+}
+
+test "an error code for the full response is an error, and the connection stays usable" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        answer_with(server, response(0, APIS))
+        let c = open_connection(move client, Config {})?
+        defer c.close()
+        let refused = EMPTY_METADATA
+        refused[13] = 29
+        answer_with(server, response(1, refused))
+        assert metadata_call_error(mut c) == .Some(.Broker(29))
+        answer_with(server, response(2, EMPTY_METADATA))
+        assert metadata_call_error(mut c) is .None
+    }
+}
+
+test "the network can split and delay all data" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        for seed in 0..20u64 {
+            std.sim.TapeCtrl.seed(seed)
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move server)
+            answer_with(server, response(0, APIS))
+            answer_with(server, response(1, EMPTY_METADATA))
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 3 })
+            let c = open_connection(move client, Config { client_id: "me" })?
+            defer c.close()
+            assert c.metadata([])?.correlation_id == 1
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            // 36 bytes of ApiVersions and 21 bytes of Metadata.
+            assert received(server)?.len() == 57
+        }
+    }
+}
+
+test "connect tries all addresses of the host" {
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory,
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.DnsTable.set("both.test", ["127.0.0.2", "127.0.0.1"])
+        std.sys.DnsTable.set("wrong.test", ["127.0.0.2"])
+
+        // The second address accepts the connection, but nothing answers the handshake.
+        assert connect_error("both.test", port) == .Some(.TimedOut)
+        assert connect_error("wrong.test", port) is .Some(.Io(_))
+        assert connect_error("unknown.test", port) == .Some(.HostNotFound)
+    }
+}
+
+priv fn connect_error(host: str, port: u16) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+{
+    try {
+        let c = Connection.connect(host, port, Config {})?
+        c.close()
+        .None
+    } catch { e => .Some(e) }
+}

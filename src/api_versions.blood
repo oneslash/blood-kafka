@@ -1,5 +1,6 @@
 namespace kafka
 
+priv const API_VERSIONS: i16 = 18
 priv const UNSUPPORTED_VERSION: i16 = 35
 
 /// The versions of one API that a broker supports.
@@ -58,4 +59,11 @@ priv fn read_api_range(mut r: std.bytes.Reader) -> ApiRange fails { Error } {
     let min_version = read_i16(mut r)?
     let max_version = read_i16(mut r)?
     ApiRange { api_key, min_version, max_version }
+}
+
+/// Request body, v3 and v4.
+priv fn write_api_versions(mut w: std.bytes.Bytes) {
+    write_bytes(mut w, "blood-kafka") // client software name
+    write_bytes(mut w, "0.1.0") // client software version
+    write_no_tags(mut w)
 }

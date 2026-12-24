@@ -111,3 +111,29 @@ test "no changed byte can cause a trap in Fetch" {
         }
     }
 }
+
+test "Fetch request" {
+    let topics: Vec<FetchTopicRequest> = [FetchTopicRequest {
+        topic: Topic { name: "t", id: SOME_ID },
+        partitions: [FetchPartitionRequest { partition: 3, offset: 258 }],
+    }]
+    let limits = FetchLimits { max_wait_ms: 1, min_bytes: 2, max_bytes: 3, partition_max_bytes: 4 }
+
+    // Wait, minimum and maximum bytes, isolation level, session ID and epoch, one topic.
+    let start = b"\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00\x00\x00\xff\xff\xff\xff\x02"
+    let end = std.bytes.Bytes.new()
+    end.push_bytes(b"\x02\x00\x00\x00\x03\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x01\x02")
+    end.push_bytes(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x04\x00\x00")
+    end.push_bytes(b"\x01\x01\x00") // forgotten topics, rack ID, tags
+
+    for version in [12i16, 13, 14, 15, 18] {
+        let want = std.bytes.Bytes.new()
+        if version < 15 { want.push_bytes(b"\xff\xff\xff\xff") }
+        want.push_bytes(start)
+        if version == 12 { want.push_bytes(b"\x02t") } else { want.push_bytes(SOME_ID) }
+        want.push_bytes(end.view_of())
+        let got = std.bytes.Bytes.new()
+        write_fetch(mut got, version, topics, limits)
+        assert got.view_of() == want.view_of()
+    }
+}

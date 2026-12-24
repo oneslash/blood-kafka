@@ -1,0 +1,96 @@
+namespace kafka
+
+priv fn produce_error(version: i16, frame: [u8]) -> Option<Error> {
+    try {
+        let _ = ProduceResponse.decode(version, frame)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv const SOME_ID: [u8; 16] = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10"
+
+test "real Kafka 4.0.1 Produce v12 response" {
+    provide { std.sys.SystemFs } {
+        let frame = std.sys.Fs.read("test-data/k4/produce_v12_k401.bin")?
+        let p = ProduceResponse.decode(12, frame)?
+        assert p.correlation_id == 7
+        assert p.topics.len() == 1 && p.topics[0].partitions.len() == 1
+        assert p.topics[0].key == .Name("smoke")
+        assert p.topics[0].key.matches(Topic { name: "smoke", id: SOME_ID })
+        assert !p.topics[0].key.matches(Topic { name: "other", id: SOME_ID })
+        let r = p.topics[0].partitions[0]
+        assert r.partition == 0 && r.error_code == 0 && r.base_offset == 51
+        assert r.error_message is .None
+
+        for n in 0..frame.len() { assert produce_error(12, frame[0..n]) is .Some(_) }
+        assert produce_error(8, frame) == .Some(.UnsupportedVersion)
+        assert produce_error(14, frame) == .Some(.UnsupportedVersion)
+        frame.push(0)
+        assert produce_error(12, frame) == .Some(.Malformed)
+    }
+}
+
+test "real Kafka 4.2.0 Produce v13 response for an unknown topic" {
+    provide { std.sys.SystemFs } {
+        let frame = std.sys.Fs.read("test-data/k4/produce_v13_unknown_topic_k420.bin")?
+        let p = ProduceResponse.decode(13, frame)?
+        assert p.topics[0].key == .Id(SOME_ID)
+        assert p.topics[0].key.matches(Topic { name: "smoke", id: SOME_ID })
+        assert !p.topics[0].key.matches(Topic { name: "smoke", id: NO_TOPIC_ID })
+        assert p.topics[0].partitions[0].error_code == 100
+        assert p.topics[0].partitions[0].base_offset == -1
+        for n in 0..frame.len() { assert produce_error(13, frame[0..n]) is .Some(_) }
+    }
+}
+
+test "Produce reads record errors and the error message" {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x01\x00") // correlation ID, no tags
+    w.push_bytes(b"\x02\x02t\x02") // one topic "t", one partition
+    w.push_bytes(b"\x00\x00\x00\x04\x00\x57") // partition 4, error 87
+    w.push_bytes(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff")
+    w.push_bytes(b"\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x03no\x00") // two record errors
+    w.push_bytes(b"\x04bad\x00\x00") // message, partition tags, topic tags
+    w.push_bytes(b"\x00\x00\x00\x00\x00") // throttle time, no tags
+    let p = ProduceResponse.decode(9, w.view_of())?
+    let r = p.topics[0].partitions[0]
+    assert r.partition == 4 && r.error_code == 87
+    assert r.error_message == .Some("bad")
+}
+
+/// The expected bytes are from a separate script, and Kafka 4.0.1 (v12) and 4.2.0 (v13) accepted
+/// them. The responses above are the answers.
+test "Produce request" {
+    let b = BatchBuilder.new()
+    b.push(1000, .None, .Some("a"), [])?
+    let batch = b.finish()?
+    let topics: Vec<ProduceTopicRequest> = [ProduceTopicRequest {
+        topic: Topic { name: "smoke", id: SOME_ID },
+        partitions: [ProducePartitionRequest { partition: 0, batch: move batch }],
+    }]
+
+    let expected_batch = std.bytes.Bytes.new()
+    expected_batch.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x39\xff\xff\xff\xff\x02")
+    expected_batch.push_bytes(b"\xeb\xf1\x88\x4b\x00\x00\x00\x00\x00\x00") // CRC, attributes, last offset delta
+    expected_batch.push_bytes(b"\x00\x00\x00\x00\x00\x00\x03\xe8\x00\x00\x00\x00\x00\x00\x03\xe8")
+    expected_batch.push_bytes(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff") // producer
+    expected_batch.push_bytes(b"\x00\x00\x00\x01\x0e\x00\x00\x00\x01\x02a\x00")
+
+    let v12 = std.bytes.Bytes.new()
+    v12.push_bytes(b"\x00\xff\xff\x00\x00\x13\x88\x02\x06smoke\x02\x00\x00\x00\x00\x46")
+    v12.push_bytes(expected_batch.view_of())
+    v12.push_bytes(b"\x00\x00\x00")
+    let got12 = std.bytes.Bytes.new()
+    write_produce(mut got12, 12, .All, 5000, topics)
+    assert got12.view_of() == v12.view_of()
+
+    let v13 = std.bytes.Bytes.new()
+    v13.push_bytes(b"\x00\x00\x01\x00\x00\x13\x88\x02")
+    v13.push_bytes(SOME_ID)
+    v13.push_bytes(b"\x02\x00\x00\x00\x00\x46")
+    v13.push_bytes(expected_batch.view_of())
+    v13.push_bytes(b"\x00\x00\x00")
+    let got13 = std.bytes.Bytes.new()
+    write_produce(mut got13, 13, .Leader, 5000, topics)
+    assert got13.view_of() == v13.view_of()
+}

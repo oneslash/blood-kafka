@@ -1,0 +1,83 @@
+/// Encoder for RecordBatch v2, not compressed.
+namespace kafka
+
+/// Collects the records of one partition for a produce request.
+pub struct BatchBuilder {
+    priv records: std.bytes.Bytes,
+    priv count: i32,
+    priv base_timestamp: i64,
+    priv max_timestamp: i64,
+}
+
+pub fn BatchBuilder.new() -> BatchBuilder {
+    BatchBuilder { records: std.bytes.Bytes.new(), count: 0, base_timestamp: 0, max_timestamp: 0 }
+}
+
+/// Adds one record. `.None` is a Kafka null, which is different from an empty value.
+///
+/// `timestamp` is in milliseconds since the Unix epoch. Fails with `InvalidInput` if it is negative.
+pub fn BatchBuilder.push(
+    mut b: BatchBuilder,
+    timestamp: i64,
+    key: Option<[u8]>,
+    value: Option<[u8]>,
+    headers: [Header],
+) fails { Error } {
+    if timestamp < 0 { fail .InvalidInput }
+    if b.count == 0 { b.base_timestamp = timestamp }
+    b.max_timestamp = std.num.max(b.max_timestamp, timestamp)
+
+    let body = std.bytes.Bytes.new()
+    body.push_byte(0) // attributes
+    write_varint(mut body, timestamp - b.base_timestamp)
+    write_varint(mut body, b.count.to_i64())
+    write_record_bytes(mut body, key)
+    write_record_bytes(mut body, value)
+    write_varint(mut body, headers.len().to_i64())
+    for h in headers {
+        write_record_bytes(mut body, .Some(h.key))
+        write_record_bytes(mut body, h.value)
+    }
+    write_varint(mut b.records, body.len().to_i64())
+    b.records.push_bytes(body.view_of())
+    b.count += 1
+}
+
+/// The encoded batch. Fails with `InvalidInput` if there are no records.
+pub fn BatchBuilder.finish(move b: BatchBuilder) -> Vec<u8> fails { Error } {
+    if b.count == 0 { fail .InvalidInput }
+    let w = std.bytes.Bytes.new()
+    write_i64(mut w, 0) // base offset: the broker sets it
+    write_i32(mut w, 0) // batch length
+    write_i32(mut w, -1) // leader epoch
+    w.push_byte(MAGIC_V2)
+    write_i32(mut w, 0) // CRC
+    write_i16(mut w, 0) // attributes: no compression, create time
+    write_i32(mut w, b.count - 1) // last offset delta
+    write_i64(mut w, b.base_timestamp)
+    write_i64(mut w, b.max_timestamp)
+    write_i64(mut w, -1) // producer ID
+    write_i16(mut w, -1) // producer epoch
+    write_i32(mut w, -1) // base sequence
+    write_i32(mut w, b.count)
+    w.push_bytes(b.records.view_of())
+
+    w.put_u32_be(BATCH_LENGTH_AT, (w.len() - BATCH_PREFIX).to_u32())
+    let crc = std.hash.crc32c(w.view_of()[CRC_END..])
+    w.put_u32_be(CRC_AT, crc)
+    w.into_vec()
+}
+
+priv const BATCH_LENGTH_AT: u64 = 8
+priv const CRC_AT: u64 = 17
+priv const CRC_END: u64 = 21
+
+/// Bytes with a signed varint length. The length -1 is null.
+priv fn write_record_bytes(mut w: std.bytes.Bytes, bytes: Option<[u8]>) {
+    let .Some(b) = bytes else {
+        write_varint(mut w, -1)
+        return
+    }
+    write_varint(mut w, b.len().to_i64())
+    w.push_bytes(b)
+}

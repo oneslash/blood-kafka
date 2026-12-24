@@ -3,6 +3,6 @@ Package {
     name: "kafka"
     version: "0.1.0"
     toolchain: "0.0.22"
-    caps: []
+    caps: [.Clock, .Net]
     test_caps: [.Fs]
 }

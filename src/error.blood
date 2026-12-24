@@ -1,6 +1,6 @@
 namespace kafka
 
-/// Why a response could not be decoded.
+/// Why a request failed.
 @derive(Copy, Eq, Show)
 pub enum Error {
     /// The input ends before the value does.
@@ -13,6 +13,18 @@ pub enum Error {
     UnsupportedMagic,
     /// The record batch is compressed.
     UnsupportedCompression,
-    /// The decoder does not support this version of the response.
+    /// The broker and this client have no common version of the API.
     UnsupportedVersion,
+    /// Kafka does not allow a value that the caller gave.
+    InvalidInput,
+    /// The broker refused the full request with this Kafka error code.
+    Broker(i16),
+    /// The host name has no IP address.
+    HostNotFound,
+    /// The operation did not end before the time limit.
+    TimedOut,
+    /// The broker closed the connection, or an earlier error made it unusable.
+    Closed,
+    /// The socket failed.
+    Io(std.sys.IoKind),
 }
