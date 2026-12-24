@@ -19,46 +19,29 @@ priv fn rolling_restart()
     std.sys.arg(mut restart, "./restart.sh > certificates/restart.log 2>&1 &")
     let _ = std.sys.Process.run(restart)?
 
-    // For each number: Kafka said that it has it, and how often we read it.
-    let stored: Vec<bool> = []
+    // How often we read each number.
     let copies: Vec<u64> = []
     let end = std.sys.Clock.now() + 120 * SECOND
     while !restarted() {
         assert std.sys.Clock.now() < end
-        let first = stored.len()
-        let records: Vec<kafka.ProducerRecord> = []
-        for n in first..first + 4 {
-            records.push(kafka.ProducerRecord.new("restarts", .None, .Some("${n}"), []))
-            stored.push(false)
-            copies.push(0)
-        }
-        for r in p.send(records)? {
-            match r.offset {
-                .Ok(_) => for i in r.records { stored[first + i] = true },
-                // Kafka can have these records.
-                .Err(e) => { assert e is .Broker(_) | .Closed | .Io(_) }
-            }
-        }
+        let first = copies.len()
+        for _ in 0..4 { copies.push(0) }
+        let _ = send_numbers(mut p, "restarts", first, first + 3)?
         count_numbers(mut c, mut copies)?
         c.commit()?
         std.sys.Clock.sleep(std.time.millis(10))
     }
 
-    while !all_read(stored, copies) {
+    while copies.contains(0) {
         assert std.sys.Clock.now() < end
         count_numbers(mut c, mut copies)?
     }
     for _ in 0..2 { count_numbers(mut c, mut copies)? }
-    for n in copies { assert n <= 1 }
+    for n in copies { assert n == 1 }
     c.commit()?
     let saved = java_describes("restarts")?
     assert saved.len() == 2
     for (offset, end) in saved { assert offset == end && offset != "0" }
-}
-
-priv fn all_read(stored: [bool], copies: [u64]) -> bool {
-    for n in 0..stored.len() { if stored[n] && copies[n] == 0 { return false } }
-    true
 }
 
 priv fn restarted() -> bool needs { std.sys.Fs } {

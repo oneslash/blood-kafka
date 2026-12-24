@@ -15,7 +15,7 @@ priv fn test_producer(mut c: kafka.Connection)
     batch_too_large()?
     passed("Kafka refuses one batch, and stores the others")
     leader_moves(mut c)?
-    passed("a leader moves, and the producer sends the records again")
+    passed("a leader moves while the producer sends, and Kafka has each record one time")
 }
 
 priv fn open_producer() -> kafka.Producer
@@ -94,26 +94,69 @@ priv fn batch_too_large()
     let results = p.send([large, kafka.ProducerRecord.new("sizes", .None, .Some("small"), [])])?
     assert results.len() == 2
     assert results[0].offset == .Err(.Broker(MESSAGE_TOO_LARGE)) && results[1].offset == .Ok(0)
+    // The next batch of each partition is good.
+    let results = send_numbers(mut p, "sizes", 1, 2)?
+    assert results[0].offset == .Ok(0) && results[1].offset == .Ok(1)
 }
 
-/// Kafka moves a partition from broker 1 to broker 2 while the producer is open.
+/// Kafka moves a partition between the brokers while the producer sends. The old leader can store the
+/// records and then answer that it is not the leader any more.
 priv fn leader_moves(mut c: kafka.Connection)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
-    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
     let p = open_producer()?
     defer p.close()
-    assert send_numbers(mut p, "moves", 1, 10)?[0].offset == .Ok(0)
-
-    let plan = "{\"version\":1,\"partitions\":[{\"topic\":\"moves\",\"partition\":0,\"replicas\":[2]}]}"
+    let plan = "{\"version\":1,\"partitions\":[{\"topic\":\"moves\",\"partition\":0,\"replicas\":[%s]}]}"
     let tool = "${TOOLS}/kafka-reassign-partitions.sh ${SERVER} --reassignment-json-file /tmp/plan --execute"
-    let _ = in_container("echo '${plan}' > /tmp/plan && ${tool}")?
-    let end = std.sys.Clock.now() + 20 * SECOND
-    while c.metadata(["moves"])?.topics[0].partitions[0].leader != 2 {
+    let moves = "for b in 2 1 2 1; do printf '${plan}' $$b > /tmp/plan; ${tool}; done"
+    // In the background.
+    let _ = docker(["compose", "exec", "--detach", "kafka", "sh", "-c", moves])?
+
+    let (count, changes, leader): (u64, u64, i32) = (0, 0, 1)
+    let end = std.sys.Clock.now() + 60 * SECOND
+    while changes < 4 {
         assert std.sys.Clock.now() < end
-        std.sys.Clock.sleep(std.time.millis(50))
+        count += 1
+        let _ = send_numbers(mut p, "moves", count, count)?
+        let now = c.metadata(["moves"])?.topics[0].partitions[0].leader
+        if now != leader && now >= 0 { changes += 1 }
+        if now >= 0 { leader = now }
     }
-    assert send_numbers(mut p, "moves", 11, 20)?[0].offset == .Ok(10)
+    let reader = open("moves", "moves", .Earliest, kafka.FetchLimits {})?
+    defer reader.close()
+    assert read(mut reader, count)? == numbers(1, count)
+}
+
+/// Broker 1 stores the record, but it cannot answer, because the other copy is on a frozen broker. So the
+/// producer sends the same record again, and Kafka must not store it two times.
+priv fn answer_is_late()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let create = "${TOOLS}/kafka-topics.sh ${SERVER} --create --replica-assignment 1:2 --topic late"
+    let _ = in_container("${create} --config min.insync.replicas=2")?
+    // The producer waits 6 seconds for the first answer.
+    let p = kafka.Producer.open(kafka.ProducerConfig {
+        hosts: ["localhost:19092"],
+        connection: kafka.Config { timeout_ms: 12_000 },
+    })?
+    defer p.close()
+    let _ = send_numbers(mut p, "late", 1, 1)?
+    let _ = docker(["compose", "pause", "kafka2"])?
+    // In the background.
+    let unpause = std.sys.command("sh")
+    std.sys.arg(mut unpause, "-c")
+    std.sys.arg(mut unpause, "(sleep 7; docker compose unpause kafka2) > /dev/null 2>&1 &")
+    let _ = std.sys.Process.run(unpause)?
+    let before = std.sys.Clock.now()
+    let _ = send_numbers(mut p, "late", 2, 2)?
+    assert std.sys.Clock.now() - before > 6 * SECOND
+    let _ = send_numbers(mut p, "late", 3, 3)?
+
+    let c = open("late", "late", .Earliest, kafka.FetchLimits {})?
+    defer c.close()
+    assert read(mut c, 3)? == numbers(1, 3)
 }
 
 /// Broker 2 still has open connections, but it does not read or answer.

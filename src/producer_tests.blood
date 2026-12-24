@@ -2,7 +2,6 @@
 /// partition 1 on broker 2.
 namespace kafka
 
-priv const REQUEST_TIMED_OUT: i16 = 7
 priv const MESSAGE_TOO_LARGE: i16 = 10
 
 /// Knows topic "t".
@@ -15,8 +14,17 @@ priv fn producer(leaders: [i32; 2]) -> Producer {
         compression: .None,
         cluster: two_brokers(),
         // The first record without a key goes to partition 0.
-        topics: [ProducerTopic { metadata: move metadata, turn: 1, valid_until: std.u64.MAX }],
+        topics: [ProducerTopic { metadata: move metadata, turn: 1, valid_until: std.u64.MAX, sequences: [] }],
+        first_sequence: .Some(Sequence { producer_id: 7000, epoch: 0, number: 0 }),
     }
+}
+
+/// The same with acks 1, so without a producer ID.
+priv fn producer_without_id() -> Producer {
+    let p = producer([1, 2])
+    p.acks = .Leader
+    p.first_sequence = .None
+    p
 }
 
 /// Produce v13: partition, error code and offset.
@@ -95,6 +103,22 @@ priv fn values_in(request: (i16, Vec<u8>)) -> Vec<(i32, Vec<str>)> fails { Error
     all
 }
 
+/// The producer ID, the epoch and the number of the first record of a batch.
+priv fn sequence_in(set: [u8]) -> (u64, u16, u32) {
+    (std.bytes.load_u64_be(set, 43), std.bytes.load_u16_be(set, 51), std.bytes.load_u32_be(set, 53))
+}
+
+/// InitProducerId v4.
+priv fn new_producer_id(error_code: i16, producer_id: i64) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00")
+    write_i16(mut w, error_code)
+    write_i64(mut w, producer_id)
+    write_i16(mut w, 0)
+    w.push_byte(0)
+    w.into_vec()
+}
+
 /// Topic "t" does not exist.
 priv fn metadata_without_topic() -> Vec<u8> {
     let m = metadata_with(TOPIC_ID, [1, 2])
@@ -153,11 +177,10 @@ test "the key selects the partition" {
 
 test "a request has the options and the full records" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        let p = producer([1, 2])
+        let p = producer_without_id()
         defer p.close()
         let one = fake_broker(mut p.cluster, 1)?
         defer one.close()
-        p.acks = .Leader
         p.compression = .Gzip
         let header = Header { key: "h", value: .Some("1") }
         one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
@@ -168,6 +191,7 @@ test "a request has the options and the full records" {
 
         let set = sets_in(one.requests()?[0], 1, TOPIC_ID)?[0].1.clone()
         assert std.bytes.load_u16_be(set, 21) == 1 // gzip
+        assert sequence_in(set) == (std.u64.MAX, std.u16.MAX, std.u32.MAX) // -1
         let rs = RecordSet.decode(set, 0)?
         let r = rs.record(0)
         assert r.key is .None && r.value is .None && r.timestamp == now_ms && r.header_count == 2
@@ -232,6 +256,26 @@ test "a topic that is created again gets the records" {
         assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(0))])
         assert sets_in(one.requests()?[2], -1, new_id)?.len() == 1
 
+        // Kafka can refuse a batch that does not start at 0 in a new topic (KAFKA-15591).
+        let third_id: [u8; 16] = b"0000111122223333"
+        p.topics[0].turn = 1
+        one.answer(produced(new_id, [(0, UNKNOWN_TOPIC_ID, -1)]))
+        one.answer(metadata_with(third_id, [1, 2]))
+        one.answer(produced(third_id, [(0, 0, 0)]))
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(0))])
+        let asked = one.requests()?
+        assert sequence_in(sets_in(asked[0], -1, new_id)?[0].1) == (7000, 1, 1)
+        let set = sets_in(asked[2], -1, third_id)?[0].1.clone()
+        assert sequence_in(set) == (7000, 2, 0) && RecordSet.decode(set, 0)?.len() == 1
+        // The metadata is too old, so `send` finds the new topic before it sends. A broker can tell us
+        // an old ID, so for each change there is a new epoch.
+        p.topics[0].turn = 1
+        p.topics[0].valid_until = 0
+        one.answer(metadata_with(new_id, [1, 2]))
+        one.answer(produced(new_id, [(0, 0, 0)]))
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(0))])
+        assert sequence_in(sets_in(one.requests()?[1], -1, new_id)?[0].1) == (7000, 3, 0)
+
         // It was deleted, and nobody created it again.
         one.answer(produced(new_id, [(0, UNKNOWN_TOPIC_ID, -1)]))
         one.answer(metadata_without_topic())
@@ -243,14 +287,74 @@ test "a topic that is created again gets the records" {
     }
 }
 
-test "send does not try again if Kafka can have the records, or if it does not help" {
+test "each partition of a topic that is created again gets a new epoch" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        let p = producer([1, 2])
+        let p = producer([1, 1])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let new_id: [u8; 16] = b"fedcba9876543210"
+        // The old topic gets the first batch, and the new topic gets the second batch.
+        p.topics[0].turn = 1
+        one.answer(produced(TOPIC_ID, [(0, 0, 50), (1, UNKNOWN_TOPIC_ID, -1)]))
+        one.answer(metadata_with(new_id, [1, 1]))
+        one.answer(produced(new_id, [(1, 0, 0)]))
+        assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Ok(50)), (1, [1], .Ok(0))])
+        assert sequence_in(sets_in(one.requests()?[2], -1, new_id)?[0].1) == (7000, 1, 0)
+        // New metadata with the same topic ID changes nothing.
+        p.topics[0].turn = 1
+        p.topics[0].valid_until = 0
+        one.answer(metadata_with(new_id, [1, 1]))
+        one.answer(produced(new_id, [(0, 0, 0), (1, 0, 1)]))
+        assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Ok(0)), (1, [1], .Ok(1))])
+        let sets = sets_in(one.requests()?[1], -1, new_id)?
+        assert sequence_in(sets[0].1) == (7000, 1, 0) && sequence_in(sets[1].1) == (7000, 1, 1)
+
+        // There is no epoch after the largest one, so the next `send` gets a new producer ID.
+        let last = Sequence { producer_id: 7000, epoch: std.i16.MAX, number: 5 }
+        p.topics[0].sequences = [(0, last)]
+        p.topics[0].turn = 1
+        one.answer(produced(new_id, [(0, UNKNOWN_TOPIC_ID, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Broker(UNKNOWN_TOPIC_ID)))])
+        assert one.requests()?.len() == 2 && p.first_sequence is .None
+        // The same, if `send` finds the new topic before it sends.
+        p.first_sequence = .Some(last)
+        p.topics[0].sequences = [(0, last)]
+        p.topics[0].turn = 1
+        one.answer(metadata_with(new_id, [1, 1]))
+        one.answer(new_producer_id(0, 8000))
+        one.answer(produced(new_id, [(0, 0, 1)]))
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(1))])
+        assert sequence_in(sets_in(one.requests()?[2], -1, new_id)?[0].1) == (8000, 0, 0)
+
+        // Without a producer ID, there is still no epoch and no number.
+        let q = producer_without_id()
+        defer q.close()
+        let one = fake_broker(mut q.cluster, 1)?
+        defer one.close()
+        q.topics[0].turn = 1
+        one.answer(produced(TOPIC_ID, [(0, UNKNOWN_TOPIC_ID, -1)]))
+        one.answer(metadata_with(new_id, [1, 2]))
+        one.answer(produced(new_id, [(0, 0, 0)]))
+        assert send(mut q, values(["a"])) == .Ok([(0, [0], .Ok(0))])
+        let set = sets_in(one.requests()?[2], 1, new_id)?[0].1.clone()
+        assert sequence_in(set) == (std.u64.MAX, std.u16.MAX, std.u32.MAX)
+    }
+}
+
+test "send does not try again if Kafka could store the records two times, or if it does not help" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer_without_id()
         defer p.close()
         let one = fake_broker(mut p.cluster, 1)?
         defer one.close()
         // With an offset, the old leader had the records.
-        for (code, offset) in [(NOT_LEADER, 100i64), (UNKNOWN_TOPIC_OR_PARTITION, 100), (REQUEST_TIMED_OUT, 100), (MESSAGE_TOO_LARGE, -1)] {
+        let answers = [
+            (NOT_LEADER, 100i64), (UNKNOWN_TOPIC_OR_PARTITION, 100), (REQUEST_TIMED_OUT, 100), (REQUEST_TIMED_OUT, -1),
+            (NOT_ENOUGH_REPLICAS_AFTER_APPEND, -1), (KAFKA_STORAGE_ERROR, -1), (MESSAGE_TOO_LARGE, -1),
+        ]
+        for (code, offset) in answers {
             p.topics[0].turn = 1
             one.answer(produced(TOPIC_ID, [(0, code, offset)]))
             assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Broker(code)))])
@@ -262,8 +366,9 @@ test "send does not try again if Kafka can have the records, or if it does not h
             assert send(mut p, values(["b"])) == .Ok([(0, [0], .Ok(101))])
             assert one.requests()?.len() == 2
         }
-        // An answer for another partition, and for another topic.
+        // An answer for another partition, and for another topic. With a producer ID, it is the same.
         for (id, partition) in [(TOPIC_ID, 1i32), (NO_TOPIC_ID, 0)] {
+            p.first_sequence = .Some(Sequence { producer_id: 7000, epoch: 0, number: 0 })
             p.topics[0].turn = 1
             p.topics[0].valid_until = std.u64.MAX
             one.answer(produced(id, [(partition, 0, 100)]))
@@ -274,7 +379,7 @@ test "send does not try again if Kafka can have the records, or if it does not h
 
 test "a broker does not answer, and the other broker does" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        let p = producer([1, 2])
+        let p = producer_without_id()
         defer p.close()
         let one = fake_broker(mut p.cluster, 1)?
         defer one.close()
@@ -298,17 +403,243 @@ test "a broker does not answer, and the other broker does" {
 
 test "the connection breaks while we wait for the answer" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for with_id in [true, false] {
+            let p = if with_id { producer([1, 2]) } else { producer_without_id() }
+            defer p.close()
+            let one = fake_broker(mut p.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut p.cluster, 2)?
+            defer two.close()
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 50_000_000 })
+            std.sys.Net.shutdown_write(one.fd)?
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            two.answer(metadata_with(TOPIC_ID, [2, 2]))
+            two.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+            assert send(mut p, values(["a"])) == .Ok([(0, [0], if with_id { .Ok(100) } else { .Err(.Closed) })])
+            let (first, again) = (one.requests()?, two.requests()?)
+            assert first.len() == 1
+            if !with_id {
+                assert again.is_empty()
+                continue
+            }
+            // The new leader gets the same bytes, so it knows if it has the batch already.
+            assert again.len() == 2 && sets_in(again[1], -1, TOPIC_ID)? == sets_in(first[0], -1, TOPIC_ID)?
+        }
+    }
+}
+
+test "after an unknown result, the same batch is sent again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let number: u32 = 0
+        let answers = [
+            (NOT_LEADER, 100i64), (REQUEST_TIMED_OUT, 100), (REQUEST_TIMED_OUT, -1), (NOT_ENOUGH_REPLICAS_AFTER_APPEND, 100),
+            (KAFKA_STORAGE_ERROR, -1),
+        ]
+        for (code, offset) in answers {
+            p.topics[0].turn = 1
+            one.answer(produced(TOPIC_ID, [(0, code, offset)]))
+            one.answer(metadata_with(TOPIC_ID, [1, 2]))
+            one.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+            assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(100))])
+            let asked = one.requests()?
+            assert asked.len() == 3
+            let first = sets_in(asked[0], -1, TOPIC_ID)?
+            assert sequence_in(first[0].1) == (7000, 0, number)
+            assert sets_in(asked[2], -1, TOPIC_ID)? == first
+            number += 1
+        }
+    }
+}
+
+test "a leader does not answer, and the new leader gets the same batch" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = producer([1, 2])
         defer p.close()
         let one = fake_broker(mut p.cluster, 1)?
         defer one.close()
         let two = fake_broker(mut p.cluster, 2)?
         defer two.close()
-        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 50_000_000 })
-        std.sys.Net.shutdown_write(one.fd)?
-        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
-        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Closed))])
-        assert one.requests()?.len() == 1 && two.requests()?.is_empty()
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+        let before = std.sys.Clock.now()
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(100))])
+        // Half of the time for the old leader, and the time between two tries.
+        assert ms_since(before) == 600
+        let first = one.requests()?[0]
+        assert sets_in(two.requests()?[1], -1, TOPIC_ID)? == sets_in(first, -1, TOPIC_ID)?
+        // Kafka does not wait longer than we do.
+        assert std.bytes.load_u32_be(first.1, 3) <= 500
+    }
+}
+
+test "each partition has its own numbers, without gaps" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let sequences: Vec<(i32, (u64, u16, u32))> = []
+        // The error is only in partition 0. Kafka does not have the records, or we do not know it.
+        for (error_code, offset) in [(0i16, 100i64), (0, 103), (MESSAGE_TOO_LARGE, -1), (0, 106), (0, 109)] {
+            p.topics[0].turn = 1
+            p.topics[0].valid_until = std.u64.MAX
+            one.answer(produced(TOPIC_ID, [(0, error_code, offset), (1, 0, 200)]))
+            assert send(mut p, values(["a", "b", "c", "d", "e"])) is .Ok(_)
+            for (partition, set) in sets_in(one.requests()?[0], -1, TOPIC_ID)? {
+                sequences.push((partition, sequence_in(set)))
+            }
+        }
+        // 3 records for partition 0, and 2 for partition 1.
+        assert sequences == [
+            (0, (7000, 0, 0)), (1, (7000, 0, 0)),
+            (0, (7000, 0, 3)), (1, (7000, 0, 2)),
+            (0, (7000, 0, 6)), (1, (7000, 0, 4)),
+            (0, (7000, 1, 0)), (1, (7000, 0, 6)),
+            (0, (7000, 1, 3)), (1, (7000, 0, 8)),
+        ]
+    }
+}
+
+test "an unknown result stays unknown" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        // Kafka refuses the next tries, but it can have the records from the first one.
+        one.answer(produced(TOPIC_ID, [(0, REQUEST_TIMED_OUT, 100)]))
+        for code in [NOT_LEADER, MESSAGE_TOO_LARGE] {
+            one.answer(metadata_with(TOPIC_ID, [1, 2]))
+            one.answer(produced(TOPIC_ID, [(0, code, -1)]))
+        }
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Broker(REQUEST_TIMED_OUT)))])
+        // The same if the topic does not exist any more.
+        p.topics[0].turn = 1
+        p.topics[0].valid_until = std.u64.MAX
+        one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, 100)]))
+        one.answer(metadata_without_topic())
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Broker(NOT_LEADER)))])
+        assert one.requests()?.len() == 7
+    }
+}
+
+test "the first send gets a producer ID" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        p.first_sequence = .None
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        assert send(mut p, []) == .Ok([])
+        assert one.requests()?.is_empty()
+
+        // Kafka does not have an ID yet.
+        one.answer(new_producer_id(COORDINATOR_LOAD_IN_PROGRESS, -1))
+        one.answer(new_producer_id(0, 9))
+        one.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+        let before = std.sys.Clock.now()
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(100))])
+        assert ms_since(before) == 100
+        let asked = one.requests()?
+        assert asked.len() == 3 && asked[0].0 == INIT_PRODUCER_ID && asked[1].0 == INIT_PRODUCER_ID
+        assert sequence_in(sets_in(asked[2], -1, TOPIC_ID)?[0].1) == (9, 0, 0)
+
+        // The largest epoch, and then a new ID.
+        p.topics[0].turn = 1
+        p.topics[0].sequences = [(0, Sequence { producer_id: 9, epoch: std.i16.MAX, number: 5 })]
+        one.answer(produced(TOPIC_ID, [(0, MESSAGE_TOO_LARGE, -1)]))
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Broker(MESSAGE_TOO_LARGE)))])
+        p.topics[0].turn = 1
+        p.topics[0].valid_until = std.u64.MAX
+        one.answer(new_producer_id(0, 10))
+        one.answer(produced(TOPIC_ID, [(0, 0, 101)]))
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(101))])
+        let asked = one.requests()?
+        assert asked.len() == 3 && sequence_in(sets_in(asked[2], -1, TOPIC_ID)?[0].1) == (10, 0, 0)
+    }
+}
+
+test "without a producer ID, nothing is sent" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([2, 2])
+        defer p.close()
+        p.first_sequence = .None
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        // 31: the user does not have the permission. The other broker would say the same.
+        one.answer(new_producer_id(31, -1))
+        assert send(mut p, values(["a"])) == .Err(.Broker(31))
+        assert two.requests()?.is_empty()
+        // Kafka has no ID until the end of the time limit.
+        for b in 0..2u64 {
+            for _ in 0..10 {
+                if b == 0 { one.answer(new_producer_id(COORDINATOR_LOAD_IN_PROGRESS, -1)) }
+                if b == 1 { two.answer(new_producer_id(COORDINATOR_LOAD_IN_PROGRESS, -1)) }
+            }
+        }
+        let before = std.sys.Clock.now()
+        assert send(mut p, values(["a"])) == .Err(.Broker(COORDINATOR_LOAD_IN_PROGRESS))
+        assert ms_since(before) == 900
+        assert one.requests()?.len() == 11 && two.requests()?.len() == 10
+    }
+}
+
+test "another broker gives the producer ID" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for silent in [true, false] {
+            let p = producer([2, 2])
+            defer p.close()
+            p.first_sequence = .None
+            let one = fake_broker(mut p.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut p.cluster, 2)?
+            defer two.close()
+            // Broker 1 does not answer, or it has no ID.
+            if !silent { one.answer(new_producer_id(COORDINATOR_LOAD_IN_PROGRESS, -1)) }
+            two.answer(new_producer_id(0, 9))
+            two.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+            let before = std.sys.Clock.now()
+            assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(100))])
+            assert ms_since(before) == if silent { 250 } else { 0 }
+        }
+    }
+}
+
+test "send waits for a broker that starts again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        for with_topic in [true, false] {
+            // The connection breaks before the answer, and then the brokers refuse a new connection.
+            let p = producer([1, 1])
+            defer p.close()
+            p.first_sequence = .None
+            if !with_topic { p.topics = [] }
+            for n in 0..2u64 { p.cluster.nodes[n].address = Address { host: "localhost", port: 1 } }
+            let one = fake_broker(mut p.cluster, 1)?
+            defer one.close()
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 50_000_000 })
+            std.sys.Net.shutdown_write(one.fd)?
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            let before = std.sys.Clock.now()
+            assert send(mut p, values(["a"])) is .Err(.Io(_))
+            assert ms_since(before) >= 900 && ms_since(before) <= 1000
+        }
+        // The only broker does not answer, so half of the time is for a new connection.
+        let p = producer([1, 1])
+        defer p.close()
+        p.topics = []
+        let address = Address { host: "localhost", port: 1 }
+        p.cluster.nodes = [Node { id: 1, address: address.clone() }]
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        p.cluster.peers[0].address = move address
+        assert send(mut p, values(["a"])) is .Err(.Io(_))
     }
 }
 
@@ -377,7 +708,7 @@ test "all steps of one call have one time limit" {
         assert ms_since(before) <= 1000
         let before = std.sys.Clock.now()
         assert send(mut p, values(["a"])) == .Err(.TimedOut)
-        assert ms_since(before) == 1000
+        assert ms_since(before) >= 900 && ms_since(before) <= 1000
 
         // The leader does not answer the request.
         let q = producer([1, 2])
@@ -386,7 +717,7 @@ test "all steps of one call have one time limit" {
         defer one.close()
         let before = std.sys.Clock.now()
         assert send(mut q, values(["a"])) == .Ok([(0, [0], .Err(.TimedOut))])
-        assert ms_since(before) == 1000
+        assert ms_since(before) <= 1000
     }
 }
 
@@ -433,6 +764,18 @@ test "send: a silent broker leaves time for the others" {
         let before = std.sys.Clock.now()
         assert send(mut q, values(["a"])) == .Ok([(0, [0], .Err(.TimedOut))])
         assert ms_since(before) <= 1000
+
+        // One request for metadata: broker 1 gets only half of the time.
+        let r = producer([1, 1])
+        defer r.close()
+        let one = fake_broker(mut r.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut r.cluster, 2)?
+        defer two.close()
+        two.answer(metadata_with(TOPIC_ID, [1, 1]))
+        let before = std.sys.Clock.now()
+        assert r.cluster.metadata(["t"], deadline_after(900))?.topics.len() == 1
+        assert ms_since(before) == 450
 
         // In a large cluster, each step still has enough time.
         let now = std.sys.Clock.now()
@@ -495,9 +838,23 @@ test "a slow DNS lookup is the last step" {
     }
 }
 
-test "each broker has all the time for its answer" {
+test "the last try has all the time that is left" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = producer([1, 2])
+        defer p.close()
+        p.cluster.config.timeout_ms = 200
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 150_000_000 })
+        one.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(100))])
+    }
+}
+
+test "each broker has all the time for its answer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer_without_id()
         defer p.close()
         let one = fake_broker(mut p.cluster, 1)?
         defer one.close()

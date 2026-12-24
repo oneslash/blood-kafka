@@ -10,15 +10,16 @@ without C libraries. It has a producer and a consumer.
 ## Features
 
 - **Producer**: sends to all brokers at the same time. A key goes to the same partition as with the
-  Java client.
+  Java client. After a problem, it sends the records again, and Kafka does not store them two times
+  (idempotent producer).
 - **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. You choose the
   partitions of each consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
 - **Kafka versions**: CI tests it with Kafka 3.8.1 and 4.4.0.
 
-Not supported: automatic sharing of partitions in a group, transactions, the idempotent producer,
-background sending, TLS 1.2, client certificates, OAuth and Kerberos.
+Not supported: automatic sharing of partitions in a group, transactions, background sending, TLS 1.2,
+client certificates, OAuth and Kerberos.
 
 ## Install
 
@@ -77,8 +78,10 @@ pub fn main()
   batch, and Kafka refuses a batch of more than about 1 MB.
 - `send` ends after at most `connection.timeout_ms`, by default 30 seconds. Only a DNS lookup can take
   longer.
-- `send` tries again only if Kafka surely does not have the records. After an error like `Closed` or
-  `TimedOut`, Kafka can have them. If you send them again, Kafka can have them two times.
+- After a temporary problem, for example if a broker stops, `send` tries again until this time ends.
+  Kafka does not store the records two times. This needs `acks: .All`, which is the default.
+- After an error like `Closed` or `TimedOut`, Kafka can have the records. If you call `send` with them
+  again, Kafka can have them two times.
 
 ## Read records
 

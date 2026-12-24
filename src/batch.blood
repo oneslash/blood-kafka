@@ -78,6 +78,18 @@ pub fn BatchBuilder.finish(move b: BatchBuilder, compression: Compression) -> Ve
 priv const BATCH_LENGTH_AT: u64 = 8
 priv const CRC_AT: u64 = 17
 priv const CRC_END: u64 = 21
+priv const PRODUCER_ID_AT: u64 = 43
+
+/// The same batch with this sequence.
+priv fn with_sequence(move batch: Vec<u8>, s: Sequence) -> Vec<u8> {
+    let w = std.bytes.Bytes.from_vec(move batch)
+    w.put_u64_be(PRODUCER_ID_AT, s.producer_id.to_u64())
+    w.put_u16_be(PRODUCER_ID_AT + 8, s.epoch.to_u16())
+    w.put_u32_be(PRODUCER_ID_AT + 10, s.number.to_u32())
+    let crc = std.hash.crc32c(w.view_of()[CRC_END..])
+    w.put_u32_be(CRC_AT, crc)
+    w.into_vec()
+}
 
 /// The headers of one record, with their number.
 priv fn encode_headers(headers: [Header]) -> Vec<u8> {

@@ -82,6 +82,27 @@ fn Cluster.metadata(mut c: Cluster, names: [str], until: u64) -> Metadata
     fail last
 }
 
+/// Gets a new producer ID from any broker.
+fn Cluster.init_producer_id(mut c: Cluster, until: u64) -> Sequence
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let last: Error = .InvalidInput // no hosts
+    let all = c.addresses()
+    for n in 0..all.len() {
+        try {
+            let i = c.peer(all[n], share(until, all.len() - n))?
+            return c.peers[i].conn.init_producer_id()?
+        } catch { e => {
+            last = e
+            // Each broker has its own IDs, so another one can have an ID now. For all other error codes,
+            // the other brokers would say the same.
+            if e is .Broker(_) && e != .Broker(COORDINATOR_LOAD_IN_PROGRESS) { break }
+        } }
+    }
+    fail last
+}
+
 /// For questions that each broker can answer. The open connections are first.
 fn Cluster.addresses(c: Cluster) -> Vec<Address> {
     let all: Vec<Address> = []
