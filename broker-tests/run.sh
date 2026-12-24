@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tests the client with a real Kafka broker in Docker, then removes the broker.
+# Tests the client with two real Kafka brokers in Docker, then removes them.
 # Use another Kafka version: KAFKA_VERSION=3.8.1 broker-tests/run.sh
 set -eu
 cd "$(dirname "$0")"

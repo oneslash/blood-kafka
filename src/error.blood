@@ -19,8 +19,10 @@ pub enum Error {
     UnsupportedVersion,
     /// Kafka does not allow a value that the caller gave.
     InvalidInput,
-    /// The broker refused the full request with this Kafka error code.
+    /// The broker refused the request, or a partition of a consumer, with this Kafka error code.
     Broker(i16),
+    /// The consumer has no offset to start from, and its `start` is `.Fail`.
+    NoOffset,
     /// The host name has no IP address.
     HostNotFound,
     /// The operation did not end before the time limit.

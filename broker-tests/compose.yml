@@ -1,26 +1,42 @@
-# One Kafka broker without a volume, so each run starts empty.
+# Two Kafka brokers without volumes, so each run starts empty. Broker 1 is also the controller.
 name: blood-kafka-broker-tests
 
 services:
-  kafka:
+  kafka: &broker
     image: apache/kafka:${KAFKA_VERSION:-4.4.0}
     ports:
       - "127.0.0.1:19092:19092"
-    environment:
+    environment: &environment
       KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      # INTERNAL is for the Kafka tools in the container. HOST is for the client.
+      # INTERNAL is for the brokers and for the Kafka tools in the container. HOST is for the client.
       KAFKA_LISTENERS: INTERNAL://:9092,HOST://:19092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://localhost:9092,HOST://localhost:19092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,HOST://localhost:19092
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 2
+      KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: 4
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # The other broker becomes the leader 3 seconds after a broker is killed. The default is 9.
+      KAFKA_BROKER_SESSION_TIMEOUT_MS: 3000
+      KAFKA_BROKER_HEARTBEAT_INTERVAL_MS: 500
     healthcheck:
       test: /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
       interval: 1s
       timeout: 10s
       retries: 60
+
+  kafka2:
+    <<: *broker
+    ports:
+      - "127.0.0.1:19093:19093"
+    environment:
+      <<: *environment
+      KAFKA_NODE_ID: 2
+      KAFKA_CONNECTIONS_MAX_IDLE_MS: 2000
+      KAFKA_PROCESS_ROLES: broker
+      KAFKA_LISTENERS: INTERNAL://:9092,HOST://:19093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka2:9092,HOST://localhost:19093
