@@ -19,9 +19,7 @@ pub fn broker_tests.main()
     }
     fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
 {
-    create_topic("records")?
-    create_topic("large")?
-    create_topic("from-java")?
+    create_topics("records large from-java compressed java-gzip java-snappy java-lz4 java-zstd")?
 
     let c = kafka.Connection.connect(HOST, PORT, kafka.Config { timeout_ms: 20_000 })?
     defer c.close()
@@ -34,6 +32,10 @@ pub fn broker_tests.main()
     passed("the Java consumer reads our records")
     we_read_java_records(mut c)?
     passed("we read the records of the Java producer")
+    java_reads_our_compression(mut c)?
+    passed("the Java consumer reads our gzip, snappy, lz4 and zstd")
+    we_read_java_compression(mut c)?
+    passed("we read gzip, snappy, lz4 and zstd of the Java producer")
     large_batches(mut c)?
     passed("requests and responses of 2 MB")
     nothing_to_fetch(mut c)?
@@ -79,7 +81,7 @@ priv fn records(mut c: kafka.Connection)
         ])?
         b.push(TIMESTAMP, .None, .Some(""), [])?
         b.push(TIMESTAMP + 900, .Some("tombstone"), .None, [])?
-        batches.push(kafka.ProducePartitionRequest { partition, batch: b.finish()? })
+        batches.push(kafka.ProducePartitionRequest { partition, batch: b.finish(.None)? })
     }
     assert produce(mut c, topic, move batches)? == [0, 0]
 
@@ -91,18 +93,18 @@ priv fn records(mut c: kafka.Connection)
         let rs = kafka.RecordSet.decode(set, 0)?
         assert rs.len() == 3 && rs.next_offset == 3
 
-        let first = rs.record(set, 0)
+        let first = rs.record(0)
         assert first.offset == 0 && first.timestamp == TIMESTAMP + 500
         assert text(first.key) == "key" && text(first.value) == "value ${p.partition}"
         assert first.header_count == 2
-        assert rs.header(set, 0, 0).key == b"h" && text(rs.header(set, 0, 0).value) == "1"
-        assert rs.header(set, 0, 1).key == b"n" && rs.header(set, 0, 1).value is .None
+        assert rs.header(0, 0).key == b"h" && text(rs.header(0, 0).value) == "1"
+        assert rs.header(0, 1).key == b"n" && rs.header(0, 1).value is .None
 
-        let second = rs.record(set, 1)
+        let second = rs.record(1)
         assert second.offset == 1 && second.timestamp == TIMESTAMP
         assert second.key is .None && text(second.value) == ""
 
-        let third = rs.record(set, 2)
+        let third = rs.record(2)
         assert third.offset == 2 && third.timestamp == TIMESTAMP + 900
         assert text(third.key) == "tombstone" && third.value is .None
     }
@@ -131,12 +133,57 @@ priv fn we_read_java_records(mut c: kafka.Connection)
         let set = f.record_set(0, i)
         let rs = kafka.RecordSet.decode(set, 0)?
         for j in 0..rs.len() {
-            assert text(rs.record(set, j).key) == "k1"
-            values.push(text(rs.record(set, j).value))
+            assert text(rs.record(j).key) == "k1"
+            values.push(text(rs.record(j).value))
         }
     }
     // The two records have the same key, so they are in one partition.
     assert values == ["one", "two"]
+}
+
+/// Writes one batch in each format to one partition.
+priv fn java_reads_our_compression(mut c: kafka.Connection)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let topic = topic_named(mut c, "compressed")?
+    let want = ""
+    for format in [kafka.Compression.Gzip, .Snappy, .Lz4, .Zstd] {
+        let b = kafka.BatchBuilder.new()
+        for i in 0..3000u64 {
+            let value = "record ${i} in ${format}"
+            b.push(TIMESTAMP, .None, .Some(value), [])?
+            want.push(value)
+            want.push("\n")
+        }
+        let _ = produce(mut c, topic, [kafka.ProducePartitionRequest { partition: 0, batch: b.finish(format)? }])?
+    }
+    let limits = "--partition 0 --offset earliest --max-messages 12000 --timeout-ms 20000"
+    let out = in_container("${TOOLS}/kafka-console-consumer.sh ${SERVER} --topic compressed ${limits}")?
+    assert out == want
+}
+
+priv fn we_read_java_compression(mut c: kafka.Connection)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let producer = "${TOOLS}/kafka-console-producer.sh ${SERVER} --topic java-$$f --compression-codec $$f"
+    let _ = in_container("for f in gzip snappy lz4 zstd; do seq 3000 | ${producer} & done; wait")?
+    // The numbers are the format in the batch attributes.
+    for (name, number) in [("gzip", 1u16), ("snappy", 2u16), ("lz4", 3u16), ("zstd", 4u16)] {
+        let topic = topic_named(mut c, "java-${name}")?
+        let f = fetch(mut c, topic, [0, 0])?
+        let count: u64 = 0
+        for i in 0..2u64 {
+            let set = f.record_set(0, i)
+            if set.len() == 0 { continue }
+            assert std.bytes.load_u16_be(set, 21) & 7 == number
+            let rs = kafka.RecordSet.decode(set, 0)?
+            assert rs.next_offset == f.topics[0].partitions[i].high_watermark
+            count += rs.len()
+        }
+        assert count == 3000
+    }
 }
 
 /// One socket write or read cannot take all of the data.
@@ -149,7 +196,7 @@ priv fn large_batches(mut c: kafka.Connection)
     for partition in 0..2i32 {
         let b = kafka.BatchBuilder.new()
         for i in 0..9u64 { b.push(TIMESTAMP, .None, .Some(Vec.filled<u8>(110_000, i.to_u8())), [])? }
-        batches.push(kafka.ProducePartitionRequest { partition, batch: b.finish()? })
+        batches.push(kafka.ProducePartitionRequest { partition, batch: b.finish(.None)? })
     }
     assert produce(mut c, topic, move batches)? == [0, 0]
 
@@ -159,7 +206,7 @@ priv fn large_batches(mut c: kafka.Connection)
         let rs = kafka.RecordSet.decode(set, 0)?
         assert rs.len() == 9
         for j in 0..9u64 {
-            assert rs.record(set, j).value is .Some(v) && v == Vec.filled<u8>(110_000, j.to_u8())
+            assert rs.record(j).value is .Some(v) && v == Vec.filled<u8>(110_000, j.to_u8())
         }
     }
 }
@@ -253,8 +300,10 @@ priv fn fetch(mut c: kafka.Connection, topic: kafka.Topic, offsets: [i64; 2]) ->
     f
 }
 
-priv fn create_topic(name: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    let _ = in_container("${TOOLS}/kafka-topics.sh ${SERVER} --create --partitions 2 --topic ${name}")?
+/// `names` has a space between the names. If a topic is not created, its test fails.
+priv fn create_topics(names: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let create = "${TOOLS}/kafka-topics.sh ${SERVER} --create --partitions 2 --topic"
+    let _ = in_container("for t in ${names}; do ${create} $$t & done; wait")?
 }
 
 /// Runs a shell command in the Kafka container and returns its output.

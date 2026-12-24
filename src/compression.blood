@@ -1,0 +1,99 @@
+/// The compression formats of record batches.
+namespace kafka
+
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    None,
+    Gzip,
+    Snappy,
+    Lz4,
+    Zstd,
+}
+
+/// The format is in the lowest 3 bits of the batch attributes.
+priv const COMPRESSION_MASK: i16 = 0x07
+
+/// Header of the Java snappy stream: the magic bytes, version 1 and lowest compatible version 1.
+/// Chunks come after it. Each chunk is a 4-byte length and one snappy block.
+priv const JAVA_SNAPPY_HEADER: [u8; 16] = b"\x82SNAPPY\x00\x00\x00\x00\x01\x00\x00\x00\x01"
+priv const JAVA_SNAPPY_MAGIC_LEN: u64 = 8
+
+priv fn compression_bits(c: Compression) -> i16 {
+    match c { .None => 0, .Gzip => 1, .Snappy => 2, .Lz4 => 3, .Zstd => 4 }
+}
+
+priv fn compression_of(attributes: i16) -> Compression fails { Error } {
+    match attributes & COMPRESSION_MASK {
+        0 => .None,
+        1 => .Gzip,
+        2 => .Snappy,
+        3 => .Lz4,
+        4 => .Zstd,
+        _ => fail .UnsupportedCompression,
+    }
+}
+
+priv fn compress(data: [u8], c: Compression) -> Vec<u8> fails { Error } {
+    match c {
+        .None => data.to_vec(),
+        .Gzip => std.compress.gzip.compress(data),
+        .Snappy => {
+            let block = snappy.compress(data) catch { _ => fail Error.InvalidInput }
+            let w = std.bytes.Bytes.new()
+            w.push_bytes(JAVA_SNAPPY_HEADER)
+            w.push_u32_be(block.len().to_u32())
+            w.push_bytes(block)
+            w.into_vec()
+        }
+        // The same settings as the Java client, which can read only independent blocks.
+        .Lz4 => lz4.compress_frame_with_options(
+            data,
+            lz4.FrameOptions { block_size: .K64, content_size: false, content_checksum: false },
+        ),
+        .Zstd => std.compress.zstd.compress(data),
+    }
+}
+
+/// Adds the decompressed bytes to the end of `out`. Fails with `TooLarge` if there are more than
+/// `limit` bytes.
+priv fn decompress(data: [u8], c: Compression, limit: u64, mut out: Vec<u8>) fails { Error } {
+    match c {
+        .None => {
+            if data.len() > limit { fail .TooLarge }
+            out.push_bytes(data)
+        }
+        .Gzip => {
+            let _ = std.compress.gzip.decompress_into(data, limit, mut out) catch { e => fail codec_error(e is .OutputTooLarge) }
+        }
+        .Snappy => decompress_snappy(data, limit, mut out)?,
+        .Lz4 => {
+            let _ = lz4.decompress_frame_into(data, limit, mut out) catch { e => fail codec_error(e is .OutputTooLarge) }
+        }
+        .Zstd => {
+            let _ = std.compress.zstd.decompress_into(data, limit, mut out) catch { e => fail codec_error(e is .OutputTooLarge) }
+        }
+    }
+}
+
+priv fn codec_error(too_large: bool) -> Error { if too_large { .TooLarge } else { .Malformed } }
+
+/// Java writes a header and chunks. librdkafka writes one snappy block and nothing else.
+priv fn decompress_snappy(data: [u8], limit: u64, mut out: Vec<u8>) fails { Error } {
+    let magic = JAVA_SNAPPY_HEADER[0..JAVA_SNAPPY_MAGIC_LEN]
+    if data.len() < magic.len() || data[0..magic.len()] != magic {
+        let _ = decompress_snappy_block(data, limit, mut out)?
+        return
+    }
+    let r = std.bytes.Reader.new(data)
+    let header = read_span(mut r, JAVA_SNAPPY_HEADER.len())?
+    if data[header.from..header.to] != JAVA_SNAPPY_HEADER { fail .Malformed }
+    let left = limit
+    while !r.is_empty() {
+        let block = read_span(mut r, read_u32(mut r)?.to_u64())?
+        left -= decompress_snappy_block(data[block.from..block.to], left, mut out)?
+    }
+}
+
+priv fn decompress_snappy_block(block: [u8], limit: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    snappy.decompress_into(block, limit, mut out) catch { e => fail codec_error(e is .OutputTooLarge) }
+}

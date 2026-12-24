@@ -11,8 +11,10 @@ pub enum Error {
     BadCrc,
     /// The record batch is not format v2 (magic 2).
     UnsupportedMagic,
-    /// The record batch is compressed.
+    /// The compression format of the record batch is unknown.
     UnsupportedCompression,
+    /// One record batch needs more memory than the limit.
+    TooLarge,
     /// The broker and this client have no common version of the API.
     UnsupportedVersion,
     /// Kafka does not allow a value that the caller gave.
