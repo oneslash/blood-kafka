@@ -81,6 +81,7 @@ priv fn consumer(start: Start, move group: Option<str>) -> Consumer {
         positions: [position(0, 1, 10), position(1, 2, 20)],
         order: [0, 1],
         coordinator: .None,
+        save_all_at: std.u64.MAX,
         busy: false,
         problem: .None,
         retry: false,
@@ -677,6 +678,43 @@ test "commit saves the offsets that changed" {
         assert asked[2] == (OFFSET_COMMIT, commit_of([(0, 10), (1, 20)]))
         assert asked[4] == (OFFSET_COMMIT, commit_of([(1, 20)]))
         assert asked[6] == (OFFSET_COMMIT, commit_of([(0, 3)]))
+    }
+}
+
+test "commit saves all offsets again every hour" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Fail, .Some("g"))
+        defer c.close()
+        c.positions[0].saved = 10
+        c.positions[1].saved = 20
+        c.save_all_at = std.sys.Clock.now() + 1
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        assert commit_error(mut c) is .None
+        assert one.requests()?.is_empty()
+
+        std.sim.Env.advance(std.time.millis(1))
+        let metadata = metadata_with(TOPIC_ID, [1, 2])
+        one.answer(metadata)
+        one.answer(coordinator_is(1))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 29, 0)]))
+        assert commit_error(mut c) == .Some(.Broker(29))
+        // The offset with an error does not wait for the next hour.
+        one.answer(metadata)
+        one.answer(offsets_answer(OFFSET_COMMIT, [(1, 0, 0)]))
+        assert commit_error(mut c) is .None
+        std.sim.Env.advance(std.time.millis(3_599_000))
+        assert commit_error(mut c) is .None
+        let asked = one.requests()?
+        assert asked.len() == 5
+        assert asked[2] == (OFFSET_COMMIT, commit_of([(0, 10), (1, 20)]))
+        assert asked[4] == (OFFSET_COMMIT, commit_of([(1, 20)]))
+
+        std.sim.Env.advance(std.time.millis(1000))
+        one.answer(metadata)
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 0, 0)]))
+        assert commit_error(mut c) is .None
+        assert one.requests()?.len() == 2
     }
 }
 

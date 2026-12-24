@@ -112,6 +112,8 @@ pub fn main()
 - `start` is for partitions without a saved offset. After `commit`, the next consumer of the group
   continues after the last record.
 - If the program stops before `commit`, the next consumer gets the same records again.
+- Call `commit` also if there are no new records. Kafka deletes a saved offset after some time, by
+  default after 7 days, and `commit` prevents this.
 - An error of `poll` does not lose records. You can wait a short time and call it again.
 - `ConsumerTopic { name: "events", partitions: [0, 1] }` reads only these partitions.
 
