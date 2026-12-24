@@ -4,6 +4,8 @@ namespace kafka
 /// Largest response that we accept: 100 MiB.
 priv const MAX_RESPONSE: i32 = 104_857_600
 priv const READ_CHUNK: u64 = 262_144
+/// One TLS record. Each record moves the encrypted data after it, so a larger value is slower.
+const TLS_READ_CHUNK: u64 = tls.RECORD_HEADER_LEN + tls.RECORD_MAX_CIPHER
 priv const SOCKET: std.sys.Token = std.sys.Token { raw: 0 }
 
 pub struct Config {
@@ -23,7 +25,8 @@ pub struct Config {
 pub linear struct Connection {
     priv fd: std.os.Fd,
     priv poll: std.sys.Poller,
-    priv config: Config,
+    priv client_id: str,
+    priv timeout_ms: u32,
     priv next_id: i32,
     priv usable: bool,
     priv apis: Vec<ApiRange>,
@@ -48,8 +51,12 @@ pub fn Connection.connect(host: str, port: u16, config: Config) -> Connection
 }
 
 pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
-    let Connection { fd, poll, config: _, next_id: _, usable: _, apis: _, secure } = move c
-    if move secure is .Some(s) { let _ = std.sys.Net.send_from(fd, s.close(), 0) ?? 0 }
+    let Connection { fd, poll, client_id: _, timeout_ms: _, next_id: _, usable, apis: _, secure } = move c
+    if move secure is .Some(s) {
+        let bye = s.close()
+        // After an error, the last TLS record can be incomplete. Then nothing can follow it.
+        if usable { let _ = std.sys.Net.send_from(fd, bye, 0) ?? 0 }
+    }
     std.sys.Poll.close(mut poll) ?? ()
     std.sys.Net.close_quiet(move fd)
 }
@@ -79,7 +86,7 @@ pub fn Connection.produce(mut c: Connection, acks: Acks, topics: [ProduceTopicRe
 {
     let version = common_version(c.apis, PRODUCE, 9, 13)?
     let w = c.request(PRODUCE, version)
-    let timeout_ms = c.config.timeout_ms
+    let timeout_ms = c.timeout_ms
     write_produce(mut w, version, acks, timeout_ms, topics)
     // The broker can use `timeout_ms` to wait for the replicas.
     ProduceResponse.decode(version, c.round_trip(move w, timeout_ms)?)?
@@ -174,8 +181,9 @@ priv fn open_connection(move fd: std.os.Fd, host: str, config: Config) -> Connec
             fail e
         }
     }
-    let c = Connection { fd, poll, config: config.clone(), next_id: 0, usable: true, apis: [], secure: .None }
-    let ready: Result<(), Error> = try { .Ok(c.handshake(host)?) } catch { e => .Err(e) }
+    let (client_id, timeout_ms) = (config.client_id.clone(), config.timeout_ms)
+    let c = Connection { fd, poll, client_id, timeout_ms, next_id: 0, usable: false, apis: [], secure: .None }
+    let ready: Result<(), Error> = try { .Ok(c.handshake(host, config)?) } catch { e => .Err(e) }
     if ready is .Err(e) {
         c.close()
         fail e
@@ -183,17 +191,18 @@ priv fn open_connection(move fd: std.os.Fd, host: str, config: Config) -> Connec
     c
 }
 
-priv fn Connection.handshake(mut c: Connection, host: str)
+priv fn Connection.handshake(mut c: Connection, host: str, config: Config)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    if c.config.client_id.len() > 32_767 { fail .InvalidInput }
+    if config.client_id.len() > 32_767 { fail .InvalidInput }
     try {
         std.sys.Net.set_nonblocking(c.fd, true)?
         std.sys.Poll.register_fd(mut c.poll, c.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable))?
     } catch { e => fail Error.Io(e.kind) }
 
-    if c.config.tls.clone() is .Some(trusted) { c.start_tls(host, trusted)? }
+    if config.tls is .Some(trusted) { c.start_tls(host, trusted)? }
+    c.usable = true
 
     let v = c.api_versions(4)?
     if v.error_code == UNSUPPORTED_VERSION {
@@ -202,7 +211,7 @@ priv fn Connection.handshake(mut c: Connection, host: str)
     }
     if v.error_code != 0 { fail .Broker(v.error_code) }
     c.apis = v.apis.clone()
-    if c.config.login.clone() is .Some(login) { c.log_in(login)? }
+    if config.login is .Some(login) { c.log_in(login)? }
 }
 
 priv fn Connection.api_versions(mut c: Connection, version: i16) -> ApiVersions
@@ -239,8 +248,8 @@ fn Connection.request_v1(c: Connection, api_key: i16, version: i16) -> std.bytes
     write_i16(mut w, version)
     write_i32(mut w, c.next_id)
     // The client ID is a classic string in all header versions.
-    write_i16(mut w, c.config.client_id.len().to_i16())
-    w.push_str(c.config.client_id)
+    write_i16(mut w, c.client_id.len().to_i16())
+    w.push_str(c.client_id)
     w
 }
 
@@ -267,7 +276,7 @@ priv fn Connection.send_request(mut c: Connection, move request: std.bytes.Bytes
 
     let id = c.next_id
     c.next_id = if id == std.i32.MAX { 0 } else { id + 1 }
-    let deadline = deadline_after(c.config.timeout_ms.to_u64() + wait_ms.to_u64())
+    let deadline = deadline_after(c.timeout_ms.to_u64() + wait_ms.to_u64())
     c.usable = false
     c.send(request, deadline)?
     Sent { id, deadline }
@@ -325,10 +334,16 @@ priv fn Connection.receive(mut c: Connection, size: u64, deadline: u64) -> Vec<u
     let filled: Result<(), Error> = try {
         while true {
             let out = std.bytes.Bytes.new()
-            let full = s.fill(size, mut out)?
+            let full = s.fill(size, mut out) catch { e => {
+                // `out` has the alert that tells the broker about the problem.
+                c.send_raw(out, deadline) ?? ()
+                fail e
+            } }
             c.send_raw(out, deadline)?
             if full { break }
-            c.receive_some(mut s.encrypted, READ_CHUNK, deadline)?
+            // A broker can send TLS messages without end, and then `wait` never checks the time.
+            if std.sys.Clock.now() >= deadline { fail .TimedOut }
+            c.receive_some(mut s.encrypted, TLS_READ_CHUNK, deadline)?
         }
         .Ok(())
     } catch { e => .Err(e) }

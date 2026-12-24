@@ -23,7 +23,7 @@ priv fn fake_broker(mut c: Consumer, broker: i32) -> FakeBroker
         std.sys.Poll.close(mut poll) ?? ()
         fail e
     } }
-    let conn = Connection { fd: client, poll, config: Config { client_id: "me", timeout_ms: 1000 }, next_id: 0, usable: true, apis: [], secure: .None }
+    let conn = Connection { fd: client, poll, client_id: "me", timeout_ms: 1000, next_id: 0, usable: true, apis: [], secure: .None }
     for api in [FETCH, METADATA, LIST_OFFSETS, FIND_COORDINATOR, OFFSET_FETCH, OFFSET_COMMIT] {
         conn.apis.push(ApiRange { api_key: api, min_version: 0, max_version: 99 })
     }

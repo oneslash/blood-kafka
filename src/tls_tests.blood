@@ -159,34 +159,70 @@ test "TLS encrypts all requests and decrypts all answers" {
     }
 }
 
-test "a TLS connection ends" {
+test "the network can split and delay TLS records" {
     let certs = provide { std.sys.SystemFs } { certificates()? }
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
-        for case in 0..3u64 {
+        for seed in 0..10u64 {
+            std.sim.TapeCtrl.seed(seed)
             let (client, server) = std.sim.SimNet.pair()?
             defer std.sys.Net.close_quiet(move server)
             let (broker, _) = accept_tls(server, certs)
+            defer broker.abort()
             send_record(mut broker, server, response(0, APIS))
+            send_record(mut broker, server, response(1, EMPTY_METADATA))
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 3 })
             let c = open_connection(move client, "localhost", config(certs.trusted)) catch { e => impossible(std.text.show(e)) }
             defer c.close()
+            assert metadata_call_error(mut c) is .None
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        }
+    }
+}
+
+test "a TLS connection ends" {
+    let certs = provide { std.sys.SystemFs } { certificates()? }
+    let cases: Vec<(str, Error)> = [
+        ("no answer", .TimedOut),
+        ("an answer after the time limit", .TimedOut),
+        ("a TLS goodbye", .Closed),
+        ("half of a record", .Closed),
+        ("a damaged record", .Tls(.BadRecordMac)),
+    ]
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        for (case, want) in cases {
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move server)
+            let (broker, handshake) = accept_tls(server, certs)
+            defer broker.abort()
+            send_record(mut broker, server, response(0, APIS))
+            let c = open_connection(move client, "localhost", config(certs.trusted)) catch { e => impossible(std.text.show(e)) }
 
             let out = std.bytes.Bytes.with_capacity(tls.sealed_len(100))
-            let want: Error = .TimedOut
-            if case == 1 {
+            if case == "a TLS goodbye" {
                 broker.close_notify_in_place(mut out)
-                want = .Closed
-            }
-            if case == 2 {
+            } else {
                 assert broker.seal(response(1, EMPTY_METADATA), mut out) is .Ok(_)
-                let damaged = out.view_of().to_vec()
-                damaged[10] ^= 1
-                out = std.bytes.Bytes.from_vec(move damaged)
-                want = .Tls(.BadRecordMac)
             }
-            broker.abort()
-            answer_with(server, out.view_of())
-            assert metadata_call_error(mut c) == .Some(want)
-            assert metadata_call_error(mut c) == .Some(.Closed)
+            let answer = out.view_of().to_vec()
+            if case == "no answer" { answer.clear() }
+            if case == "an answer after the time limit" { c.timeout_ms = 0 }
+            if case == "half of a record" { answer.truncate(20) }
+            if case == "a damaged record" { answer[10] ^= 1 }
+            answer_with(server, answer)
+            if case == "half of a record" { std.sys.Net.shutdown_write(server) ?? () }
+            let (first, second) = (metadata_call_error(mut c), metadata_call_error(mut c))
+            c.close()
+            assert first == .Some(want)
+            assert second == .Some(.Closed)
+
+            // After an error, the client sends nothing. But it tells the broker about a damaged record.
+            let sent = std.bytes.Bytes.from_vec(received(server)?)
+            sent.consume(handshake)
+            let (plain, nothing) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            let last: Result<tls.Opened, tls.Error> = .Ok(.Data)
+            while last is .Ok(.Data | .Handled) { last = try broker.open(mut sent, mut plain, mut nothing) }
+            if case == "a damaged record" { assert last is .Err(.Alert { code, at: _ }) && code == 20 }
+            if case == "no answer" { assert last is .Ok(.NeedMore) }
         }
     }
 }

@@ -107,7 +107,7 @@ test "SCRAM checks the password in both directions" {
             let start = [LOGIN_APIS.to_vec(), HANDSHAKE_OK.to_vec(), move challenge]
 
             let answers = start.to_vec()
-            answers.push(accepted("v=${signature}"))
+            answers.push(accepted("v=${signature},x=an-extension"))
             let (error, sent) = log_in_with(config, answers)?
             assert error is .None
             assert contains(sent, name)

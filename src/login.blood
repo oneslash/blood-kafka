@@ -47,7 +47,9 @@ priv fn Connection.scram(mut c: Connection, sha512: bool, username: str, passwor
     let scram = Scram.start(sha512, username, nonce)
     let challenge = c.sasl_authenticate("n,,${scram.first}")?
     let proof = scram.prove(password, challenge)?
-    if c.sasl_authenticate(proof.message)? != proof.answer { fail .UnverifiedBroker }
+    let last = c.sasl_authenticate(proof.message)?
+    // Extensions can follow the signature.
+    if !std.crypto.ct_eq(std.text.split(last, ",")[0], proof.answer) { fail .UnverifiedBroker }
 }
 
 /// Tells the broker which mechanism we use.
