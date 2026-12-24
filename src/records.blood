@@ -62,6 +62,10 @@ pub struct Header {
 /// Decodes the batches in `set` and keeps the records from offset `requested`.
 ///
 /// Brokers can cut the last batch, so an incomplete last batch is not an error.
+///
+/// If it cannot read a batch, it stops after the last good batch. It fails only if there is no good
+/// batch before it. So a fetch from `next_offset` finds the same problem, and `next_offset` is then
+/// the offset of the bad batch.
 pub fn RecordSet.decode(set: [u8], requested: i64) -> RecordSet fails { Error } {
     RecordSet.decode_with_limit(set, requested, DEFAULT_MAX_BYTES)?
 }
@@ -69,23 +73,23 @@ pub fn RecordSet.decode(set: [u8], requested: i64) -> RecordSet fails { Error } 
 /// Same as `decode`, but with your own limit for the memory of the decompressed bytes, the records
 /// and the headers.
 ///
-/// At the limit, it stops after the last complete batch. The next fetch from `next_offset` gets the
-/// other batches. It fails with `TooLarge` only if the first batch is larger than the limit.
+/// At the limit, it also stops after the last good batch, and it fails with `TooLarge` only if the
+/// first batch is larger than the limit.
 pub fn RecordSet.decode_with_limit(set: [u8], requested: i64, max_bytes: u64) -> RecordSet fails { Error } {
     let out = RecordSet { data: [], records: [], headers: [], next_offset: requested }
     let r = std.bytes.Reader.new(set)
     while r.remaining() >= BATCH_PREFIX {
-        let base_offset = read_i64(mut r)?
-        let length = read_i32(mut r)?
-        if base_offset < 0 || length < 0 { fail .Malformed }
-        if length.to_u64() > r.remaining() { break }
-        let batch = read_span(mut r, length.to_u64())?
-
         let (data, records, headers) = (out.data.len(), out.records.len(), out.headers.len())
         let complete = try {
-            read_batch(set, batch, base_offset, requested, max_bytes, mut out)?
-            true
-        } catch { e => if e == .TooLarge && out.next_offset > requested { false } else { fail e } }
+            let base_offset = read_i64(mut r)?
+            let length = read_i32(mut r)?
+            if base_offset < 0 || length < 0 { fail Error.Malformed }
+            let is_complete = length.to_u64() <= r.remaining()
+            if is_complete {
+                read_batch(set, read_span(mut r, length.to_u64())?, base_offset, requested, max_bytes, mut out)?
+            }
+            is_complete
+        } catch { e => if out.next_offset > requested { false } else { fail e } }
         if !complete || out.records.len() == records {
             out.data.truncate(data)
             out.records.truncate(records)

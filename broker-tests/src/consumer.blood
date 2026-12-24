@@ -19,7 +19,9 @@ priv fn test_consumer(mut c: kafka.Connection)
     passed("a broker without records does not slow down the other broker")
     idle_connection()?
     passed("the consumer connects again after Kafka closes an idle connection")
-    leader_stops()?
+    topic_is_created_again()?
+    passed("commit does not save an old offset for a topic that was created again")
+    leader_stops(mut c)?
     passed("a broker stops, and the consumer continues with the other broker")
 }
 
@@ -181,14 +183,37 @@ priv fn idle_connection()
     assert c.poll()?.is_empty()
 }
 
+priv fn topic_is_created_again()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    create_topics("1", "again")?
+    java_writes("again", 1, 1000)?
+    {
+        let c = open("again", "again", .Earliest, kafka.FetchLimits {})?
+        defer c.close()
+        assert read(mut c, 1000)?.len() == 1000
+        let _ = in_container("${TOOLS}/kafka-topics.sh ${SERVER} --delete --topic again")?
+        create_topics("1", "again")?
+        // The old offset is also an offset of the new topic.
+        java_writes("again", 2001, 3100)?
+        c.commit()?
+    }
+    let c = open("again", "again", .Earliest, kafka.FetchLimits {})?
+    defer c.close()
+    assert read(mut c, 1100)? == numbers(2001, 3100)
+}
+
 /// Stops broker 2, which is the leader of partition 1.
-priv fn leader_stops()
+priv fn leader_stops(mut writer: kafka.Connection)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
     let c = open("two-brokers", "readers", .Fail, kafka.FetchLimits {})?
     defer c.close()
     assert read(mut c, 10)?.len() == 10
+    let one_copy = open("one-copy", "one-copy", .Earliest, kafka.FetchLimits {})?
+    defer one_copy.close()
 
     let _ = docker(["compose", "kill", "kafka2"])?
     let end = std.sys.Clock.now() + 20 * SECOND
@@ -211,6 +236,18 @@ priv fn leader_stops()
     java_writes("two-brokers", 1011, 1020)?
     assert read(mut c, 10)? == numbers(1011, 1020)
     c.commit()?
+
+    // Partition 1 has no leader any more. `poll` returns the records of partition 0, and also an error.
+    write_batches(mut writer, "one-copy", 0, 10)?
+    let (records, errors): (u64, u64) = (0, 0)
+    while records < 10 || errors == 0 {
+        assert std.sys.Clock.now() < end + 20 * SECOND
+        try { for p in one_copy.poll()? { records += p.records.len() } } catch { e => {
+            assert e.error is .Broker(_) | .Closed | .Io(_)
+            errors += 1
+        } }
+    }
+    assert records == 10
 
     // The first host does not answer now.
     let next = open("two-brokers", "readers", .Fail, kafka.FetchLimits {})?

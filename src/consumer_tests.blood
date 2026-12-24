@@ -77,12 +77,20 @@ priv fn consumer(start: Start, move group: Option<str>) -> Consumer {
         order: [0, 1],
         coordinator: .None,
         busy: false,
-        failed: .None,
+        problem: .None,
+        retry: false,
     }
 }
 
 /// `count` records from this offset.
 priv fn records_from(offset: u64, count: u64) -> Vec<u8> fails { Error } { batch_of(count, b"x", offset, .None)? }
+
+/// One record at this offset, with a wrong CRC.
+priv fn damaged(offset: u64) -> Vec<u8> fails { Error } {
+    let set = records_from(offset, 1)?
+    set[20] ^= 1
+    set
+}
 
 /// Fetch v18: partition, error code and records.
 priv fn fetched(partitions: [(i32, i16, Vec<u8>)]) -> Vec<u8> {
@@ -299,44 +307,91 @@ test "a leader moves, and no record is lost" {
         let two = fake_broker(mut c, 2)?
         defer two.close()
 
-        // The records of partition 0 in the first answer are not used, so they come again.
         one.answer(fetched([(0, 0, records_from(10, 3)?)]))
         two.answer(fetched([(1, NOT_LEADER, [])]))
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
-        one.answer(fetched([(0, 0, records_from(10, 3)?), (1, 0, records_from(20, 1)?)]))
-        assert poll_summary(mut c) == .Ok([(0, 10, 3), (1, 20, 1)])
+        one.answer(fetched([(1, 0, records_from(20, 1)?), (0, 0, records_from(13, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 3), (1, 20, 1), (0, 13, 1)])
         let asked = one.requests()?
         assert asked.len() == 3 && asked[1].0 == METADATA
-        assert asked[2] == (FETCH, fetch_of([(0, 10), (1, 20)], 500))
-        assert next_offsets(c) == (13, 21)
+        // The second try does not wait, because there are records already.
+        assert asked[2] == (FETCH, fetch_of([(1, 20), (0, 13)], 0))
+        assert next_offsets(c) == (14, 21)
+        assert c.problem is .None
     }
 }
 
-test "poll tries only two times, and an error does not move the position" {
+test "poll tries only two times" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .None)
         defer c.close()
+        c.positions[1].leader = 1
         let one = fake_broker(mut c, 1)?
         defer one.close()
-        let two = fake_broker(mut c, 2)?
-        defer two.close()
-        one.answer(fetched([(0, 0, records_from(10, 3)?)]))
-        two.answer(fetched([(1, NOT_LEADER, [])]))
-        one.answer(metadata_with(TOPIC_ID, [1, 2]))
-        one.answer(fetched([(0, 0, records_from(10, 3)?)]))
-        two.answer(fetched([(1, NOT_LEADER, [])]))
+        one.answer(fetched([(0, 0, []), (1, NOT_LEADER, [])]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(fetched([(0, 0, []), (1, NOT_LEADER, [])]))
         assert poll_summary(mut c) == .Err(.Broker(NOT_LEADER))
-        assert next_offsets(c) == (10, 20)
-        let _ = one.requests()?
+        assert one.requests()?.len() == 3
 
         // A new try does not help if a batch is damaged.
-        let damaged = records_from(10, 1)?
-        damaged[20] ^= 1
-        one.answer(fetched([(0, 0, move damaged)]))
-        two.answer(fetched([(1, 0, records_from(20, 1)?)]))
+        one.answer(fetched([(0, 0, damaged(10)?), (1, 0, [])]))
         assert poll_summary(mut c) == .Err(.BadCrc)
-        assert next_offsets(c) == (10, 20)
         assert one.requests()?.len() == 1
+        // Kafka must not return only this batch each time.
+        assert c.order == [1, 0]
+        assert next_offsets(c) == (10, 20)
+    }
+}
+
+test "a problem in one partition does not stop the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        c.positions[1].leader = 1
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+
+        // First the records, and then the problem.
+        one.answer(fetched([(0, 0, damaged(10)?), (1, 0, records_from(20, 1)?)]))
+        assert poll_error(mut c) is .None
+        assert poll_error(mut c) == in_partition(.BadCrc, 0, 10)
+        assert next_offsets(c) == (10, 21)
+        one.answer(fetched([(0, 0, damaged(10)?), (1, 0, records_from(21, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(1, 21, 1)])
+        assert one.requests()? == [
+            (FETCH, fetch_of([(0, 10), (1, 20)], 500)),
+            (FETCH, fetch_of([(0, 10), (1, 21)], 500)),
+        ]
+        // After `seek`, the old problem is not important.
+        c.seek("t", 0, 11)?
+        one.answer(fetched([(0, 0, records_from(11, 1)?), (1, 0, [])]))
+        assert poll_summary(mut c) == .Ok([(0, 11, 1)])
+
+        // The same for a partition without a leader, and for one without an offset.
+        let metadata = metadata_with(TOPIC_ID, [1, -1])
+        c.positions[1].leader = -1
+        one.answer(fetched([(0, 0, records_from(12, 1)?)]))
+        one.answer(metadata)
+        one.answer(fetched([(0, 0, [])]))
+        assert poll_summary(mut c) == .Ok([(0, 12, 1)])
+        assert poll_error(mut c) == in_partition(.Broker(LEADER_NOT_AVAILABLE), 1, 22)
+        c.positions[1].leader = 1
+        c.positions[1].offset = NO_OFFSET
+        let _ = one.requests()?
+        one.answer(fetched([(0, 0, records_from(13, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 13, 1)])
+        assert one.requests()? == [(FETCH, fetch_of([(0, 13)], 500))]
+        assert poll_error(mut c) == in_partition(.NoOffset, 1, NO_OFFSET)
+
+        // Only the caller can solve the problem of partition 0, so `poll` reports this one. But it also
+        // gets new metadata for partition 1.
+        c.positions[1].offset = 22
+        one.answer(fetched([(0, 0, damaged(14)?), (1, NOT_LEADER, [])]))
+        one.answer(metadata)
+        one.answer(fetched([(0, 0, damaged(14)?)]))
+        assert poll_error(mut c) == in_partition(.BadCrc, 0, 14)
+        assert c.positions[1].leader == -1
     }
 }
 
@@ -348,6 +403,7 @@ test "a poll error has the partition with the problem" {
         let one = fake_broker(mut c, 1)?
         defer one.close()
         let metadata = metadata_with(TOPIC_ID, [1, 1])
+        let nothing = fetched([(0, 0, [])])
         let refused = fetched([(0, 0, []), (1, 29, [])])
 
         // The broker refuses one partition.
@@ -356,17 +412,24 @@ test "a poll error has the partition with the problem" {
         one.answer(refused)
         assert poll_error(mut c) == in_partition(.Broker(29), 1, 20)
 
-        let damaged = records_from(20, 1)?
-        damaged[20] ^= 1
-        one.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, move damaged)]))
-        assert poll_error(mut c) == in_partition(.BadCrc, 1, 20)
+        // The records before a damaged batch are good. The error has the offset of the damaged batch.
+        let set = records_from(20, 3)?
+        for b in damaged(23)? { set.push(b) }
+        one.answer(fetched([(0, 0, []), (1, 0, move set)]))
+        assert poll_summary(mut c) == .Ok([(1, 20, 3)])
+        one.answer(fetched([(0, 0, []), (1, 0, damaged(23)?)]))
+        assert poll_error(mut c) == in_partition(.BadCrc, 1, 23)
+        c.seek("t", 1, 20)?
 
         // The partition has no leader, or is not in the metadata.
         one.answer(refused)
         one.answer(metadata_with(TOPIC_ID, [1, -1]))
+        one.answer(nothing)
         assert poll_error(mut c) == in_partition(.Broker(LEADER_NOT_AVAILABLE), 1, 20)
         c.positions[1].partition = 7
+        one.answer(nothing)
         one.answer(metadata)
+        one.answer(nothing)
         assert poll_error(mut c) == in_partition(.Broker(UNKNOWN_TOPIC_OR_PARTITION), 7, 20)
         c.positions[1].partition = 1
 
@@ -374,17 +437,29 @@ test "a poll error has the partition with the problem" {
         let unknown = metadata.clone()
         assert unknown[50..54] == b"\x00\x00\x02t"
         unknown[51] = 3
+        one.answer(nothing)
         one.answer(unknown)
         assert poll_error(mut c) == in_partition(.Broker(UNKNOWN_TOPIC_OR_PARTITION), 0, 10)
+        // Now it exists, but partition 1 has no leader.
+        one.answer(metadata_with(TOPIC_ID, [1, -1]))
+        one.answer(nothing)
+        assert poll_error(mut c) == in_partition(.Broker(LEADER_NOT_AVAILABLE), 1, 20)
 
         // ListOffsets fails.
-        c.positions[1].leader = 1
+        for i in 0..2u64 { c.positions[i].leader = 1 }
         c.positions[1].offset = NO_OFFSET
-        one.answer(offsets_answer(LIST_OFFSETS, [(1, 29, 0)]))
-        one.answer(metadata)
-        one.answer(offsets_answer(LIST_OFFSETS, [(1, 29, 0)]))
-        assert poll_error(mut c) == in_partition(.Broker(29), 1, NO_OFFSET)
+        for (error_code, offset, want) in [(29i16, 0i64, Error.Broker(29)), (0, -1, .Malformed)] {
+            one.answer(offsets_answer(LIST_OFFSETS, [(1, error_code, offset)]))
+            one.answer(nothing)
+            if error_code != 0 {
+                one.answer(metadata)
+                one.answer(offsets_answer(LIST_OFFSETS, [(1, error_code, offset)]))
+                one.answer(nothing)
+            }
+            assert poll_error(mut c) == in_partition(want, 1, NO_OFFSET)
+        }
         c.config.start = .Fail
+        one.answer(nothing)
         assert poll_error(mut c) == in_partition(.NoOffset, 1, NO_OFFSET)
 
         // The next error is not in one partition. It is in the first try, and then in the second one.
@@ -409,15 +484,19 @@ test "a partition without a leader gets new metadata" {
         c.positions[1].leader = -1
         let one = fake_broker(mut c, 1)?
         defer one.close()
+        let nothing = fetched([(0, 0, [])])
+        one.answer(nothing)
         one.answer(metadata_with(TOPIC_ID, [1, -1]))
+        one.answer(nothing)
         assert poll_summary(mut c) == .Err(.Broker(LEADER_NOT_AVAILABLE))
+        one.answer(nothing)
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(fetched([(0, 0, []), (1, 0, records_from(20, 1)?)]))
         assert poll_summary(mut c) == .Ok([(1, 20, 1)])
     }
 }
 
-test "a broker stops, and the answer of the other broker is not mixed with later answers" {
+test "a broker stops, and the consumer continues with the other broker" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .None)
         defer c.close()
@@ -428,12 +507,15 @@ test "a broker stops, and the answer of the other broker is not mixed with later
         // Broker 1 is still the leader in the metadata, but nobody can connect to it.
         two.answer(fetched([(1, 0, records_from(20, 1)?)]))
         two.answer(metadata_with(TOPIC_ID, [1, 2]))
-        assert poll_summary(mut c) == .Err(.HostNotFound)
-        assert next_offsets(c) == (10, 20)
+        two.answer(fetched([(1, 0, records_from(21, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(1, 20, 1), (1, 21, 1)])
+        assert poll_error(mut c) == .Some(PollError { error: .HostNotFound, partition: .None })
+        assert next_offsets(c) == (10, 22)
 
+        two.answer(fetched([(1, 0, [])]))
         two.answer(metadata_with(TOPIC_ID, [2, 2]))
-        two.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, records_from(20, 1)?)]))
-        assert poll_summary(mut c) == .Ok([(0, 10, 1), (1, 20, 1)])
+        two.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, records_from(22, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1), (1, 22, 1)])
     }
 }
 
@@ -448,8 +530,8 @@ test "Kafka does not have the offset any more" {
             one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, []), (1, 0, records_from(20, 1)?)]))
             one.answer(metadata_with(TOPIC_ID, [1, 1]))
             one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 100)]))
-            one.answer(fetched([(0, 0, records_from(100, 2)?), (1, 0, records_from(20, 1)?)]))
-            assert poll_summary(mut c) == .Ok([(0, 100, 2), (1, 20, 1)])
+            one.answer(fetched([(0, 0, records_from(100, 2)?), (1, 0, [])]))
+            assert poll_summary(mut c) == .Ok([(1, 20, 1), (0, 100, 2)])
             assert one.requests()?[2] == (LIST_OFFSETS, list_of([(0, time)]))
         }
 
@@ -460,13 +542,15 @@ test "Kafka does not have the offset any more" {
         c.positions[1].saved = 20
         let one = fake_broker(mut c, 1)?
         defer one.close()
-        one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, []), (1, 0, records_from(20, 1)?)]))
+        one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, []), (1, 0, [])]))
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
-        assert poll_summary(mut c) == .Err(.NoOffset)
-        assert poll_summary(mut c) == .Err(.NoOffset)
+        for _ in 0..2 {
+            one.answer(fetched([(1, 0, [])]))
+            assert poll_summary(mut c) == .Err(.NoOffset)
+        }
         // The saved offset stays in Kafka: there is no new one.
         assert commit_error(mut c) is .None
-        assert one.requests()?.len() == 2
+        assert one.requests()?.len() == 4
         c.seek("t", 0, 5)?
         one.answer(fetched([(0, 0, records_from(5, 1)?), (1, 0, [])]))
         assert poll_summary(mut c) == .Ok([(0, 5, 1)])
@@ -490,6 +574,14 @@ test "a topic that is created again does not use the old offsets" {
         }
         // There is nothing to save.
         assert commit_error(mut c) is .None
+
+        // The topic is created again before `commit`. The coordinator cannot see this.
+        c.seek("t", 0, 5)?
+        let _ = one.requests()?
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        assert commit_error(mut c) is .None
+        assert one.requests()?.len() == 1
+        assert next_offsets(c) == (NO_OFFSET, NO_OFFSET)
     }
 }
 
@@ -510,6 +602,7 @@ test "the consumer starts at the saved offsets, and uses `start` for the others"
         assert next_offsets(c) == (7, 50)
 
         // Kafka has the offset of partition 0 already.
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
         two.answer(offsets_answer(OFFSET_COMMIT, [(1, 0, 0)]))
         assert commit_error(mut c) is .None
         assert two.requests()?[2] == (OFFSET_COMMIT, commit_of([(1, 50)]))
@@ -526,29 +619,59 @@ test "the consumer starts at the saved offsets, and uses `start` for the others"
     }
 }
 
+test "open tries two times to find the first offsets" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for error_code in [0i16, NOT_LEADER] {
+            let c = consumer(.Latest, .None)
+            defer c.close()
+            c.order = []
+            let one = fake_broker(mut c, 1)?
+            defer one.close()
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, NOT_LEADER, 0), (1, 0, 50)]))
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, error_code, 40)]))
+            let error: Option<Error> = try {
+                c.prepare()?
+                .None
+            } catch { e => .Some(e) }
+            if error_code == 0 {
+                assert error is .None && next_offsets(c) == (40, 50)
+            } else {
+                assert error == .Some(.Broker(NOT_LEADER))
+            }
+        }
+    }
+}
+
 test "commit saves the offsets that changed" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .Some("g"))
         defer c.close()
         let one = fake_broker(mut c, 1)?
         defer one.close()
+        let metadata = metadata_with(TOPIC_ID, [1, 2])
+        one.answer(metadata)
         one.answer(coordinator_is(1))
         // Partition 1 has an error, so only partition 0 is saved.
         one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 29, 0)]))
         assert commit_error(mut c) == .Some(.Broker(29))
+        one.answer(metadata)
         one.answer(offsets_answer(OFFSET_COMMIT, [(1, 0, 0)]))
         assert commit_error(mut c) is .None
         // Nothing changed.
         assert commit_error(mut c) is .None
         c.seek("t", 0, 3)?
+        one.answer(metadata)
         one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0)]))
         assert commit_error(mut c) is .None
 
         let asked = one.requests()?
-        assert asked.len() == 4 && asked[0].0 == FIND_COORDINATOR
-        assert asked[1] == (OFFSET_COMMIT, commit_of([(0, 10), (1, 20)]))
-        assert asked[2] == (OFFSET_COMMIT, commit_of([(1, 20)]))
-        assert asked[3] == (OFFSET_COMMIT, commit_of([(0, 3)]))
+        assert asked.len() == 7 && asked[1].0 == FIND_COORDINATOR
+        for i in [0u64, 3, 5] { assert asked[i].0 == METADATA }
+        assert asked[2] == (OFFSET_COMMIT, commit_of([(0, 10), (1, 20)]))
+        assert asked[4] == (OFFSET_COMMIT, commit_of([(1, 20)]))
+        assert asked[6] == (OFFSET_COMMIT, commit_of([(0, 3)]))
     }
 }
 
@@ -560,10 +683,14 @@ test "commit waits for the coordinator" {
         defer one.close()
         let two = fake_broker(mut c, 2)?
         defer two.close()
+        let metadata = metadata_with(TOPIC_ID, [1, 2])
+        one.answer(metadata)
         one.answer(coordinator_is(1))
         one.answer(offsets_answer(OFFSET_COMMIT, [(0, NOT_COORDINATOR, 0), (1, NOT_COORDINATOR, 0)]))
+        one.answer(metadata)
         one.answer(coordinator_is(2))
         two.answer(offsets_answer(OFFSET_COMMIT, [(0, COORDINATOR_LOAD_IN_PROGRESS, 0), (1, COORDINATOR_LOAD_IN_PROGRESS, 0)]))
+        one.answer(metadata)
         one.answer(coordinator_is(2))
         two.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 0, 0)]))
         let before = std.sys.Clock.now()
@@ -572,8 +699,10 @@ test "commit waits for the coordinator" {
 
         // It stops at the time limit, which is 1 second.
         c.seek("t", 0, 3)?
+        one.answer(metadata)
         for _ in 0..20 {
             two.answer(offsets_answer(OFFSET_COMMIT, [(0, NOT_COORDINATOR, 0)]))
+            one.answer(metadata)
             one.answer(coordinator_is(2))
         }
         assert commit_error(mut c) == .Some(.Broker(NOT_COORDINATOR))
@@ -590,6 +719,7 @@ test "wrong answers are errors" {
             defer c.close()
             let one = fake_broker(mut c, 1)?
             defer one.close()
+            one.answer(metadata_with(TOPIC_ID, [1, 2]))
             one.answer(coordinator_is(1))
             one.answer(offsets_answer(OFFSET_COMMIT, answer))
             assert commit_error(mut c) == .Some(.Malformed)
@@ -655,6 +785,7 @@ test "the partitions of a topic" {
     assert chosen([ConsumerTopic { name: "t" }]) == .Ok([0, 1])
     assert chosen([ConsumerTopic { name: "t", partitions: [1] }]) == .Ok([1])
     assert chosen([ConsumerTopic { name: "t", partitions: [1, 1] }]) == .Err(.InvalidInput)
+    assert chosen([ConsumerTopic { name: "t", partitions: [2] }]) == .Err(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
     assert chosen([ConsumerTopic { name: "t", partitions: [0] }, ConsumerTopic { name: "t", partitions: [1] }]) == .Err(.InvalidInput)
     assert chosen([ConsumerTopic { name: "u" }]) == .Err(.Malformed)
 }

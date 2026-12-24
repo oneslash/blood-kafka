@@ -36,6 +36,13 @@ priv fn build(b: TestBatch, records: [u8]) -> Vec<u8> {
     out.into_vec()
 }
 
+priv fn decode_error(set: [u8], requested: i64) -> Option<Error> {
+    try {
+        let _ = RecordSet.decode(set, requested)?
+        .None
+    } catch { e => .Some(e) }
+}
+
 /// Decodes `set` and reads all records and headers.
 priv fn records_error(set: [u8]) -> Option<Error> {
     try {
@@ -149,6 +156,23 @@ test "an incomplete last batch is ignored" {
     for b in second { set.push(b) }
     let rs = RecordSet.decode(set, 0)?
     assert rs.len() == 2 && rs.next_offset == 2
+}
+
+test "the records before a bad batch are good" {
+    let good = build(TestBatch { base_offset: 5 }, RECORD_A)
+    let bad_length = build(TestBatch { base_offset: 6 }, RECORD_A)
+    bad_length[8] = 0xff
+    let bad_crc = build(TestBatch { base_offset: 6 }, RECORD_A)
+    bad_crc[20] ^= 1
+    for (bad, want) in [(bad_length, Error.Malformed), (bad_crc, .BadCrc), (build(TestBatch { base_offset: 6, magic: 1 }, RECORD_A), .UnsupportedMagic)] {
+        let set = good.clone()
+        for b in bad { set.push(b) }
+        let rs = RecordSet.decode(set, 5)?
+        assert rs.len() == 1 && rs.next_offset == 6
+        assert decode_error(set, rs.next_offset) == .Some(want)
+        // Without a good batch, it is an error.
+        assert decode_error(bad, 0) == .Some(want)
+    }
 }
 
 test "a change in the CRC or after it gives BadCrc" {
