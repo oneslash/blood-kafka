@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # Installs the version from `toolchain` in workspace.blood.
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.22
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood test --release
+
+  broker:
+    name: broker (Kafka ${{ matrix.kafka }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.8.1 uses topic names and an older ApiVersions. 4.4.0 uses topic IDs.
+        kafka: ["3.8.1", "4.4.0"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.22
+      - run: broker-tests/run.sh
+        env:
+          KAFKA_VERSION: ${{ matrix.kafka }}

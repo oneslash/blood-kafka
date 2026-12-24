@@ -1,0 +1,5 @@
+/// `broker-tests` is a program and not a test, so `blood test` does not need Docker.
+Workspace {
+    members: [".", "broker-tests"]
+    toolchain: "0.0.22"
+}
