@@ -19,7 +19,7 @@ make_certificates() {
     mkdir certificates
     cd certificates
     printf 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n' > ca.cnf
-    printf 'subjectAltName=DNS:localhost\nkeyUsage=critical,digitalSignature\n' > broker.cnf
+    printf 'subjectAltName=DNS:localhost,IP:::1\nkeyUsage=critical,digitalSignature\n' > broker.cnf
     openssl req -newkey rsa:2048 -nodes -subj "/CN=Test CA" -keyout ca.key -out ca.csr
     openssl x509 -req -in ca.csr -signkey ca.key -days 2 -extfile ca.cnf -out ca.pem
     broker_certificate kafka ec ec_paramgen_curve:P-256
