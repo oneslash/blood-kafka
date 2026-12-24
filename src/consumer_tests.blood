@@ -3,10 +3,9 @@
 namespace kafka
 
 priv const TOPIC_ID: [u8; 16] = b"0123456789abcdef"
-priv const NOT_LEADER: i16 = 6
 
 /// The other end of an open connection.
-priv linear struct FakeBroker {
+linear struct FakeBroker {
     fd: std.os.Fd,
     /// The next correlation ID.
     next_id: i32,
@@ -14,7 +13,7 @@ priv linear struct FakeBroker {
 
 priv fn address_of(broker: i32) -> Address { Address { host: "broker-${broker}", port: 9092 } }
 
-priv fn fake_broker(mut c: Consumer, broker: i32) -> FakeBroker
+priv fn fake_broker(mut c: Cluster, broker: i32) -> FakeBroker
     needs { std.sys.Net, std.sys.Poll }
     fails { std.sys.IoError }
 {
@@ -24,26 +23,27 @@ priv fn fake_broker(mut c: Consumer, broker: i32) -> FakeBroker
         fail e
     } }
     let conn = Connection { fd: client, poll, client_id: "me", timeout_ms: 1000, next_id: 0, usable: true, apis: [], secure: .None }
-    for api in [FETCH, METADATA, LIST_OFFSETS, FIND_COORDINATOR, OFFSET_FETCH, OFFSET_COMMIT] {
+    std.sys.Poll.register_fd(mut conn.poll, conn.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable)) ?? ()
+    for api in [PRODUCE, FETCH, METADATA, LIST_OFFSETS, FIND_COORDINATOR, OFFSET_FETCH, OFFSET_COMMIT] {
         conn.apis.push(ApiRange { api_key: api, min_version: 0, max_version: 99 })
     }
     c.peers.push_linear(Peer { address: address_of(broker), conn: move conn })
     FakeBroker { fd: server, next_id: 0 }
 }
 
-priv fn FakeBroker.close(move b: FakeBroker) needs { std.sys.Net } {
+fn FakeBroker.close(move b: FakeBroker) needs { std.sys.Net } {
     let FakeBroker { fd, next_id: _ } = move b
     std.sys.Net.close_quiet(move fd)
 }
 
 /// Sends the answer for the next request.
-priv fn FakeBroker.answer(mut b: FakeBroker, body: [u8]) needs { std.sys.Net } {
+fn FakeBroker.answer(mut b: FakeBroker, body: [u8]) needs { std.sys.Net } {
     answer_with(b.fd, response(b.next_id, body))
     b.next_id += 1
 }
 
 /// The API key and the body of each request that the consumer sent.
-priv fn FakeBroker.requests(b: FakeBroker) -> Vec<(i16, Vec<u8>)> needs { std.sys.Net } fails { std.sys.IoError } {
+fn FakeBroker.requests(b: FakeBroker) -> Vec<(i16, Vec<u8>)> needs { std.sys.Net } fails { std.sys.IoError } {
     let data = received(b.fd)?
     let all: Vec<(i16, Vec<u8>)> = []
     let at: u64 = 0
@@ -60,19 +60,24 @@ priv fn position(partition: i32, leader: i32, offset: i64) -> Position {
     Position { topic: Topic { name: "t", id: TOPIC_ID }, partition, leader, offset, saved: NO_OFFSET }
 }
 
-/// Starts at offset 10 in partition 0, and at offset 20 in partition 1.
-priv fn consumer(start: Start, move group: Option<str>) -> Consumer {
-    Consumer {
-        config: ConsumerConfig {
-            hosts: [],
-            topics: [ConsumerTopic { name: "t" }],
-            start,
-            group: move group,
-            connection: Config { client_id: "me", timeout_ms: 1000 },
-        },
+/// Knows broker 1 and broker 2, but has no connection.
+priv fn two_brokers() -> Cluster {
+    Cluster {
+        config: Config { client_id: "me", timeout_ms: 1000 },
         hosts: [],
         nodes: [Node { id: 1, address: address_of(1) }, Node { id: 2, address: address_of(2) }],
         peers: Vec.new_linear(),
+    }
+}
+
+/// Starts at offset 10 in partition 0, and at offset 20 in partition 1.
+priv fn consumer(start: Start, move group: Option<str>) -> Consumer {
+    Consumer {
+        topics: [ConsumerTopic { name: "t" }],
+        start,
+        group: move group,
+        limits: FetchLimits {},
+        cluster: two_brokers(),
         positions: [position(0, 1, 10), position(1, 2, 20)],
         order: [0, 1],
         coordinator: .None,
@@ -243,9 +248,9 @@ test "poll reads from all leaders and moves the position" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .None)
         defer c.close()
-        let one = fake_broker(mut c, 1)?
+        let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
-        let two = fake_broker(mut c, 2)?
+        let two = fake_broker(mut c.cluster, 2)?
         defer two.close()
 
         one.answer(fetched([(0, 0, records_from(10, 3)?)]))
@@ -283,7 +288,7 @@ test "a partition with records goes to the end of the next request" {
         let c = consumer(.Fail, .None)
         defer c.close()
         c.positions[1].leader = 1
-        let one = fake_broker(mut c, 1)?
+        let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
         one.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, [])]))
         one.answer(fetched([(1, 0, records_from(20, 1)?), (0, 0, [])]))
@@ -302,9 +307,9 @@ test "a leader moves, and no record is lost" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .None)
         defer c.close()
-        let one = fake_broker(mut c, 1)?
+        let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
-        let two = fake_broker(mut c, 2)?
+        let two = fake_broker(mut c.cluster, 2)?
         defer two.close()
 
         one.answer(fetched([(0, 0, records_from(10, 3)?)]))
@@ -326,7 +331,7 @@ test "poll tries only two times" {
         let c = consumer(.Fail, .None)
         defer c.close()
         c.positions[1].leader = 1
-        let one = fake_broker(mut c, 1)?
+        let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
         one.answer(fetched([(0, 0, []), (1, NOT_LEADER, [])]))
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
@@ -349,7 +354,7 @@ test "a problem in one partition does not stop the others" {
         let c = consumer(.Fail, .None)
         defer c.close()
         c.positions[1].leader = 1
-        let one = fake_broker(mut c, 1)?
+        let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
 
         // First the records, and then the problem.
@@ -400,7 +405,7 @@ test "a poll error has the partition with the problem" {
         let c = consumer(.Earliest, .None)
         defer c.close()
         c.positions[1].leader = 1
-        let one = fake_broker(mut c, 1)?
+        let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
         let metadata = metadata_with(TOPIC_ID, [1, 1])
         let nothing = fetched([(0, 0, [])])
@@ -458,7 +463,7 @@ test "a poll error has the partition with the problem" {
             }
             assert poll_error(mut c) == in_partition(want, 1, NO_OFFSET)
         }
-        c.config.start = .Fail
+        c.start = .Fail
         one.answer(nothing)
         assert poll_error(mut c) == in_partition(.NoOffset, 1, NO_OFFSET)
 
@@ -482,7 +487,7 @@ test "a partition without a leader gets new metadata" {
         let c = consumer(.Fail, .None)
         defer c.close()
         c.positions[1].leader = -1
-        let one = fake_broker(mut c, 1)?
+        let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
         let nothing = fetched([(0, 0, [])])
         one.answer(nothing)
@@ -500,9 +505,9 @@ test "a broker stops, and the consumer continues with the other broker" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .None)
         defer c.close()
-        let one = fake_broker(mut c, 1)?
+        let one = fake_broker(mut c.cluster, 1)?
         one.close()
-        let two = fake_broker(mut c, 2)?
+        let two = fake_broker(mut c.cluster, 2)?
         defer two.close()
         // Broker 1 is still the leader in the metadata, but nobody can connect to it.
         two.answer(fetched([(1, 0, records_from(20, 1)?)]))
@@ -525,7 +530,7 @@ test "Kafka does not have the offset any more" {
             let c = consumer(start, .None)
             defer c.close()
             c.positions[1].leader = 1
-            let one = fake_broker(mut c, 1)?
+            let one = fake_broker(mut c.cluster, 1)?
             defer one.close()
             one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, []), (1, 0, records_from(20, 1)?)]))
             one.answer(metadata_with(TOPIC_ID, [1, 1]))
@@ -540,7 +545,7 @@ test "Kafka does not have the offset any more" {
         c.positions[1].leader = 1
         c.positions[0].saved = 10
         c.positions[1].saved = 20
-        let one = fake_broker(mut c, 1)?
+        let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
         one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, []), (1, 0, [])]))
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
@@ -563,7 +568,7 @@ test "a topic that is created again does not use the old offsets" {
         defer c.close()
         c.positions[0].saved = 10
         c.positions[1].leader = 1
-        let one = fake_broker(mut c, 1)?
+        let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
         let unknown_topic_id: i16 = 100
         one.answer(fetched([(0, unknown_topic_id, []), (1, unknown_topic_id, [])]))
@@ -589,9 +594,9 @@ test "the consumer starts at the saved offsets, and uses `start` for the others"
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Latest, .Some("g"))
         defer c.close()
-        let one = fake_broker(mut c, 1)?
+        let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
-        let two = fake_broker(mut c, 2)?
+        let two = fake_broker(mut c.cluster, 2)?
         defer two.close()
         one.answer(metadata_with(TOPIC_ID, [1, 2]))
         one.answer(coordinator_is(2))
@@ -610,7 +615,7 @@ test "the consumer starts at the saved offsets, and uses `start` for the others"
         // With `.Fail`, the consumer opens, so that the caller can use `seek`.
         let other = consumer(.Fail, .None)
         defer other.close()
-        let three = fake_broker(mut other, 1)?
+        let three = fake_broker(mut other.cluster, 1)?
         defer three.close()
         three.answer(metadata_with(TOPIC_ID, [1, 1]))
         other.order = []
@@ -625,7 +630,7 @@ test "open tries two times to find the first offsets" {
             let c = consumer(.Latest, .None)
             defer c.close()
             c.order = []
-            let one = fake_broker(mut c, 1)?
+            let one = fake_broker(mut c.cluster, 1)?
             defer one.close()
             one.answer(metadata_with(TOPIC_ID, [1, 1]))
             one.answer(offsets_answer(LIST_OFFSETS, [(0, NOT_LEADER, 0), (1, 0, 50)]))
@@ -648,7 +653,7 @@ test "commit saves the offsets that changed" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .Some("g"))
         defer c.close()
-        let one = fake_broker(mut c, 1)?
+        let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
         let metadata = metadata_with(TOPIC_ID, [1, 2])
         one.answer(metadata)
@@ -679,9 +684,9 @@ test "commit waits for the coordinator" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .Some("g"))
         defer c.close()
-        let one = fake_broker(mut c, 1)?
+        let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
-        let two = fake_broker(mut c, 2)?
+        let two = fake_broker(mut c.cluster, 2)?
         defer two.close()
         let metadata = metadata_with(TOPIC_ID, [1, 2])
         one.answer(metadata)
@@ -717,7 +722,7 @@ test "wrong answers are errors" {
         for answer in answers {
             let c = consumer(.Fail, .Some("g"))
             defer c.close()
-            let one = fake_broker(mut c, 1)?
+            let one = fake_broker(mut c.cluster, 1)?
             defer one.close()
             one.answer(metadata_with(TOPIC_ID, [1, 2]))
             one.answer(coordinator_is(1))
@@ -727,7 +732,7 @@ test "wrong answers are errors" {
         let c = consumer(.Fail, .None)
         defer c.close()
         c.positions[1].leader = 1
-        let one = fake_broker(mut c, 1)?
+        let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
         one.answer(fetched([(0, 0, []), (2, 0, [])]))
         assert poll_summary(mut c) == .Err(.Malformed)

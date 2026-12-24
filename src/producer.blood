@@ -1,0 +1,366 @@
+/// Writes records to the leaders of their partitions.
+namespace kafka
+
+priv const NOT_LEADER: i16 = 6
+priv const NOT_ENOUGH_REPLICAS: i16 = 19
+priv const UNKNOWN_TOPIC_ID: i16 = 100
+
+priv const SEND_AGAIN_MS: i64 = 100
+/// The Java client also gets new metadata after 5 minutes.
+priv const METADATA_MAX_AGE_MS: u64 = 300_000
+
+pub struct ProducerConfig {
+    /// Some brokers of the cluster, for example "localhost:9092". The producer finds the others.
+    pub hosts: Vec<str>,
+    pub acks: Acks = .All,
+    pub compression: Compression = .None,
+    pub connection: Config = Config {},
+}
+
+/// A record to send. It has a copy of all its bytes.
+pub struct ProducerRecord {
+    priv topic: str,
+    priv key: Option<Vec<u8>>,
+    priv value: Option<Vec<u8>>,
+    /// From `encode_headers`.
+    priv headers: Vec<u8>,
+}
+
+/// Records with the same key go to the same partition, and the Java client selects the same one. If
+/// the key is `.None`, the partitions of the topic take turns.
+///
+/// `.None` is a Kafka null, which is different from an empty key or value.
+pub fn ProducerRecord.new(topic: str, key: Option<[u8]>, value: Option<[u8]>, headers: [Header]) -> ProducerRecord {
+    ProducerRecord { topic: topic.clone(), key: owned(key), value: owned(value), headers: encode_headers(headers) }
+}
+
+priv fn owned(bytes: Option<[u8]>) -> Option<Vec<u8>> {
+    let .Some(b) = bytes else { return .None }
+    .Some(b.to_vec())
+}
+
+priv fn borrowed(bytes: Option<Vec<u8>>) -> Option<[u8]> from { bytes } {
+    match bytes { .Some(b) => .Some(b), .None => .None }
+}
+
+/// What happened to the records of one partition.
+@derive(Eq, Show)
+pub struct SendResult {
+    pub topic: str,
+    pub partition: i32,
+    /// The positions of these records in the list that you gave to `send`. They have the same order
+    /// in Kafka.
+    pub records: Vec<u64>,
+    /// The offset of the first record. The others follow it without gaps.
+    pub offset: Result<i64, Error>,
+}
+
+priv struct ProducerTopic {
+    metadata: TopicMetadata,
+    /// The number of records without a key.
+    turn: u64,
+    /// When to get new metadata.
+    valid_until: u64,
+}
+
+/// The records for one partition, as one record batch.
+priv struct Batch {
+    topic: Topic,
+    partition: i32,
+    /// The `node_id` of the leader, or -1.
+    leader: i32,
+    records: Vec<u64>,
+    data: Vec<u8>,
+    result: Result<i64, Error>,
+    /// The result is final.
+    done: bool,
+}
+
+/// An open producer. Close it with `close`.
+pub linear struct Producer {
+    priv acks: Acks,
+    priv compression: Compression,
+    priv cluster: Cluster,
+    priv topics: Vec<ProducerTopic>,
+}
+
+/// Connects to one of the hosts.
+pub fn Producer.open(move config: ProducerConfig) -> Producer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let ProducerConfig { hosts, acks, compression, connection } = move config
+    let p = Producer { acks, compression, cluster: Cluster.new(hosts, move connection)?, topics: [] }
+    let last: Error = .InvalidInput // no hosts
+    for a in p.cluster.addresses() {
+        try {
+            let _ = p.cluster.peer(a)?
+            return p
+        } catch { e => last = e }
+    }
+    p.close()
+    fail last
+}
+
+/// There is nothing to flush, because `send` waits for Kafka.
+pub fn Producer.close(move p: Producer) needs { std.sys.Net, std.sys.Poll } {
+    let Producer { cluster, acks: _, compression: _, topics: _ } = move p
+    cluster.close()
+}
+
+/// Sends the records and waits for the answers. Returns one result for each partition.
+///
+/// It fails only if it did not send anything, for example if a topic does not exist.
+///
+/// If Kafka surely does not have the records of a partition, for example because the leader moved, it
+/// tries again for at most `connection.timeout_ms`. It does not try again after any other error,
+/// because Kafka could then have the records two times. So after an error like `Closed` or
+/// `TimedOut`, you cannot know if Kafka has the records.
+///
+/// All records of one partition go in one batch. Kafka does not accept a batch of more than about
+/// 1 MB after compression (error code 10), so send large records in more than one call. To send many
+/// records fast, give many of them to each call.
+pub fn Producer.send(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    p.load_topics(records)?
+    let batches = p.batches(records)?
+    let deadline = deadline_after(p.cluster.config.timeout_ms.to_u64())
+    p.send_once(mut batches)
+    while batches.find_index({ b => !b.done }) is .Some(_) && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(SEND_AGAIN_MS))
+        // If no broker answers, the next try uses the old leaders.
+        p.refresh(mut batches) ?? ()
+        p.send_once(mut batches)
+    }
+    let results: Vec<SendResult> = []
+    for b in batches {
+        // The leader can be wrong, also if we did not try again.
+        if b.result is .Err(_) { p.forget(b.topic.name) }
+        results.push(SendResult {
+            topic: b.topic.name.clone(),
+            partition: b.partition,
+            records: b.records.clone(),
+            offset: b.result,
+        })
+    }
+    results
+}
+
+/// Gets the metadata of the topics that are new or too old.
+priv fn Producer.load_topics(mut p: Producer, records: [ProducerRecord])
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let now = std.sys.Clock.now()
+    let names: Vec<str> = []
+    for r in records {
+        if names.contains(r.topic) { continue }
+        if p.topic_index(r.topic) is .Some(i) && now < p.topics[i].valid_until { continue }
+        names.push(r.topic.clone())
+    }
+    if names.is_empty() { return }
+    p.cluster.check_peers()
+    let m = p.cluster.metadata(names)?
+    for name in names { p.use_metadata(topic_metadata(m, name)?) }
+}
+
+priv fn Producer.topic_index(p: Producer, name: str) -> Option<u64> {
+    p.topics.find_index { t => t.metadata.topic.name == name }
+}
+
+priv fn Producer.use_metadata(mut p: Producer, t: TopicMetadata) needs { std.sys.Clock } {
+    let valid_until = deadline_after(METADATA_MAX_AGE_MS)
+    match p.topic_index(t.topic.name) {
+        .Some(i) => {
+            p.topics[i].metadata = t.clone()
+            p.topics[i].valid_until = valid_until
+        }
+        .None => p.topics.push(ProducerTopic { metadata: t.clone(), turn: 0, valid_until }),
+    }
+}
+
+/// The next `send` gets new metadata for this topic.
+priv fn Producer.forget(mut p: Producer, name: str) {
+    if p.topic_index(name) is .Some(i) { p.topics[i].valid_until = 0 }
+}
+
+/// Selects the partitions and makes one batch for each of them.
+priv fn Producer.batches(mut p: Producer, records: [ProducerRecord]) -> Vec<Batch>
+    needs { std.sys.Clock }
+    fails { Error }
+{
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    let batches: Vec<Batch> = []
+    let builders: Vec<BatchBuilder> = []
+    for n in 0..records.len() {
+        let r = records[n]
+        let .Some(t) = p.topic_index(r.topic) else { fail .Malformed }
+        let to = p.topics[t].partition_for(r.key)?
+        let i = match batches.find_index({ b => b.partition == to.partition && b.topic.name == r.topic }) {
+            .Some(i) => i,
+            .None => {
+                batches.push(Batch {
+                    topic: p.topics[t].metadata.topic.clone(),
+                    partition: to.partition,
+                    leader: to.leader,
+                    records: [],
+                    data: [],
+                    result: .Err(.Broker(LEADER_NOT_AVAILABLE)),
+                    done: false,
+                })
+                builders.push(BatchBuilder.new())
+                batches.len() - 1
+            }
+        }
+        builders[i].push_encoded(now_ms, borrowed(r.key), borrowed(r.value), r.headers)?
+        batches[i].records.push(n)
+    }
+    for i in 0..batches.len() {
+        batches[i].data = std.mem.replace(mut builders[i], BatchBuilder.new()).finish(p.compression)?
+    }
+    batches
+}
+
+priv fn ProducerTopic.partition_for(mut t: ProducerTopic, key: Option<Vec<u8>>) -> PartitionMetadata fails { Error } {
+    let all = t.metadata.partitions
+    if all.is_empty() { fail .Malformed }
+    if key is .Some(k) {
+        let partition = partition_for_key(k, all.len())
+        let .Some(i) = all.find_index { p => p.partition == partition } else { fail .Malformed }
+        return all[i]
+    }
+    for _ in 0..all.len() {
+        t.turn += 1
+        // A record without a key does not have to wait for a partition that has no leader.
+        if all[t.turn % all.len()].leader >= 0 { break }
+    }
+    all[t.turn % all.len()]
+}
+
+/// The same partition as the default partitioner of the Java client.
+priv fn partition_for_key(key: [u8], count: u64) -> i32 {
+    ((murmur2(key) & 0x7fff_ffff).to_u64() % count).to_i32()
+}
+
+/// MurmurHash2 with the seed of the Java client.
+@overflow(wrap)
+priv fn murmur2(data: [u8]) -> u32 {
+    let m: u32 = 0x5bd1_e995
+    let h: u32 = 0x9747_b28c ^ data.len().to_u32()
+    let at: u64 = 0
+    while data.len() - at >= 4 {
+        let k = std.bytes.load_u32_le(data, at) * m
+        k = (k ^ (k >> 24)) * m
+        h = (h * m) ^ k
+        at += 4
+    }
+    if at < data.len() {
+        for i in at..data.len() { h ^= data[i].to_u32() << (8 * (i - at)).to_u32() }
+        h *= m
+    }
+    h = (h ^ (h >> 13)) * m
+    h ^ (h >> 15)
+}
+
+/// Gets new metadata for the batches that are not done.
+priv fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let names: Vec<str> = []
+    for b in batches { if !b.done && !names.contains(b.topic.name) { names.push(b.topic.name.clone()) } }
+    let m = p.cluster.metadata(names)?
+    for i in 0..batches.len() {
+        if batches[i].done { continue }
+        try {
+            let t = topic_metadata(m, batches[i].topic.name)?
+            batches[i].leader = leader_of(t, batches[i].partition)?
+            batches[i].topic = t.topic.clone()
+            p.use_metadata(t)
+        } catch { e => batches[i].finish(.Err(e)) }
+    }
+}
+
+priv fn Batch.finish(mut b: Batch, result: Result<i64, Error>) {
+    b.result = result
+    b.done = true
+}
+
+/// Use this only if Kafka does not have the records. The batch is done if a new try cannot help.
+priv fn Batch.not_stored(mut b: Batch, e: Error) {
+    b.result = .Err(e)
+    b.done = match e {
+        .Broker(UNKNOWN_TOPIC_OR_PARTITION | LEADER_NOT_AVAILABLE | NOT_LEADER | NOT_ENOUGH_REPLICAS | UNKNOWN_TOPIC_ID) => false,
+        .Broker(_) => true,
+        _ => !can_retry(e),
+    }
+}
+
+/// Sends the batches that are not done, with one request to each leader.
+priv fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let ids: Vec<i32> = []
+    for b in batches { if !b.done && !ids.contains(b.leader) { ids.push(b.leader) } }
+    // A request on a connection that is closed has no clear result.
+    p.cluster.check_peers()
+    let (peers, failed) = p.cluster.leaders(ids)
+    for (id, e) in failed { for n in waiting_for(batches, id) { batches[n].not_stored(e) } }
+
+    // All brokers work at the same time.
+    let sent: Vec<(Vec<u64>, u64, Sent)> = []
+    for (id, i) in peers {
+        let mine = waiting_for(batches, id)
+        try {
+            let s = p.cluster.peers[i].conn.send_produce(p.acks, requests(batches, mine))?
+            sent.push((move mine, i, s))
+        } catch { e => for n in waiting_for(batches, id) { batches[n].not_stored(e) } }
+    }
+    for (mine, i, s) in sent {
+        try {
+            let r = p.cluster.peers[i].conn.receive_produce(s)?
+            for n in mine { batches[n].use_answer(r) }
+        } catch { e => for n in mine { batches[n].finish(.Err(e)) } } // Kafka can have the records.
+    }
+}
+
+/// The indexes of the batches for this leader that are not done.
+priv fn waiting_for(batches: [Batch], leader: i32) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for n in 0..batches.len() { if !batches[n].done && batches[n].leader == leader { all.push(n) } }
+    all
+}
+
+priv fn requests(batches: [Batch], mine: [u64]) -> Vec<ProduceTopicRequest> {
+    let topics: Vec<ProduceTopicRequest> = []
+    for n in mine {
+        let b = batches[n]
+        let wanted = ProducePartitionRequest { partition: b.partition, batch: b.data.clone() }
+        match topics.find_index({ t => t.topic.name == b.topic.name }) {
+            .Some(t) => topics[t].partitions.push(move wanted),
+            .None => topics.push(ProduceTopicRequest { topic: b.topic.clone(), partitions: [move wanted] }),
+        }
+    }
+    topics
+}
+
+priv fn Batch.use_answer(mut b: Batch, r: ProduceResponse) {
+    for t in r.topics {
+        if !t.key.matches(b.topic) { continue }
+        for p in t.partitions {
+            if p.partition != b.partition { continue }
+            if p.error_code == 0 {
+                b.finish(.Ok(p.base_offset))
+            } else if p.base_offset >= 0 {
+                // The leader had the records before the error, so a new leader can also have them.
+                b.finish(.Err(.Broker(p.error_code)))
+            } else {
+                b.not_stored(.Broker(p.error_code))
+            }
+            return
+        }
+    }
+    b.finish(.Err(.Malformed)) // no answer for this partition
+}

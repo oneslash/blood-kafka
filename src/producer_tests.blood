@@ -1,0 +1,423 @@
+/// Uses the simulated brokers of `consumer_tests`: topic "t" has partition 0 on broker 1 and
+/// partition 1 on broker 2.
+namespace kafka
+
+priv const REQUEST_TIMED_OUT: i16 = 7
+priv const MESSAGE_TOO_LARGE: i16 = 10
+
+/// Knows topic "t".
+priv fn producer(leaders: [i32; 2]) -> Producer {
+    let partitions: Vec<PartitionMetadata> = []
+    for i in 0..2u64 { partitions.push(PartitionMetadata { partition: i.to_i32(), error_code: 0, leader: leaders[i] }) }
+    let metadata = TopicMetadata { topic: Topic { name: "t", id: TOPIC_ID }, error_code: 0, partitions: move partitions }
+    Producer {
+        acks: .All,
+        compression: .None,
+        cluster: two_brokers(),
+        // The first record without a key goes to partition 0.
+        topics: [ProducerTopic { metadata: move metadata, turn: 1, valid_until: std.u64.MAX }],
+    }
+}
+
+/// Produce v13: partition, error code and offset.
+priv fn produced(topic_id: [u8; 16], partitions: [(i32, i16, i64)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x02")
+    w.push_bytes(topic_id)
+    write_len(mut w, partitions.len())
+    for (partition, error_code, offset) in partitions {
+        write_i32(mut w, partition)
+        write_i16(mut w, error_code)
+        write_i64(mut w, offset)
+        for _ in 0..2 { write_i64(mut w, -1) }
+        w.push_bytes(b"\x01\x00\x00") // no record errors, no message, no tags
+    }
+    w.push_bytes(b"\x00\x00\x00\x00\x00\x00")
+    w.into_vec()
+}
+
+/// Records without a key.
+priv fn values(all: [str]) -> Vec<ProducerRecord> {
+    let records: Vec<ProducerRecord> = []
+    for v in all { records.push(ProducerRecord.new("t", .None, .Some(v), [])) }
+    records
+}
+
+/// Partition, positions of the records, and offset of each result.
+priv fn send(mut p: Producer, records: [ProducerRecord]) -> Result<Vec<(i32, Vec<u64>, Result<i64, Error>)>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let all: Vec<(i32, Vec<u64>, Result<i64, Error>)> = []
+        for r in p.send(records)? {
+            assert r.topic == "t"
+            all.push((r.partition, r.records.clone(), r.offset))
+        }
+        .Ok(all)
+    } catch { e => .Err(e) }
+}
+
+/// The partition and the batch of each partition in a produce request with one topic.
+priv fn sets_in(request: (i16, Vec<u8>), acks: i16, topic_id: [u8; 16]) -> Vec<(i32, Vec<u8>)> fails { Error } {
+    let (api_key, body) = request
+    assert api_key == PRODUCE
+    let r = std.bytes.Reader.new(body)
+    skip_tags(mut r)? // no transactional ID
+    assert read_i16(mut r)? == acks && read_i32(mut r)? == 1000 && read_len(mut r)? == 1
+    assert read_topic_id(mut r)? == topic_id
+    let all: Vec<(i32, Vec<u8>)> = []
+    for _ in 0..read_len(mut r)? {
+        let partition = read_i32(mut r)?
+        let size = read_len(mut r)?
+        let set = read_span(mut r, size)?
+        skip_tags(mut r)?
+        all.push((partition, body[set.from..set.to].to_vec()))
+    }
+    all
+}
+
+/// The partition and the values of each partition in a produce request.
+priv fn values_in(request: (i16, Vec<u8>)) -> Vec<(i32, Vec<str>)> fails { Error } {
+    let all: Vec<(i32, Vec<str>)> = []
+    for (partition, set) in sets_in(request, -1, TOPIC_ID)? {
+        let rs = RecordSet.decode(set, 0)?
+        let found: Vec<str> = []
+        for i in 0..rs.len() {
+            let .Some(v) = rs.record(i).value else { fail .Malformed }
+            found.push(std.text.from_utf8_slice(v) catch { std.Malformed { .. } => fail Error.Malformed })
+        }
+        all.push((partition, move found))
+    }
+    all
+}
+
+/// Topic "t" does not exist.
+priv fn metadata_without_topic() -> Vec<u8> {
+    let m = metadata_with(TOPIC_ID, [1, 2])
+    m[51] = UNKNOWN_TOPIC_OR_PARTITION.to_u8()
+    m
+}
+
+test "murmur2 gives the same numbers as the Java client" {
+    // From UtilsTest.java of Kafka.
+    assert murmur2("21") == (-973932308i32).to_u32()
+    assert murmur2("foobar") == (-790332482i32).to_u32()
+    assert murmur2("a-little-bit-long-string") == (-985981536i32).to_u32()
+    assert murmur2("a-little-bit-longer-string") == (-1486304829i32).to_u32()
+    assert murmur2("lkjh234lh9fiuh90y23oiuhsafujhadof229phr9h19h89h8") == (-58897971i32).to_u32()
+    assert murmur2("abc") == 479470107
+    // The Java client removes the sign bit. It does not use the absolute value.
+    assert partition_for_key("21", 1000) == 340
+    assert partition_for_key("", 1000) == 681
+}
+
+test "send makes one batch for each partition, and one request for each leader" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        one.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+        two.answer(produced(TOPIC_ID, [(1, 0, 200)]))
+        assert send(mut p, values(["a", "b", "c"])) == .Ok([(0, [0, 2], .Ok(100)), (1, [1], .Ok(200))])
+        assert values_in(one.requests()?[0])? == [(0, ["a", "c"])]
+        assert values_in(two.requests()?[0])? == [(1, ["b"])]
+
+        // The next call continues with the next partition.
+        two.answer(produced(TOPIC_ID, [(1, 0, 201)]))
+        assert send(mut p, values(["d"])) == .Ok([(1, [0], .Ok(201))])
+        assert send(mut p, []) == .Ok([])
+        assert one.requests()?.is_empty()
+    }
+}
+
+test "the key selects the partition" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        // From a separate script: "k1" and "" go to partition 1, and "k3" goes to partition 0.
+        let records: Vec<ProducerRecord> = []
+        for key in ["k1", "k3", "", "k1"] { records.push(ProducerRecord.new("t", .Some(key), .Some(key), [])) }
+        one.answer(produced(TOPIC_ID, [(0, 0, 10), (1, 0, 20)]))
+        assert send(mut p, records) == .Ok([(1, [0, 2, 3], .Ok(20)), (0, [1], .Ok(10))])
+    }
+}
+
+test "a request has the options and the full records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        p.acks = .Leader
+        p.compression = .Gzip
+        let header = Header { key: "h", value: .Some("1") }
+        one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+        std.sim.Env.advance(std.time.millis(5000))
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000
+        let nulls = ProducerRecord.new("t", .None, .None, [header, Header { key: "n", value: .None }])
+        assert send(mut p, [nulls]) == .Ok([(0, [0], .Ok(10))])
+
+        let set = sets_in(one.requests()?[0], 1, TOPIC_ID)?[0].1.clone()
+        assert std.bytes.load_u16_be(set, 21) == 1 // gzip
+        let rs = RecordSet.decode(set, 0)?
+        let r = rs.record(0)
+        assert r.key is .None && r.value is .None && r.timestamp == now_ms && r.header_count == 2
+        assert rs.header(0, 0).key == b"h" && rs.header(0, 0).value is .Some(v) && v == b"1"
+        assert rs.header(0, 1).key == b"n" && rs.header(0, 1).value is .None
+    }
+}
+
+test "a leader moves, and only its records are sent again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        let old_leader = [(NOT_LEADER, -1i64), (UNKNOWN_TOPIC_OR_PARTITION, -1), (LEADER_NOT_AVAILABLE, -1), (NOT_ENOUGH_REPLICAS, -1)]
+        for (code, offset) in old_leader {
+            one.answer(produced(TOPIC_ID, [(0, 0, 100), (1, code, offset)]))
+            one.answer(metadata_with(TOPIC_ID, [1, 2]))
+            two.answer(produced(TOPIC_ID, [(1, 0, 200)]))
+            p.topics[0].turn = 1
+            p.topics[0].metadata.partitions[1].leader = 1
+            assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Ok(100)), (1, [1], .Ok(200))])
+            let asked = one.requests()?
+            assert asked.len() == 2 && asked[1].0 == METADATA
+            assert values_in(asked[0])? == [(0, ["a"]), (1, ["b"])]
+            let moved = two.requests()?
+            assert moved.len() == 1 && values_in(moved[0])? == [(1, ["b"])]
+        }
+        // The same leader works again.
+        one.answer(produced(TOPIC_ID, [(0, 0, 100), (1, NOT_ENOUGH_REPLICAS, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(1, 0, 200)]))
+        p.topics[0].turn = 1
+        p.topics[0].metadata.partitions[1].leader = 1
+        assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Ok(100)), (1, [1], .Ok(200))])
+        assert values_in(one.requests()?[2])? == [(1, ["b"])]
+
+        // The next call uses the new leader.
+        one.answer(produced(TOPIC_ID, [(1, NOT_LEADER, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        two.answer(produced(TOPIC_ID, [(1, 0, 200)]))
+        p.topics[0].turn = 0
+        assert send(mut p, values(["b"])) == .Ok([(1, [0], .Ok(200))])
+        p.topics[0].turn = 0
+        two.answer(produced(TOPIC_ID, [(1, 0, 201)]))
+        assert send(mut p, values(["c"])) == .Ok([(1, [0], .Ok(201))])
+    }
+}
+
+test "a topic that is created again gets the records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let new_id: [u8; 16] = b"fedcba9876543210"
+        one.answer(produced(TOPIC_ID, [(0, UNKNOWN_TOPIC_ID, -1)]))
+        one.answer(metadata_with(new_id, [1, 2]))
+        one.answer(produced(new_id, [(0, 0, 0)]))
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(0))])
+        assert sets_in(one.requests()?[2], -1, new_id)?.len() == 1
+
+        // It was deleted, and nobody created it again.
+        one.answer(produced(new_id, [(0, UNKNOWN_TOPIC_ID, -1)]))
+        one.answer(metadata_without_topic())
+        p.topics[0].turn = 1
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Broker(UNKNOWN_TOPIC_OR_PARTITION)))])
+        one.answer(metadata_without_topic())
+        assert send(mut p, values(["a"])) == .Err(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
+        assert one.requests()?.len() == 3
+    }
+}
+
+test "send does not try again if Kafka can have the records, or if it does not help" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        // With an offset, the old leader had the records.
+        for (code, offset) in [(NOT_LEADER, 100i64), (UNKNOWN_TOPIC_OR_PARTITION, 100), (REQUEST_TIMED_OUT, 100), (MESSAGE_TOO_LARGE, -1)] {
+            p.topics[0].turn = 1
+            one.answer(produced(TOPIC_ID, [(0, code, offset)]))
+            assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Broker(code)))])
+            assert one.requests()?.len() == 1
+            // The next call gets new metadata.
+            one.answer(metadata_with(TOPIC_ID, [1, 2]))
+            one.answer(produced(TOPIC_ID, [(0, 0, 101)]))
+            p.topics[0].turn = 1
+            assert send(mut p, values(["b"])) == .Ok([(0, [0], .Ok(101))])
+            assert one.requests()?.len() == 2
+        }
+        // An answer for another partition, and for another topic.
+        for (id, partition) in [(TOPIC_ID, 1i32), (NO_TOPIC_ID, 0)] {
+            p.topics[0].turn = 1
+            p.topics[0].valid_until = std.u64.MAX
+            one.answer(produced(id, [(partition, 0, 100)]))
+            assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Malformed))])
+        }
+    }
+}
+
+test "a broker does not answer, and the other broker does" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        two.answer(produced(TOPIC_ID, [(1, 0, 200)]))
+        assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Err(.TimedOut)), (1, [1], .Ok(200))])
+        assert one.requests()?.len() == 1 && two.requests()?.len() == 1
+
+        // The next call asks the broker that works. It does not wait for the other one.
+        std.sys.DnsTable.set("broker-1", ["127.0.0.2"])
+        std.sim.NetCtrl.partition_both(std.sim.Endpoint.any(), std.sim.Endpoint.host(0x7f000002))
+        let before = std.sys.Clock.now()
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+        p.topics[0].turn = 1
+        assert send(mut p, values(["c"])) == .Ok([(0, [0], .Ok(100))])
+        assert std.sys.Clock.now() - before < 500_000_000
+    }
+}
+
+test "the connection breaks while we wait for the answer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 50_000_000 })
+        std.sys.Net.shutdown_write(one.fd)?
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Closed))])
+        assert one.requests()?.len() == 1 && two.requests()?.is_empty()
+    }
+}
+
+test "Kafka closed an idle connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        std.sys.Net.shutdown_write(one.fd)?
+        // The producer connects again before it sends, so it knows that Kafka does not have the records.
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(100))])
+        assert one.requests()?.is_empty()
+    }
+}
+
+test "a request that was not sent is sent again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        // The connection still waits for the first answer, so it does not take a second request.
+        p.cluster.nodes[1].address = address_of(1)
+        one.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        two.answer(produced(TOPIC_ID, [(1, 0, 200)]))
+        assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Ok(100)), (1, [1], .Ok(200))])
+        assert one.requests()?.len() == 2 && two.requests()?.len() == 1
+    }
+}
+
+test "send stops at its time limit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([-1, -1])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        // One time for each 0.1 seconds.
+        for _ in 0..10 { one.answer(metadata_with(TOPIC_ID, [-1, -1])) }
+        let before = std.sys.Clock.now()
+        assert send(mut p, values(["a"])) == .Ok([(1, [0], .Err(.Broker(LEADER_NOT_AVAILABLE)))])
+        assert (std.sys.Clock.now() - before) / 1_000_000 == 1000
+        assert one.requests()?.len() == 10
+    }
+}
+
+test "records without a key do not wait for a leader" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([-1, 1])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        one.answer(produced(TOPIC_ID, [(1, 0, 200)]))
+        assert send(mut p, values(["a", "b", "c"])) == .Ok([(1, [0, 1, 2], .Ok(200))])
+    }
+}
+
+test "new and old topics need metadata" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        p.topics = []
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(1, 0, 200)]))
+        assert send(mut p, values(["a"])) == .Ok([(1, [0], .Ok(200))])
+        one.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+        std.sim.Env.advance(std.time.millis(299_000))
+        assert send(mut p, values(["b"])) == .Ok([(0, [0], .Ok(100))])
+        assert one.requests()?.len() == 3
+        // After 5 minutes, the topic can have more partitions.
+        std.sim.Env.advance(std.time.millis(1000))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(1, 0, 201)]))
+        assert send(mut p, values(["c"])) == .Ok([(1, [0], .Ok(201))])
+        assert one.requests()?.len() == 2
+
+        // Nothing is sent if one topic does not exist.
+        one.answer(metadata_without_topic())
+        let both = [ProducerRecord.new("t", .None, .None, []), ProducerRecord.new("u", .None, .None, [])]
+        assert send(mut p, both) is .Err(_)
+        assert one.requests()?.len() == 1
+    }
+}
+
+test "open connects to one of the hosts" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        assert producer_error([]) == .Some(.InvalidInput)
+        assert producer_error(["localhost"]) == .Some(.InvalidInput)
+        assert producer_error(["unknown.test:9092"]) == .Some(.HostNotFound)
+        // Nobody answers the handshake.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.DnsTable.set("silent.test", ["127.0.0.1"])
+        let port = std.sys.Net.local_port(listener)?
+        assert producer_error(["unknown.test:9092", "silent.test:${port}"]) == .Some(.TimedOut)
+    }
+}
+
+priv fn producer_error(move hosts: Vec<str>) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let p = Producer.open(ProducerConfig { hosts: move hosts })?
+        p.close()
+        .None
+    } catch { e => .Some(e) }
+}

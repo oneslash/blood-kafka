@@ -23,6 +23,17 @@ pub fn BatchBuilder.push(
     value: Option<[u8]>,
     headers: [Header],
 ) fails { Error } {
+    b.push_encoded(timestamp, key, value, encode_headers(headers))?
+}
+
+/// Same as `push`, with headers from `encode_headers`.
+fn BatchBuilder.push_encoded(
+    mut b: BatchBuilder,
+    timestamp: i64,
+    key: Option<[u8]>,
+    value: Option<[u8]>,
+    headers: [u8],
+) fails { Error } {
     if timestamp < 0 { fail .InvalidInput }
     if b.count == 0 { b.base_timestamp = timestamp }
     b.max_timestamp = std.num.max(b.max_timestamp, timestamp)
@@ -33,11 +44,7 @@ pub fn BatchBuilder.push(
     write_varint(mut body, b.count.to_i64())
     write_record_bytes(mut body, key)
     write_record_bytes(mut body, value)
-    write_varint(mut body, headers.len().to_i64())
-    for h in headers {
-        write_record_bytes(mut body, .Some(h.key))
-        write_record_bytes(mut body, h.value)
-    }
+    body.push_bytes(headers)
     write_varint(mut b.records, body.len().to_i64())
     b.records.push_bytes(body.view_of())
     b.count += 1
@@ -71,6 +78,17 @@ pub fn BatchBuilder.finish(move b: BatchBuilder, compression: Compression) -> Ve
 priv const BATCH_LENGTH_AT: u64 = 8
 priv const CRC_AT: u64 = 17
 priv const CRC_END: u64 = 21
+
+/// The headers of one record, with their number.
+priv fn encode_headers(headers: [Header]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_varint(mut w, headers.len().to_i64())
+    for h in headers {
+        write_record_bytes(mut w, .Some(h.key))
+        write_record_bytes(mut w, h.value)
+    }
+    w.into_vec()
+}
 
 /// Bytes with a signed varint length. The length -1 is null.
 priv fn write_record_bytes(mut w: std.bytes.Bytes, bytes: Option<[u8]>) {
