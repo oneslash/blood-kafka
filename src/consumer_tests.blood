@@ -932,10 +932,21 @@ test "wrong input" {
 
         assert open_error(["localhost:9092"], []) == .Some(.InvalidInput)
         assert open_error([], ["t"]) == .Some(.InvalidInput)
-        for host in ["localhost", "localhost:", ":9092", "localhost:0", "localhost:65536", "localhost:x"] {
+        for host in ["localhost", "localhost:", ":9092", "[]:9092", "localhost:0", "localhost:65536", "localhost:x"] {
             assert open_error([host.clone()], ["t"]) == .Some(.InvalidInput)
         }
         assert open_error(["unknown.test:9092"], ["t"]) == .Some(.HostNotFound)
+    }
+}
+
+test "a host is a name, an IPv4 address or an IPv6 address" {
+    for (text, host, port) in [
+        ("localhost:9092", "localhost", 9092u16),
+        ("127.0.0.1:1", "127.0.0.1", 1),
+        ("[::1]:65535", "::1", 65_535),
+        ("[2001:db8::1]:9092", "2001:db8::1", 9092),
+    ] {
+        assert parse_host(text)? == Address { host: host.clone(), port }
     }
 }
 

@@ -31,7 +31,8 @@ pub struct ConsumerTopic {
 }
 
 pub struct ConsumerConfig {
-    /// Some brokers of the cluster, for example "localhost:9092". The consumer finds the others.
+    /// Some brokers of the cluster, for example "localhost:9092" or "[::1]:9092". The consumer finds
+    /// the others.
     pub hosts: Vec<str>,
     /// Use each topic one time, and each partition one time in a topic.
     pub topics: Vec<ConsumerTopic>,
