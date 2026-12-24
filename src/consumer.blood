@@ -9,6 +9,8 @@ priv const NOT_COORDINATOR: i16 = 16
 /// Kafka also uses -1 if a group has no saved offset.
 priv const NO_OFFSET: i64 = -1
 priv const COORDINATOR_RETRY_MS: i64 = 100
+/// Kafka deletes a saved offset some time after its last save. The default is 7 days.
+priv const SAVE_ALL_MS: u64 = 3_600_000
 
 /// Where to start if the group has no saved offset, or if Kafka does not have the offset any more.
 @derive(Copy, Eq, Show)
@@ -75,7 +77,8 @@ priv struct Position {
     no_leader: Error = .Broker(LEADER_NOT_AVAILABLE),
     /// The next offset to read, or `NO_OFFSET`.
     offset: i64,
-    /// The offset that Kafka has for the group, or `NO_OFFSET`.
+    /// The offset that Kafka has for the group. `NO_OFFSET` if there is none, or if `commit` must
+    /// save it again.
     saved: i64,
 }
 
@@ -94,6 +97,8 @@ pub linear struct Consumer {
     priv order: Vec<u64>,
     /// The broker that keeps the offsets of the group.
     priv coordinator: Option<Address>,
+    /// When to save all offsets again.
+    priv save_all_at: u64,
     /// The last fetch returned data.
     priv busy: bool,
     /// The next error of `poll`.
@@ -121,6 +126,8 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
         positions: [],
         order: [],
         coordinator: .None,
+        // The offsets from `load_saved_offsets` can be old.
+        save_all_at: 0,
         busy: false,
         problem: .None,
         retry: false,
@@ -137,6 +144,7 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
 /// Does not save the position. Call `commit` before it.
 pub fn Consumer.close(move c: Consumer) needs { std.sys.Net, std.sys.Poll } {
     let Consumer {
+        save_all_at: _,
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
         retry: _, valid_until: _,
     } = move c
@@ -175,6 +183,9 @@ pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
 
 /// Saves the position of all partitions, so call it after you used all records from `poll`.
 ///
+/// Call it also if there are no new records. Kafka deletes a saved offset after some time, by default
+/// after 7 days, so `commit` saves all of them again every hour.
+///
 /// Fails with `InvalidInput` if the consumer has no group. It waits for the group for at most
 /// `connection.timeout_ms`. After an error, you can call it again.
 pub fn Consumer.commit(mut c: Consumer)
@@ -182,6 +193,10 @@ pub fn Consumer.commit(mut c: Consumer)
     fails { Error }
 {
     let .Some(group) = c.group.clone() else { fail .InvalidInput }
+    if std.sys.Clock.now() >= c.save_all_at {
+        for p in mut c.positions { p.saved = NO_OFFSET }
+        c.save_all_at = deadline_after(SAVE_ALL_MS)
+    }
     let deadline = deadline_after(c.cluster.config.timeout_ms.to_u64())
     while true {
         let done: Result<(), Error> = try { .Ok(c.commit_once(group)?) } catch { e => .Err(e) }
