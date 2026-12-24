@@ -159,7 +159,7 @@ priv fn answer_is_late()
 /// Broker 2 still has open connections, but it does not read or answer.
 priv fn broker_freezes(mut c: kafka.Connection)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
-    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
     // Broker 1 has only partition 0.
     create_topics("1,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2", "freezes")?
@@ -171,12 +171,25 @@ priv fn broker_freezes(mut c: kafka.Connection)
     // The buffers of the network cannot take all of this.
     let records: Vec<kafka.ProducerRecord> = []
     for _ in 0..25u64 { records.push(kafka.ProducerRecord.new("freezes", .None, .Some(Vec.filled<u8>(900_000, 1)), [])) }
+    let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:19092"],
+        topics: [kafka.ConsumerTopic { name: "freezes", partitions: [1, 0] }],
+        start: .Latest,
+        connection: kafka.Config { timeout_ms: 4000 },
+    })?
+    defer consumer.close()
     // Broker 2 closes a connection after 2 seconds without a request, so do nothing slow after this.
+    assert consumer.poll()?.is_empty()
     assert send_numbers(mut p, "freezes", 1, 25)?.len() == 25
     let _ = docker(["compose", "pause", "kafka2"])?
+    // The limit is 4 seconds, and a test machine can be slow. `poll` is first, because soon the metadata
+    // does not have broker 2 any more.
+    let before = std.sys.Clock.now()
+    let found = consumer.poll()?
+    assert std.sys.Clock.now() - before < 8 * SECOND
+    assert !found.is_empty() && found[0].partition == 0
     let before = std.sys.Clock.now()
     let results = p.send(records)?
-    // The limit is 4 seconds, and a test machine can be slow.
     assert std.sys.Clock.now() - before < 8 * SECOND
     assert results.len() == 25
     for r in results { assert r.offset is .Ok(_) == (r.partition == 0) }

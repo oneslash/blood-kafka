@@ -1,11 +1,15 @@
-/// ListOffsets v6, FindCoordinator v4, OffsetFetch v8 and OffsetCommit v8. We use one version of
-/// each, because all brokers that this client supports have it.
+/// ListOffsets v6, FindCoordinator v4, OffsetFetch v8 and OffsetCommit v8 to v10. All brokers that this
+/// client supports have the first version of each. OffsetCommit v10 has topic IDs, so Kafka refuses an
+/// offset for a topic that was deleted and created again.
 namespace kafka
 
 priv const LIST_OFFSETS: i16 = 2
 priv const OFFSET_COMMIT: i16 = 8
 priv const OFFSET_FETCH: i16 = 9
 priv const FIND_COORDINATOR: i16 = 10
+
+/// OffsetCommit uses topic IDs from this version.
+priv const COMMIT_WITH_ID_VERSION: i16 = 10
 
 /// The address of a broker.
 @derive(Eq, Show)
@@ -15,14 +19,14 @@ priv struct Address {
 }
 
 priv struct PartitionOffset {
-    topic: str,
+    topic: Topic,
     partition: i32,
     offset: i64,
 }
 
 /// The answer for one partition.
 priv struct OffsetResult {
-    topic: str,
+    topic: TopicKey,
     partition: i32,
     error_code: i16,
     /// -1 if there is no offset, or if the API does not send one.
@@ -33,7 +37,7 @@ priv struct OffsetResult {
 priv fn write_list_offsets(mut w: std.bytes.Bytes, partitions: [PartitionOffset]) {
     write_i32(mut w, -1) // replica ID: a client
     w.push_byte(0) // isolation level: read uncommitted
-    write_topics(mut w, partitions, { mut w, p =>
+    write_topics(mut w, false, partitions, { mut w, p =>
         write_i32(mut w, p.partition)
         write_i32(mut w, -1) // current leader epoch
         write_i64(mut w, p.offset)
@@ -45,7 +49,7 @@ priv fn write_list_offsets(mut w: std.bytes.Bytes, partitions: [PartitionOffset]
 priv fn decode_list_offsets(frame: [u8]) -> Vec<OffsetResult> fails { Error } {
     let r = std.bytes.Reader.new(frame)
     skip_header(mut r)?
-    let results = read_topics(LIST_OFFSETS, frame, mut r)?
+    let results = read_topics(LIST_OFFSETS, false, frame, mut r)?
     skip_tags(mut r)?
     if !r.is_empty() { fail .Malformed }
     results
@@ -79,7 +83,7 @@ priv fn decode_find_coordinator(frame: [u8]) -> Address fails { Error } {
 priv fn write_offset_fetch(mut w: std.bytes.Bytes, group: str, partitions: [PartitionOffset]) {
     write_len(mut w, 1)
     write_bytes(mut w, group)
-    write_topics(mut w, partitions, { mut w, p =>
+    write_topics(mut w, false, partitions, { mut w, p =>
         write_i32(mut w, p.partition)
     })
     write_no_tags(mut w)
@@ -92,7 +96,7 @@ priv fn decode_offset_fetch(frame: [u8]) -> Vec<OffsetResult> fails { Error } {
     skip_header(mut r)?
     if read_len(mut r)? != 1 { fail .Malformed }
     skip_nullable(mut r)? // the group
-    let results = read_topics(OFFSET_FETCH, frame, mut r)?
+    let results = read_topics(OFFSET_FETCH, false, frame, mut r)?
     let error_code = read_i16(mut r)?
     skip_tags(mut r)?
     skip_tags(mut r)?
@@ -101,12 +105,12 @@ priv fn decode_offset_fetch(frame: [u8]) -> Vec<OffsetResult> fails { Error } {
     results
 }
 
-priv fn write_offset_commit(mut w: std.bytes.Bytes, group: str, partitions: [PartitionOffset]) {
+priv fn write_offset_commit(mut w: std.bytes.Bytes, version: i16, group: str, partitions: [PartitionOffset]) {
     write_bytes(mut w, group)
     write_i32(mut w, -1) // generation: we are not a member of the group
     write_bytes(mut w, "") // member ID
     write_null(mut w) // group instance ID
-    write_topics(mut w, partitions, { mut w, p =>
+    write_topics(mut w, version >= COMMIT_WITH_ID_VERSION, partitions, { mut w, p =>
         write_i32(mut w, p.partition)
         write_i64(mut w, p.offset)
         write_i32(mut w, -1) // leader epoch
@@ -116,10 +120,10 @@ priv fn write_offset_commit(mut w: std.bytes.Bytes, group: str, partitions: [Par
     write_no_tags(mut w)
 }
 
-priv fn decode_offset_commit(frame: [u8]) -> Vec<OffsetResult> fails { Error } {
+priv fn decode_offset_commit(version: i16, frame: [u8]) -> Vec<OffsetResult> fails { Error } {
     let r = std.bytes.Reader.new(frame)
     skip_header(mut r)?
-    let results = read_topics(OFFSET_COMMIT, frame, mut r)?
+    let results = read_topics(OFFSET_COMMIT, version >= COMMIT_WITH_ID_VERSION, frame, mut r)?
     skip_tags(mut r)?
     if !r.is_empty() { fail .Malformed }
     results
@@ -137,9 +141,10 @@ priv fn skip_header(mut r: std.bytes.Reader) fails { Error } {
     let _throttle_time_ms = read_i32(mut r)?
 }
 
-/// An array of topics. `write` writes one partition.
+/// An array of topics, with their IDs or their names. `write` writes one partition.
 priv fn write_topics(
     mut w: std.bytes.Bytes,
+    with_id: bool,
     partitions: [PartitionOffset],
     write: (mut std.bytes.Bytes, PartitionOffset) -> (),
 ) {
@@ -153,7 +158,8 @@ priv fn write_topics(
     }
     write_len(mut w, topics.len())
     for t in topics {
-        write_bytes(mut w, partitions[t[0]].topic)
+        let topic = partitions[t[0]].topic
+        if with_id { w.push_bytes(topic.id) } else { write_bytes(mut w, topic.name) }
         write_len(mut w, t.len())
         for i in t { write(mut w, partitions[i]) }
         write_no_tags(mut w)
@@ -161,10 +167,10 @@ priv fn write_topics(
 }
 
 /// An array of topics in the response of this API.
-priv fn read_topics(api_key: i16, frame: [u8], mut r: std.bytes.Reader) -> Vec<OffsetResult> fails { Error } {
+priv fn read_topics(api_key: i16, with_id: bool, frame: [u8], mut r: std.bytes.Reader) -> Vec<OffsetResult> fails { Error } {
     let results: Vec<OffsetResult> = []
     for _ in 0..read_len(mut r)? {
-        let topic = read_string(frame, mut r)?
+        let topic: TopicKey = if with_id { .Id(read_topic_id(mut r)?) } else { .Name(read_string(frame, mut r)?) }
         for _ in 0..read_len(mut r)? {
             let partition = read_i32(mut r)?
             let (error_code, offset) = read_partition(api_key, mut r)?

@@ -12,9 +12,9 @@ const NO_LIMIT: u64 = std.u64.MAX
 
 pub struct Config {
     pub client_id: str = "blood-kafka",
-    /// For a `Producer`, the time limit of one `open` or `send`. For a `Connection` and a `Consumer`,
-    /// the time limit to open the TCP connection, for the TLS handshake, and for each request. The DNS
-    /// lookup has no time limit.
+    /// For a `Producer` and a `Consumer`, the time limit of one call. For a `Connection`, the time limit
+    /// to open the TCP connection, for the TLS handshake, and for each request. The DNS lookup has no
+    /// time limit.
     pub timeout_ms: u32 = 30_000,
     /// `.None` means no encryption.
     pub tls: Option<Tls> = .None,
@@ -210,10 +210,10 @@ fn Connection.offset_commit(mut c: Connection, group: str, partitions: [Partitio
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let version = common_version(c.apis, OFFSET_COMMIT, 8, 8)?
+    let version = common_version(c.apis, OFFSET_COMMIT, 8, 10)?
     let w = c.request(OFFSET_COMMIT, version)
-    write_offset_commit(mut w, group, partitions)
-    decode_offset_commit(c.round_trip(move w, 0)?)?
+    write_offset_commit(mut w, version, group, partitions)
+    decode_offset_commit(version, c.round_trip(move w, 0)?)?
 }
 
 /// Takes a connected socket and closes it if this fails.

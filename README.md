@@ -120,9 +120,13 @@ pub fn main()
 - Call `commit` also if there are no new records. Kafka deletes a saved offset after some time, by
   default after 7 days, and `commit` prevents this.
 - An error of `poll` does not lose records. You can wait a short time and call it again.
+- `open` and `commit` end after at most `connection.timeout_ms`, by default 30 seconds. `poll` can also
+  wait `limits.max_wait_ms` for new records, by default 0.5 seconds. Only a DNS lookup can take longer.
 - `ConsumerTopic { name: "events", partitions: [0, 1] }` reads only these partitions. Without
   `partitions`, the consumer reads all of them. It finds new partitions after at most 5 minutes, and
   reads them from their first record, also with `.Latest`.
+- If one batch needs more than 64 MiB after decompression, `poll` fails with `TooLarge`. Then use a
+  higher `max_records_bytes`.
 
 ## TLS and login
 

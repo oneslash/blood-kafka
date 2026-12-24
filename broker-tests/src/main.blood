@@ -54,7 +54,7 @@ pub fn broker_tests.main()
     answer_is_late()?
     passed("the answer is late, and Kafka does not store the same record two times")
     broker_freezes(mut c)?
-    passed("a broker freezes, and send still ends in time and stores the records of the other broker")
+    passed("a broker freezes, and the producer and the consumer still use the other broker in time")
     rolling_restart()?
     passed("both brokers restart, no send fails, and Kafka has each record one time")
 
