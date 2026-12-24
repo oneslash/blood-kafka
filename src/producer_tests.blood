@@ -63,7 +63,11 @@ priv fn sets_in(request: (i16, Vec<u8>), acks: i16, topic_id: [u8; 16]) -> Vec<(
     assert api_key == PRODUCE
     let r = std.bytes.Reader.new(body)
     skip_tags(mut r)? // no transactional ID
-    assert read_i16(mut r)? == acks && read_i32(mut r)? == 1000 && read_len(mut r)? == 1
+    assert read_i16(mut r)? == acks
+    // The broker gets the time that is left.
+    let wait_ms = read_i32(mut r)?
+    assert wait_ms > 0 && wait_ms <= 1000
+    assert read_len(mut r)? == 1
     assert read_topic_id(mut r)? == topic_id
     let all: Vec<(i32, Vec<u8>)> = []
     for _ in 0..read_len(mut r)? {
@@ -349,14 +353,122 @@ test "send stops at its time limit" {
         defer p.close()
         let one = fake_broker(mut p.cluster, 1)?
         defer one.close()
-        // One time for each 0.1 seconds.
-        for _ in 0..10 { one.answer(metadata_with(TOPIC_ID, [-1, -1])) }
+        // One time for each 0.1 seconds. After 0.9 seconds, there is no time for another try.
+        for _ in 0..9 { one.answer(metadata_with(TOPIC_ID, [-1, -1])) }
         let before = std.sys.Clock.now()
         assert send(mut p, values(["a"])) == .Ok([(1, [0], .Err(.Broker(LEADER_NOT_AVAILABLE)))])
-        assert (std.sys.Clock.now() - before) / 1_000_000 == 1000
-        assert one.requests()?.len() == 10
+        assert ms_since(before) == 900
+        assert one.requests()?.len() == 9
     }
 }
+
+test "all steps of one call have one time limit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        let before = std.sys.Clock.now()
+        assert producer_error(["broker-1:9092", "broker-2:9092", "broker-3:9092"]) == .Some(.TimedOut)
+        assert ms_since(before) == 30_000
+
+        // Two leaders do not accept a connection. Then nobody answers the request for metadata.
+        let p = producer([1, 2])
+        defer p.close()
+        let before = std.sys.Clock.now()
+        assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Err(.TimedOut)), (1, [1], .Err(.TimedOut))])
+        assert ms_since(before) == 1000
+        let before = std.sys.Clock.now()
+        assert send(mut p, values(["a"])) == .Err(.TimedOut)
+        assert ms_since(before) == 1000
+
+        // The leader does not answer the request.
+        let q = producer([1, 2])
+        defer q.close()
+        let one = fake_broker(mut q.cluster, 1)?
+        defer one.close()
+        let before = std.sys.Clock.now()
+        assert send(mut q, values(["a"])) == .Ok([(0, [0], .Err(.TimedOut))])
+        assert ms_since(before) == 1000
+    }
+}
+
+test "open: a silent broker leaves time for the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        // This broker accepts the connection, but does not answer the handshake.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.DnsTable.set("localhost", ["127.0.0.1"])
+        for silent in ["broker-1:9092", "localhost:${std.sys.Net.local_port(listener)?}"] {
+            let before = std.sys.Clock.now()
+            // Nobody listens on port 1.
+            assert producer_error([silent.clone(), "localhost:1"]) is .Some(.Io(_))
+            assert ms_since(before) == 15_000
+        }
+    }
+}
+
+test "send: a silent broker leaves time for the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        let p = producer([1, 2])
+        defer p.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        two.answer(produced(TOPIC_ID, [(1, 0, 200)]))
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+        let before = std.sys.Clock.now()
+        assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Ok(100)), (1, [1], .Ok(200))])
+        // A third of the time for broker 1, and the time between two tries.
+        assert ms_since(before) == 433
+
+        // Broker 1 does not answer the request for metadata, and then it does not accept a connection.
+        let q = producer([1, 1])
+        defer q.close()
+        q.topics[0].valid_until = 0
+        let one = fake_broker(mut q.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut q.cluster, 2)?
+        defer two.close()
+        for _ in 0..4 { two.answer(metadata_with(TOPIC_ID, [1, 1])) }
+        let before = std.sys.Clock.now()
+        assert send(mut q, values(["a"])) == .Ok([(0, [0], .Err(.TimedOut))])
+        assert ms_since(before) <= 1000
+
+        // In a large cluster, each step still has enough time.
+        let now = std.sys.Clock.now()
+        for (count, want) in [(1u64, 900u64), (2, 450), (3, 300), (100, 300)] { assert share(now + 900, count) == now + want }
+        assert share(now - 1, 1) == now - 1
+    }
+}
+
+test "each broker has all the time for its answer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 900_000_000 })
+        one.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        two.answer(produced(TOPIC_ID, [(1, 0, 200)]))
+        let before = std.sys.Clock.now()
+        assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Ok(100)), (1, [1], .Ok(200))])
+        assert ms_since(before) == 900
+    }
+}
+
+/// Nobody answers at the addresses of these brokers.
+priv fn silent_brokers() needs { std.sys.DnsTable, std.sim.NetCtrl } {
+    for n in 1..4u32 {
+        std.sys.DnsTable.set("broker-${n}", ["127.0.1.${n}"])
+        std.sim.NetCtrl.partition_both(std.sim.Endpoint.any(), std.sim.Endpoint.host(0x7f000100 + n))
+    }
+}
+
+/// Rounded, because shares of the time are not exact.
+priv fn ms_since(before: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - before + 500_000) / 1_000_000 }
 
 test "records without a key do not wait for a leader" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {

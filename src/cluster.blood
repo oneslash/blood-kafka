@@ -53,15 +53,25 @@ priv fn parse_host(s: str) -> Address fails { Error } {
     Address { host, port: port.to_u16() }
 }
 
+/// The end of the next step, if `count` steps have the time until `until`. A slow step leaves time for
+/// the others. In a large cluster, a small part is too short to connect, so the next step gets at least
+/// a third of the time.
+fn share(until: u64, count: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= until { return until }
+    now + (until - now) / std.num.min(count, 3)
+}
+
 /// Gets the metadata of these topics from any broker, and updates the brokers.
-fn Cluster.metadata(mut c: Cluster, names: [str]) -> Metadata
+fn Cluster.metadata(mut c: Cluster, names: [str], until: u64) -> Metadata
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let last: Error = .InvalidInput // no hosts
-    for a in c.addresses() {
+    let all = c.addresses()
+    for n in 0..all.len() {
         try {
-            let i = c.peer(a)?
+            let i = c.peer(all[n], share(until, all.len() - n))?
             let m = c.peers[i].conn.metadata(names)?
             let nodes: Vec<Node> = []
             for b in m.brokers { nodes.push(Node { id: b.node_id, address: address(b.host.clone(), b.port)? }) }
@@ -88,17 +98,21 @@ fn Cluster.check_peers(mut c: Cluster) needs { std.sys.Poll, std.sys.Clock } {
     for i in 0..count { c.peers[i].conn.check() }
 }
 
-/// The index of an open connection to this address. This can change the other indexes.
-fn Cluster.peer(mut c: Cluster, a: Address) -> u64
+/// The index of an open connection to this address. This can change the other indexes. To connect,
+/// and all requests on this connection until the next call, end at `until`.
+fn Cluster.peer(mut c: Cluster, a: Address, until: u64) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     if c.peers.find_index({ p => p.address == a }) is .Some(i) {
-        if c.peers[i].conn.usable { return i }
+        if c.peers[i].conn.usable {
+            c.peers[i].conn.until = until
+            return i
+        }
         let broken: Option<Peer> = try { .Some(c.peers.swap_remove(i)?) } catch { std.NotFound {} => .None }
         if move broken is .Some(p) { close_peer(move p) }
     }
-    let conn = Connection.connect(a.host, a.port, c.config)?
+    let conn = Connection.connect_until(a.host, a.port, c.config, until)?
     c.peers.push_linear(Peer { address: a.clone(), conn: move conn })
     c.peers.len() - 1
 }
@@ -109,32 +123,32 @@ priv fn close_peer(move p: Peer) needs { std.sys.Net, std.sys.Poll } {
 }
 
 /// Same as `peer`, for the broker with this `node_id`.
-fn Cluster.leader(mut c: Cluster, id: i32) -> u64
+fn Cluster.leader(mut c: Cluster, id: i32, until: u64) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let .Some(i) = c.nodes.find_index { n => n.id == id } else { fail .Broker(LEADER_NOT_AVAILABLE) }
     let a = c.nodes[i].address.clone()
-    c.peer(a)?
+    c.peer(a, until)?
 }
 
 /// Connects to these leaders. Returns the leaders with the index of their connection, and the leaders
-/// with a problem.
-fn Cluster.leaders(mut c: Cluster, ids: [i32]) -> (Vec<(i32, u64)>, Vec<(i32, Error)>)
+/// with a problem. Time is left for the requests to the others.
+fn Cluster.leaders(mut c: Cluster, ids: [i32], until: u64) -> (Vec<(i32, u64)>, Vec<(i32, Error)>)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let failed: Vec<(i32, Error)> = []
     // First open all connections. After this, the indexes do not change.
     let open: Vec<i32> = []
-    for id in ids {
+    for n in 0..ids.len() {
         try {
-            let _ = c.leader(id)?
-            open.push(id)
-        } catch { e => failed.push((id, e)) }
+            let _ = c.leader(ids[n], share(until, ids.len() - n + 1))?
+            open.push(ids[n])
+        } catch { e => failed.push((ids[n], e)) }
     }
     let peers: Vec<(i32, u64)> = []
     for id in open {
-        try { peers.push((id, c.leader(id)?)) } catch { e => failed.push((id, e)) }
+        try { peers.push((id, c.leader(id, until)?)) } catch { e => failed.push((id, e)) }
     }
     (move peers, move failed)
 }

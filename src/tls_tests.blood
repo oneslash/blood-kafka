@@ -183,7 +183,6 @@ test "a TLS connection ends" {
     let certs = provide { std.sys.SystemFs } { certificates()? }
     let cases: Vec<(str, Error)> = [
         ("no answer", .TimedOut),
-        ("an answer after the time limit", .TimedOut),
         ("a TLS goodbye", .Closed),
         ("half of a record", .Closed),
         ("a damaged record", .Tls(.BadRecordMac)),
@@ -205,7 +204,6 @@ test "a TLS connection ends" {
             }
             let answer = out.view_of().to_vec()
             if case == "no answer" { answer.clear() }
-            if case == "an answer after the time limit" { c.timeout_ms = 0 }
             if case == "half of a record" { answer.truncate(20) }
             if case == "a damaged record" { answer[10] ^= 1 }
             answer_with(server, answer)
@@ -224,6 +222,62 @@ test "a TLS connection ends" {
             if case == "a damaged record" { assert last is .Err(.Alert { code, at: _ }) && code == 20 }
             if case == "no answer" { assert last is .Ok(.NeedMore) }
         }
+    }
+}
+
+test "the TLS handshake ends at the limit of the call" {
+    let certs = provide { std.sys.SystemFs } { certificates()? }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        let before = std.sys.Clock.now()
+        let error: Option<Error> = try {
+            let c = open_connection(move client, "localhost", config(certs.trusted), before + 400_000_000)?
+            c.close()
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.TimedOut)
+        assert std.sys.Clock.now() - before == 400_000_000
+    }
+}
+
+test "after the time limit, only an answer that is there already is read" {
+    let certs = provide { std.sys.SystemFs } { certificates()? }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        let (broker, _) = accept_tls(server, certs)
+        defer broker.abort()
+        send_record(mut broker, server, response(0, APIS))
+        let c = open_connection(move client, "localhost", config(certs.trusted)) catch { e => impossible(std.text.show(e)) }
+        defer c.close()
+
+        // `Producer.send` reads this answer after it waited for another broker.
+        let limits = FetchLimits { max_wait_ms: 0 }
+        let first = c.send_fetch([], limits)?
+        // No error and no topics.
+        send_record(mut broker, server, response(1, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]))
+        std.sim.Env.advance(std.time.millis(1500))
+        assert c.receive_fetch(first)?.topics.is_empty()
+
+        // There is no time for this request, so it is not sent. The connection is still usable.
+        let _ = received(server)?
+        c.until = std.sys.Clock.now()
+        assert metadata_call_error(mut c) == .Some(.TimedOut)
+        assert received(server)?.is_empty()
+        c.until = NO_LIMIT
+
+        // A broker that sends without end.
+        let second = c.send_fetch([], limits)?
+        let long = response(2, Vec.filled<u8>(60_000, 0))
+        for i in 0..4u64 { send_record(mut broker, server, long[i * 15_002..(i + 1) * 15_002]) }
+        std.sim.Env.advance(std.time.millis(1500))
+        let error: Option<Error> = try {
+            let _ = c.receive_fetch(second)?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.TimedOut)
+        assert metadata_call_error(mut c) == .Some(.Closed)
     }
 }
 

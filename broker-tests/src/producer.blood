@@ -1,4 +1,5 @@
-/// The checks for `kafka.Producer`. The checks that need a broker to stop are in `consumer.blood`.
+/// The checks for `kafka.Producer`. The checks that stop a broker are in `consumer.blood` and in
+/// `restart.blood`.
 namespace broker_tests
 
 priv const MESSAGE_TOO_LARGE: i16 = 10
@@ -113,4 +114,37 @@ priv fn leader_moves(mut c: kafka.Connection)
         std.sys.Clock.sleep(std.time.millis(50))
     }
     assert send_numbers(mut p, "moves", 11, 20)?[0].offset == .Ok(10)
+}
+
+/// Broker 2 still has open connections, but it does not read or answer.
+priv fn broker_freezes(mut c: kafka.Connection)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    // Broker 1 has only partition 0.
+    create_topics("1,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2", "freezes")?
+    let p = kafka.Producer.open(kafka.ProducerConfig {
+        hosts: ["localhost:19092"],
+        connection: kafka.Config { timeout_ms: 4000 },
+    })?
+    defer p.close()
+    assert send_numbers(mut p, "freezes", 1, 25)?.len() == 25
+
+    // The buffers of the network cannot take all of this.
+    let records: Vec<kafka.ProducerRecord> = []
+    for _ in 0..25u64 { records.push(kafka.ProducerRecord.new("freezes", .None, .Some(Vec.filled<u8>(900_000, 1)), [])) }
+    let _ = docker(["compose", "pause", "kafka2"])?
+    let before = std.sys.Clock.now()
+    let results = p.send(records)?
+    // The limit is 4 seconds, and a test machine can be slow.
+    assert std.sys.Clock.now() - before < 8 * SECOND
+    assert results.len() == 25
+    for r in results { assert r.offset is .Ok(_) == (r.partition == 0) }
+
+    let _ = docker(["compose", "unpause", "kafka2"])?
+    let end = std.sys.Clock.now() + 20 * SECOND
+    while c.metadata(["freezes"])?.topics[0].partitions.find_index({ p => p.leader < 0 }) is .Some(_) {
+        assert std.sys.Clock.now() < end
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
 }

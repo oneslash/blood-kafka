@@ -339,7 +339,7 @@ priv fn Consumer.load_metadata(mut c: Consumer) -> Metadata
 {
     let names: Vec<str> = []
     for t in c.topics { names.push(t.name.clone()) }
-    c.cluster.metadata(names)?
+    c.cluster.metadata(names, NO_LIMIT)?
 }
 
 /// Updates the leaders and the topic IDs.
@@ -408,7 +408,7 @@ priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64)
             wanted.push(PartitionOffset { topic: p.topic.name.clone(), partition: p.partition, offset: time })
         }
     }
-    let i = c.cluster.leader(leader)?
+    let i = c.cluster.leader(leader, NO_LIMIT)?
     let results = c.cluster.peers[i].conn.list_offsets(wanted)?
     for r in checked(c.positions, wanted, move results)? {
         if r.error_code != 0 {
@@ -450,7 +450,7 @@ priv fn Consumer.poll_once(mut c: Consumer, mut records: Vec<PartitionRecords>)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     c.find_offsets()
-    let (peers, failed) = c.cluster.leaders(c.leaders(true))
+    let (peers, failed) = c.cluster.leaders(c.leaders(true), NO_LIMIT)
     for (_, e) in failed { c.report(e, .None) }
 
     let limits = c.limits
@@ -584,7 +584,7 @@ priv fn Consumer.coordinator_peer(mut c: Consumer, group: str) -> u64
 {
     if c.coordinator is .None { c.coordinator = .Some(c.find_coordinator(group)?) }
     let .Some(a) = c.coordinator.clone() else { fail .Broker(COORDINATOR_NOT_AVAILABLE) }
-    c.cluster.peer(a)?
+    c.cluster.peer(a, NO_LIMIT)?
 }
 
 priv fn Consumer.find_coordinator(mut c: Consumer, group: str) -> Address
@@ -594,7 +594,7 @@ priv fn Consumer.find_coordinator(mut c: Consumer, group: str) -> Address
     let last: Error = .Broker(COORDINATOR_NOT_AVAILABLE)
     for a in c.cluster.addresses() {
         try {
-            let i = c.cluster.peer(a)?
+            let i = c.cluster.peer(a, NO_LIMIT)?
             return c.cluster.peers[i].conn.find_coordinator(group)?
         } catch { e => last = e }
     }

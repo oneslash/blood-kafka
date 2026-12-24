@@ -5,7 +5,7 @@ priv const NOT_LEADER: i16 = 6
 priv const NOT_ENOUGH_REPLICAS: i16 = 19
 priv const UNKNOWN_TOPIC_ID: i16 = 100
 
-priv const SEND_AGAIN_MS: i64 = 100
+priv const SEND_AGAIN_MS: u64 = 100
 
 pub struct ProducerConfig {
     /// Some brokers of the cluster, for example "localhost:9092" or "[::1]:9092". The producer finds
@@ -83,17 +83,19 @@ pub linear struct Producer {
     priv topics: Vec<ProducerTopic>,
 }
 
-/// Connects to one of the hosts.
+/// Connects to one of the hosts, in at most `connection.timeout_ms`.
 pub fn Producer.open(move config: ProducerConfig) -> Producer
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let ProducerConfig { hosts, acks, compression, connection } = move config
     let p = Producer { acks, compression, cluster: Cluster.new(hosts, move connection)?, topics: [] }
+    let until = deadline_after(p.cluster.config.timeout_ms.to_u64())
     let last: Error = .InvalidInput // no hosts
-    for a in p.cluster.addresses() {
+    let all = p.cluster.addresses()
+    for n in 0..all.len() {
         try {
-            let _ = p.cluster.peer(a)?
+            let _ = p.cluster.peer(all[n], share(until, all.len() - n))?
             return p
         } catch { e => last = e }
     }
@@ -109,12 +111,14 @@ pub fn Producer.close(move p: Producer) needs { std.sys.Net, std.sys.Poll } {
 
 /// Sends the records and waits for the answers. Returns one result for each partition.
 ///
+/// It takes at most `connection.timeout_ms`, with all connections and all new tries. Only a DNS lookup
+/// can take longer.
+///
 /// It fails only if it did not send anything, for example if a topic does not exist.
 ///
 /// If Kafka surely does not have the records of a partition, for example because the leader moved, it
-/// tries again for at most `connection.timeout_ms`. It does not try again after any other error,
-/// because Kafka could then have the records two times. So after an error like `Closed` or
-/// `TimedOut`, you cannot know if Kafka has the records.
+/// tries again. It does not try again after any other error, because Kafka could then have the records
+/// two times. So after an error like `Closed` or `TimedOut`, you cannot know if Kafka has the records.
 ///
 /// All records of one partition go in one batch. Kafka does not accept a batch of more than about
 /// 1 MB after compression (error code 10), so send large records in more than one call. To send many
@@ -123,15 +127,15 @@ pub fn Producer.send(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResu
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    p.load_topics(records)?
+    let until = deadline_after(p.cluster.config.timeout_ms.to_u64())
+    p.load_topics(records, until)?
     let batches = p.batches(records)?
-    let deadline = deadline_after(p.cluster.config.timeout_ms.to_u64())
-    p.send_once(mut batches)
-    while batches.find_index({ b => !b.done }) is .Some(_) && std.sys.Clock.now() < deadline {
-        std.sys.Clock.sleep(std.time.millis(SEND_AGAIN_MS))
+    p.send_once(mut batches, until)
+    while batches.find_index({ b => !b.done }) is .Some(_) && deadline_after(SEND_AGAIN_MS) < until {
+        std.sys.Clock.sleep(std.time.millis(SEND_AGAIN_MS.to_i64()))
         // If no broker answers, the next try uses the old leaders.
-        p.refresh(mut batches) ?? ()
-        p.send_once(mut batches)
+        p.refresh(mut batches, until) ?? ()
+        p.send_once(mut batches, until)
     }
     let results: Vec<SendResult> = []
     for b in batches {
@@ -148,7 +152,7 @@ pub fn Producer.send(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResu
 }
 
 /// Gets the metadata of the topics that are new or too old.
-priv fn Producer.load_topics(mut p: Producer, records: [ProducerRecord])
+priv fn Producer.load_topics(mut p: Producer, records: [ProducerRecord], until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
@@ -161,7 +165,7 @@ priv fn Producer.load_topics(mut p: Producer, records: [ProducerRecord])
     }
     if names.is_empty() { return }
     p.cluster.check_peers()
-    let m = p.cluster.metadata(names)?
+    let m = p.cluster.metadata(names, until)?
     for name in names { p.use_metadata(topic_metadata(m, name)?) }
 }
 
@@ -264,13 +268,13 @@ priv fn murmur2(data: [u8]) -> u32 {
 }
 
 /// Gets new metadata for the batches that are not done.
-priv fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>)
+priv fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let names: Vec<str> = []
     for b in batches { if !b.done && !names.contains(b.topic.name) { names.push(b.topic.name.clone()) } }
-    let m = p.cluster.metadata(names)?
+    let m = p.cluster.metadata(names, until)?
     for i in 0..batches.len() {
         if batches[i].done { continue }
         try {
@@ -298,23 +302,27 @@ priv fn Batch.not_stored(mut b: Batch, e: Error) {
 }
 
 /// Sends the batches that are not done, with one request to each leader.
-priv fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>)
+priv fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let ids: Vec<i32> = []
     for b in batches { if !b.done && !ids.contains(b.leader) { ids.push(b.leader) } }
     // A request on a connection that is closed has no clear result.
     p.cluster.check_peers()
-    let (peers, failed) = p.cluster.leaders(ids)
+    let (peers, failed) = p.cluster.leaders(ids, until)
     for (id, e) in failed { for n in waiting_for(batches, id) { batches[n].not_stored(e) } }
 
     // All brokers work at the same time.
     let sent: Vec<(Vec<u64>, u64, Sent)> = []
-    for (id, i) in peers {
+    for n in 0..peers.len() {
+        let (id, i) = peers[n]
         let mine = waiting_for(batches, id)
+        // A broker that does not read its request leaves time for the others.
+        p.cluster.peers[i].conn.until = share(until, peers.len() - n)
         try {
-            let s = p.cluster.peers[i].conn.send_produce(p.acks, requests(batches, mine))?
-            sent.push((move mine, i, s))
+            let s = p.cluster.peers[i].conn.send_produce(p.acks, requests(batches, mine), ms_until(until))?
+            // For the answer, each broker has all the time.
+            sent.push((move mine, i, Sent { id: s.id, deadline: until }))
         } catch { e => for n in waiting_for(batches, id) { batches[n].not_stored(e) } }
     }
     for (mine, i, s) in sent {
@@ -323,6 +331,12 @@ priv fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>)
             for n in mine { batches[n].use_answer(r) }
         } catch { e => for n in mine { batches[n].finish(.Err(e)) } } // Kafka can have the records.
     }
+}
+
+/// `until` is not more than `timeout_ms` away.
+priv fn ms_until(until: u64) -> u32 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= until { 0 } else { ((until - now) / 1_000_000).to_u32() }
 }
 
 /// The indexes of the batches for this leader that are not done.
