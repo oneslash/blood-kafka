@@ -85,12 +85,31 @@ pub fn Connection.produce(mut c: Connection, acks: Acks, topics: [ProduceTopicRe
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
+    let sent = c.send_produce(acks, topics)?
+    c.receive_produce(sent)?
+}
+
+/// The first half of `produce`. Call `receive_produce` before any other request.
+///
+/// If this fails, the broker does not have the full request, so Kafka does not have the records.
+fn Connection.send_produce(mut c: Connection, acks: Acks, topics: [ProduceTopicRequest]) -> Sent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
     let version = common_version(c.apis, PRODUCE, 9, 13)?
     let w = c.request(PRODUCE, version)
     let timeout_ms = c.timeout_ms
     write_produce(mut w, version, acks, timeout_ms, topics)
     // The broker can use `timeout_ms` to wait for the replicas.
-    ProduceResponse.decode(version, c.round_trip(move w, timeout_ms)?)?
+    c.send_request(move w, timeout_ms)?
+}
+
+fn Connection.receive_produce(mut c: Connection, sent: Sent) -> ProduceResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, PRODUCE, 9, 13)?
+    ProduceResponse.decode(version, c.receive_response(sent)?)?
 }
 
 /// Reads record batches. This broker must be the leader of all the partitions.
@@ -320,6 +339,17 @@ fn Connection.send_raw(mut c: Connection, data: std.bytes.Bytes, deadline: u64)
         if n == 0 { c.wait(.Writable, deadline)? }
         sent += n
     }
+}
+
+/// Finds out if the broker closed the connection while we did not use it. Then it is not usable.
+fn Connection.check(mut c: Connection) needs { std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = []
+    let polled: Result<u64, std.sys.IoError> = try {
+        std.sys.Poll.modify_fd(mut c.poll, c.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable))?
+        .Ok(std.sys.Poll.wait(mut c.poll, mut events, .Some(0))?)
+    } catch { e => .Err(e) }
+    if polled is .Err(_) { c.usable = false }
+    for e in events { if e.hangup || e.error { c.usable = false } }
 }
 
 /// Reads exactly `size` bytes.

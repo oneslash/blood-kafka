@@ -1,0 +1,116 @@
+/// The checks for `kafka.Producer`. The checks that need a broker to stop are in `consumer.blood`.
+namespace broker_tests
+
+priv const MESSAGE_TOO_LARGE: i16 = 10
+
+priv fn test_producer(mut c: kafka.Connection)
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio,
+    }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    same_partitions_as_java()?
+    passed("our keys and the Java keys select the same partitions")
+    batch_too_large()?
+    passed("Kafka refuses one batch, and stores the others")
+    leader_moves(mut c)?
+    passed("a leader moves, and the producer sends the records again")
+}
+
+priv fn open_producer() -> kafka.Producer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    kafka.Producer.open(kafka.ProducerConfig { hosts: ["localhost:19093", "localhost:19092"] })?
+}
+
+/// Sends the numbers `from` to `to` without a key.
+priv fn send_numbers(mut p: kafka.Producer, topic: str, from: u64, to: u64) -> Vec<kafka.SendResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let records: Vec<kafka.ProducerRecord> = []
+    for n in from..=to { records.push(kafka.ProducerRecord.new(topic, .None, .Some("${n}"), [])) }
+    let results = p.send(records)?
+    for r in results { assert r.offset is .Ok(_) }
+    results
+}
+
+/// Topic "keys" has 6 partitions on 2 brokers. Java writes the keys 1 to 1000, and then we do it.
+priv fn same_partitions_as_java()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    java_writes("keys", 1, 1000)?
+    let records: Vec<kafka.ProducerRecord> = []
+    for n in 1..=1000u64 {
+        records.push(kafka.ProducerRecord.new("keys", .Some("${n}"), .Some("ours"), [kafka.Header { key: "h", value: .None }]))
+    }
+    let p = open_producer()?
+    defer p.close()
+    let results = p.send(records)?
+    assert results.len() == 6
+
+    let c = open("keys", "keys", .Earliest, kafka.FetchLimits {})?
+    defer c.close()
+    let java = Vec.filled<i32>(1001, -1)
+    let ours: Vec<(str, i32, i64)> = []
+    while ours.len() < 1000 {
+        for found in c.poll()? {
+            for i in 0..found.records.len() {
+                let r = found.records.record(i)
+                let key = text(r.key)
+                if text(r.value) == "ours" {
+                    assert r.header_count == 1
+                    ours.push((key.clone(), found.partition, r.offset))
+                } else {
+                    java[std.text.parse_u64(key) ?? 0] = found.partition
+                }
+            }
+        }
+    }
+    let count: u64 = 0
+    for r in results {
+        let .Ok(first) = r.offset else { fail kafka.Error.Malformed }
+        for i in 0..r.records.len() {
+            let n = r.records[i] + 1
+            assert java[n] == r.partition
+            assert ours.contains(("${n}", r.partition, first + i.to_i64()))
+            count += 1
+        }
+    }
+    assert count == 1000
+}
+
+/// The limit of Kafka is about 1 MB for each batch.
+priv fn batch_too_large()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let p = open_producer()?
+    defer p.close()
+    let large = kafka.ProducerRecord.new("sizes", .None, .Some(Vec.filled<u8>(1_100_000, 1)), [])
+    let results = p.send([large, kafka.ProducerRecord.new("sizes", .None, .Some("small"), [])])?
+    assert results.len() == 2
+    assert results[0].offset == .Err(.Broker(MESSAGE_TOO_LARGE)) && results[1].offset == .Ok(0)
+}
+
+/// Kafka moves a partition from broker 1 to broker 2 while the producer is open.
+priv fn leader_moves(mut c: kafka.Connection)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let p = open_producer()?
+    defer p.close()
+    assert send_numbers(mut p, "moves", 1, 10)?[0].offset == .Ok(0)
+
+    let plan = "{\"version\":1,\"partitions\":[{\"topic\":\"moves\",\"partition\":0,\"replicas\":[2]}]}"
+    let tool = "${TOOLS}/kafka-reassign-partitions.sh ${SERVER} --reassignment-json-file /tmp/plan --execute"
+    let _ = in_container("echo '${plan}' > /tmp/plan && ${tool}")?
+    let end = std.sys.Clock.now() + 20 * SECOND
+    while c.metadata(["moves"])?.topics[0].partitions[0].leader != 2 {
+        assert std.sys.Clock.now() < end
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    assert send_numbers(mut p, "moves", 11, 20)?[0].offset == .Ok(10)
+}

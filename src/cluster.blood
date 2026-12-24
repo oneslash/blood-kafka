@@ -1,0 +1,149 @@
+/// What a consumer and a producer know about the brokers.
+namespace kafka
+
+priv const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3
+priv const LEADER_NOT_AVAILABLE: i16 = 5
+
+/// A broker of the cluster.
+priv struct Node {
+    id: i32,
+    address: Address,
+}
+
+priv linear struct Peer {
+    address: Address,
+    conn: Connection,
+}
+
+/// The brokers of a cluster, with open connections to some of them. Close it with `close`.
+linear struct Cluster {
+    config: Config,
+    /// From the caller. The metadata has the others.
+    hosts: Vec<Address>,
+    nodes: Vec<Node>,
+    /// At most one connection for each address.
+    peers: Vec<Peer>,
+}
+
+/// Does not connect. `hosts` are for example "localhost:9092".
+fn Cluster.new(hosts: [str], move config: Config) -> Cluster fails { Error } {
+    let all: Vec<Address> = []
+    for h in hosts { all.push(parse_host(h)?) }
+    Cluster { config: move config, hosts: move all, nodes: [], peers: Vec.new_linear() }
+}
+
+fn Cluster.close(move c: Cluster) needs { std.sys.Net, std.sys.Poll } {
+    let Cluster { peers, config: _, hosts: _, nodes: _ } = move c
+    Vec.drain_with(move peers) { move p => close_peer(move p) }
+}
+
+/// "host:port"
+priv fn parse_host(s: str) -> Address fails { Error } {
+    let pair = std.text.rsplit_once(s, ":") catch { std.NotFound {} => fail Error.InvalidInput }
+    let port = std.text.parse_u64(pair.after) catch { _ => fail Error.InvalidInput }
+    if pair.before.is_empty() || port < 1 || port > 65_535 { fail .InvalidInput }
+    Address { host: pair.before.clone(), port: port.to_u16() }
+}
+
+/// Gets the metadata of these topics from any broker, and updates the brokers.
+fn Cluster.metadata(mut c: Cluster, names: [str]) -> Metadata
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let last: Error = .InvalidInput // no hosts
+    for a in c.addresses() {
+        try {
+            let i = c.peer(a)?
+            let m = c.peers[i].conn.metadata(names)?
+            let nodes: Vec<Node> = []
+            for b in m.brokers { nodes.push(Node { id: b.node_id, address: address(b.host.clone(), b.port)? }) }
+            c.nodes = move nodes
+            return m
+        } catch { e => last = e }
+    }
+    fail last
+}
+
+/// For questions that each broker can answer. The open connections are first.
+fn Cluster.addresses(c: Cluster) -> Vec<Address> {
+    let all: Vec<Address> = []
+    for p in c.peers { if p.conn.usable { all.push(p.address.clone()) } }
+    for n in c.nodes { if !all.contains(n.address) { all.push(n.address.clone()) } }
+    for a in c.hosts { if !all.contains(a) { all.push(a.clone()) } }
+    all
+}
+
+/// Kafka closes connections that nobody uses. After this, `peer` connects again.
+fn Cluster.check_peers(mut c: Cluster) needs { std.sys.Poll } {
+    let count = c.peers.len()
+    for i in 0..count { c.peers[i].conn.check() }
+}
+
+/// The index of an open connection to this address. This can change the other indexes.
+fn Cluster.peer(mut c: Cluster, a: Address) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if c.peers.find_index({ p => p.address == a }) is .Some(i) {
+        if c.peers[i].conn.usable { return i }
+        let broken: Option<Peer> = try { .Some(c.peers.swap_remove(i)?) } catch { std.NotFound {} => .None }
+        if move broken is .Some(p) { close_peer(move p) }
+    }
+    let conn = Connection.connect(a.host, a.port, c.config)?
+    c.peers.push_linear(Peer { address: a.clone(), conn: move conn })
+    c.peers.len() - 1
+}
+
+priv fn close_peer(move p: Peer) needs { std.sys.Net, std.sys.Poll } {
+    let Peer { address: _, conn } = move p
+    conn.close()
+}
+
+/// Same as `peer`, for the broker with this `node_id`.
+fn Cluster.leader(mut c: Cluster, id: i32) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let .Some(i) = c.nodes.find_index { n => n.id == id } else { fail .Broker(LEADER_NOT_AVAILABLE) }
+    let a = c.nodes[i].address.clone()
+    c.peer(a)?
+}
+
+/// Connects to these leaders. Returns the leaders with the index of their connection, and the leaders
+/// with a problem.
+fn Cluster.leaders(mut c: Cluster, ids: [i32]) -> (Vec<(i32, u64)>, Vec<(i32, Error)>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let failed: Vec<(i32, Error)> = []
+    // First open all connections. After this, the indexes do not change.
+    let open: Vec<i32> = []
+    for id in ids {
+        try {
+            let _ = c.leader(id)?
+            open.push(id)
+        } catch { e => failed.push((id, e)) }
+    }
+    let peers: Vec<(i32, u64)> = []
+    for id in open {
+        try { peers.push((id, c.leader(id)?)) } catch { e => failed.push((id, e)) }
+    }
+    (move peers, move failed)
+}
+
+priv fn topic_metadata(m: Metadata, name: str) -> view TopicMetadata from { m } fails { Error } {
+    let .Some(i) = m.topics.find_index { t => t.topic.name == name } else { fail .Malformed }
+    let t = m.topics[i]
+    if t.error_code != 0 { fail .Broker(t.error_code) }
+    t
+}
+
+/// The `node_id` of the leader, or -1.
+priv fn leader_of(t: TopicMetadata, partition: i32) -> i32 fails { Error } {
+    let .Some(i) = t.partitions.find_index { p => p.partition == partition } else {
+        fail .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+    }
+    t.partitions[i].leader
+}
+
+/// A new connection or new metadata can help.
+priv fn can_retry(e: Error) -> bool { e is .Broker(_) | .HostNotFound | .TimedOut | .Closed | .Io(_) }

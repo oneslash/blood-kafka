@@ -18,11 +18,11 @@ priv fn test_consumer(mut c: kafka.Connection)
     quiet_broker(mut c)?
     passed("a broker without records does not slow down the other broker")
     idle_connection()?
-    passed("the consumer connects again after Kafka closes an idle connection")
+    passed("the consumer and the producer connect again after Kafka closes an idle connection")
     topic_is_created_again()?
     passed("commit does not save an old offset for a topic that was created again")
     leader_stops(mut c)?
-    passed("a broker stops, and the consumer continues with the other broker")
+    passed("a broker stops, and the consumer and the producer continue with the other broker")
 }
 
 priv fn open(topic: str, group: str, start: kafka.Start, limits: kafka.FetchLimits) -> kafka.Consumer
@@ -179,8 +179,12 @@ priv fn idle_connection()
 {
     let c = open("two-brokers", "idle", .Latest, kafka.FetchLimits {})?
     defer c.close()
+    let p = open_producer()?
+    defer p.close()
+    let _ = send_numbers(mut p, "idle", 1, 10)?
     std.sys.Clock.sleep(std.time.millis(4000))
     assert c.poll()?.is_empty()
+    assert send_numbers(mut p, "idle", 11, 20)?.len() == 2
 }
 
 priv fn topic_is_created_again()
@@ -214,6 +218,10 @@ priv fn leader_stops(mut writer: kafka.Connection)
     assert read(mut c, 10)?.len() == 10
     let one_copy = open("one-copy", "one-copy", .Earliest, kafka.FetchLimits {})?
     defer one_copy.close()
+    let p = open_producer()?
+    defer p.close()
+    // Two messages, so that it has a connection to each broker.
+    let _ = send_numbers(mut p, "idle", 21, 22)?
 
     let _ = docker(["compose", "kill", "kafka2"])?
     let end = std.sys.Clock.now() + 20 * SECOND
@@ -235,6 +243,11 @@ priv fn leader_stops(mut writer: kafka.Connection)
 
     java_writes("two-brokers", 1011, 1020)?
     assert read(mut c, 10)? == numbers(1011, 1020)
+    c.commit()?
+
+    // The producer still has the old leader. No record is lost, and Kafka has no record two times.
+    let _ = send_numbers(mut p, "two-brokers", 1021, 1040)?
+    assert read(mut c, 20)? == numbers(1021, 1040)
     c.commit()?
 
     // Partition 1 has no leader any more. `poll` returns the records of partition 0, and also an error.
