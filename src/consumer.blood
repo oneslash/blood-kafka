@@ -8,7 +8,7 @@ priv const NOT_COORDINATOR: i16 = 16
 
 /// Kafka also uses -1 if a group has no saved offset.
 priv const NO_OFFSET: i64 = -1
-priv const COORDINATOR_RETRY_MS: i64 = 100
+priv const COORDINATOR_RETRY_MS: u64 = 100
 /// Kafka deletes a saved offset some time after its last save. The default is 7 days.
 priv const SAVE_ALL_MS: u64 = 3_600_000
 
@@ -110,7 +110,8 @@ pub linear struct Consumer {
     priv valid_until: u64,
 }
 
-/// Connects, and finds the first offset of each partition.
+/// Connects, and finds the first offset of each partition. It takes at most `connection.timeout_ms`.
+/// Only a DNS lookup can take longer.
 pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -155,7 +156,8 @@ pub fn Consumer.close(move c: Consumer) needs { std.sys.Net, std.sys.Poll } {
 /// Returns the new records of all partitions. Empty if there are none after `limits.max_wait_ms`.
 ///
 /// If a leader moved or a connection broke, it tries one more time with new metadata. It also does
-/// this every 5 minutes, to find new partitions.
+/// this every 5 minutes, to find new partitions. All this takes at most `connection.timeout_ms` more.
+/// Only a DNS lookup can take longer.
 ///
 /// A problem with one partition or one broker does not stop the others: `poll` returns their records,
 /// and the next `poll` fails with the problem. An error does not lose records, so you can wait a
@@ -168,14 +170,18 @@ pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
     fails { PollError }
 {
     if c.problem.take() is .Some(e) { fail e }
+    let timeout_ns = c.cluster.config.timeout_ms.to_u64() * 1_000_000
+    let wait_until = deadline_after(c.limits.max_wait_ms.to_u64())
+    let until = wait_until + timeout_ns
     c.retry = std.sys.Clock.now() >= c.valid_until
     let records: Vec<PartitionRecords> = []
-    c.poll_once(mut records)
+    // A leader that does not answer leaves time to find the new one.
+    c.poll_once(mut records, wait_until, wait_until + timeout_ns / 2)
     if c.retry {
         c.problem = .None
         try {
-            c.refresh()?
-            c.poll_once(mut records)
+            c.refresh(until)?
+            c.poll_once(mut records, wait_until, until)
         } catch { e => c.report(e, .None) }
     }
     if records.is_empty() && c.problem.take() is .Some(e) { fail e }
@@ -187,8 +193,8 @@ pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
 /// Call it also if there are no new records. Kafka deletes a saved offset after some time, by default
 /// after 7 days, so `commit` saves all of them again every hour.
 ///
-/// Fails with `InvalidInput` if the consumer has no group. It waits for the group for at most
-/// `connection.timeout_ms`. After an error, you can call it again.
+/// Fails with `InvalidInput` if the consumer has no group. It takes at most `connection.timeout_ms`,
+/// and only a DNS lookup can take longer. After an error, you can call it again.
 pub fn Consumer.commit(mut c: Consumer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -198,11 +204,13 @@ pub fn Consumer.commit(mut c: Consumer)
         for p in mut c.positions { p.saved = NO_OFFSET }
         c.save_all_at = deadline_after(SAVE_ALL_MS)
     }
-    let deadline = deadline_after(c.cluster.config.timeout_ms.to_u64())
+    let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
     while true {
-        let done: Result<(), Error> = try { .Ok(c.commit_once(group)?) } catch { e => .Err(e) }
+        // A coordinator that does not answer leaves time to find the new one.
+        let half = share(until, 2)
+        let done: Result<(), Error> = try { .Ok(c.commit_once(group, half)?) } catch { e => .Err(e) }
         let .Err(e) = done else { return }
-        c.wait_for_coordinator(e, deadline)?
+        c.wait_for_coordinator(e, until)?
     }
 }
 
@@ -220,25 +228,27 @@ fn Consumer.prepare(mut c: Consumer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let m = c.load_metadata()?
+    let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
+    let m = c.load_metadata(until)?
     c.valid_until = deadline_after(METADATA_MAX_AGE_MS)
     let positions = first_positions(c.topics, m)?
-    let deadline = deadline_after(c.cluster.config.timeout_ms.to_u64())
     while true {
-        let done: Result<(), Error> = try { .Ok(c.load_saved_offsets(mut positions)?) } catch { e => .Err(e) }
+        // A coordinator that does not answer leaves time to find the new one.
+        let half = share(until, 2)
+        let done: Result<(), Error> = try { .Ok(c.load_saved_offsets(mut positions, half)?) } catch { e => .Err(e) }
         let .Err(e) = done else { break }
-        c.wait_for_coordinator(e, deadline)?
+        c.wait_for_coordinator(e, until)?
     }
     c.add(move positions)
     c.use_metadata(m)
 
     // `poll` reports this one, so that the caller can use `seek`.
     if c.start == .Fail { return }
-    c.find_offsets()
+    c.find_offsets(until)
     if c.retry {
         c.problem = .None
-        c.refresh()?
-        c.find_offsets()
+        c.refresh(until)?
+        c.find_offsets(until)
     }
     if c.problem.take() is .Some(e) { fail e.error }
 }
@@ -292,18 +302,18 @@ priv fn Consumer.add(mut c: Consumer, move positions: Vec<Position>) {
 }
 
 /// Gets new metadata, and adds the new partitions.
-priv fn Consumer.refresh(mut c: Consumer)
+priv fn Consumer.refresh(mut c: Consumer, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     // After an error, the next `poll` tries again.
     c.valid_until = 0
-    let m = c.load_metadata()?
+    let m = c.load_metadata(until)?
     c.use_metadata(m)
     let positions = c.new_positions(m)
     if !positions.is_empty() {
         // If this fails, we do not add them. `commit` could replace a saved offset with a lower one.
-        c.load_saved_offsets(mut positions) catch { e => {
+        c.load_saved_offsets(mut positions, until) catch { e => {
             c.coordinator = .None
             fail e
         } }
@@ -333,13 +343,13 @@ priv fn Consumer.new_positions(c: Consumer, m: Metadata) -> Vec<Position> {
     positions
 }
 
-priv fn Consumer.load_metadata(mut c: Consumer) -> Metadata
+priv fn Consumer.load_metadata(mut c: Consumer, until: u64) -> Metadata
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let names: Vec<str> = []
     for t in c.topics { names.push(t.name.clone()) }
-    c.cluster.metadata(names, NO_LIMIT)?
+    c.cluster.metadata(names, until)?
 }
 
 /// Updates the leaders and the topic IDs.
@@ -378,8 +388,8 @@ priv fn Consumer.leaders(mut c: Consumer, has_offset: bool) -> Vec<i32> {
     ids
 }
 
-/// Uses `start` for the positions without an offset.
-priv fn Consumer.find_offsets(mut c: Consumer)
+/// Uses `start` for the positions without an offset. Leaves time for the next step.
+priv fn Consumer.find_offsets(mut c: Consumer, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let time: i64 = match c.start {
@@ -392,13 +402,14 @@ priv fn Consumer.find_offsets(mut c: Consumer)
             return
         }
     }
-    for id in c.leaders(false) {
-        try { c.find_offsets_of(id, time)? } catch { e => c.report(e, .None) }
+    let ids = c.leaders(false)
+    for n in 0..ids.len() {
+        try { c.find_offsets_of(ids[n], time, share(until, ids.len() - n + 1))? } catch { e => c.report(e, .None) }
     }
 }
 
 /// The part of `find_offsets` for one leader.
-priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64)
+priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
@@ -408,7 +419,7 @@ priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64)
             wanted.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: time })
         }
     }
-    let i = c.cluster.leader(leader, NO_LIMIT)?
+    let i = c.cluster.leader(leader, until)?
     let results = c.cluster.peers[i].conn.list_offsets(wanted)?
     for r in checked(c.positions, wanted, move results)? {
         if r.error_code != 0 {
@@ -447,17 +458,19 @@ priv fn checked(
     all
 }
 
-/// One fetch from each leader. Adds the new records to `records`.
-priv fn Consumer.poll_once(mut c: Consumer, mut records: Vec<PartitionRecords>)
+/// One fetch from each leader. Adds the new records to `records`. The brokers wait for new records
+/// until `wait_until`, and all steps end at `until`.
+priv fn Consumer.poll_once(mut c: Consumer, mut records: Vec<PartitionRecords>, wait_until: u64, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
-    c.find_offsets()
-    let (peers, failed) = c.cluster.leaders(c.leaders(true), NO_LIMIT)
+    c.find_offsets(until)
+    let (peers, failed) = c.cluster.leaders(c.leaders(true), until)
     for (_, e) in failed { c.report(e, .None) }
 
     let limits = c.limits
     // A broker without new records must not slow down a broker that has more.
-    if !records.is_empty() || (c.busy && peers.len() > 1) { limits.max_wait_ms = 0 }
+    let no_wait = !records.is_empty() || (c.busy && peers.len() > 1)
+    limits.max_wait_ms = if no_wait { 0 } else { ms_until(wait_until) }
 
     // All brokers wait at the same time. Read each answer, also after an error, because an open
     // connection must not have an old answer.
@@ -526,7 +539,7 @@ priv fn Consumer.use_response(mut c: Consumer, f: FetchResponse, mut records: Ve
 }
 
 /// Changes only the positions that have a saved offset.
-priv fn Consumer.load_saved_offsets(mut c: Consumer, mut positions: Vec<Position>)
+priv fn Consumer.load_saved_offsets(mut c: Consumer, mut positions: Vec<Position>, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
@@ -535,7 +548,7 @@ priv fn Consumer.load_saved_offsets(mut c: Consumer, mut positions: Vec<Position
     for p in positions {
         wanted.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: 0 })
     }
-    let i = c.coordinator_peer(group)?
+    let i = c.coordinator_peer(group, until)?
     let results = c.cluster.peers[i].conn.offset_fetch(group, wanted)?
     for r in checked(positions, wanted, move results)? {
         if r.error_code != 0 { fail .Broker(r.error_code) }
@@ -545,17 +558,17 @@ priv fn Consumer.load_saved_offsets(mut c: Consumer, mut positions: Vec<Position
     }
 }
 
-priv fn Consumer.commit_once(mut c: Consumer, group: str)
+priv fn Consumer.commit_once(mut c: Consumer, group: str, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     if c.not_saved().is_empty() { return }
     // An old broker gets only the topic name, not its ID. If the topic was deleted and created again, this
     // removes the old offsets.
-    c.refresh()?
+    c.refresh(until)?
     let wanted = c.not_saved()
     if wanted.is_empty() { return }
-    let i = c.coordinator_peer(group)?
+    let i = c.coordinator_peer(group, until)?
     let results = c.cluster.peers[i].conn.offset_commit(group, wanted)?
     let error: Option<Error> = .None
     for r in checked(c.positions, wanted, move results)? {
@@ -579,24 +592,25 @@ priv fn Consumer.not_saved(c: Consumer) -> Vec<PartitionOffset> {
     all
 }
 
-/// The index of an open connection to the coordinator.
-priv fn Consumer.coordinator_peer(mut c: Consumer, group: str) -> u64
+/// The index of an open connection to the coordinator. All requests on it end at `until`.
+priv fn Consumer.coordinator_peer(mut c: Consumer, group: str, until: u64) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    if c.coordinator is .None { c.coordinator = .Some(c.find_coordinator(group)?) }
+    if c.coordinator is .None { c.coordinator = .Some(c.find_coordinator(group, until)?) }
     let .Some(a) = c.coordinator.clone() else { fail .Broker(COORDINATOR_NOT_AVAILABLE) }
-    c.cluster.peer(a, NO_LIMIT)?
+    c.cluster.peer(a, until)?
 }
 
-priv fn Consumer.find_coordinator(mut c: Consumer, group: str) -> Address
+priv fn Consumer.find_coordinator(mut c: Consumer, group: str, until: u64) -> Address
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let last: Error = .Broker(COORDINATOR_NOT_AVAILABLE)
     for a in c.cluster.addresses() {
         try {
-            let i = c.cluster.peer(a, NO_LIMIT)?
+            // The first one just answered the question for metadata, so the time is not shared.
+            let i = c.cluster.peer(a, until)?
             return c.cluster.peers[i].conn.find_coordinator(group)?
         } catch { e => last = e }
     }
@@ -605,7 +619,7 @@ priv fn Consumer.find_coordinator(mut c: Consumer, group: str) -> Address
 
 /// Kafka needs some seconds for the first group of a cluster, or if the coordinator stops. Returns
 /// if it is useful to try again, and fails with `e` if not.
-priv fn Consumer.wait_for_coordinator(mut c: Consumer, e: Error, deadline: u64)
+priv fn Consumer.wait_for_coordinator(mut c: Consumer, e: Error, until: u64)
     needs { std.sys.Clock }
     fails { Error }
 {
@@ -613,7 +627,7 @@ priv fn Consumer.wait_for_coordinator(mut c: Consumer, e: Error, deadline: u64)
         .Broker(code) => code == COORDINATOR_LOAD_IN_PROGRESS || code == COORDINATOR_NOT_AVAILABLE || code == NOT_COORDINATOR,
         _ => can_retry(e),
     }
-    if !moved || std.sys.Clock.now() >= deadline { fail e }
+    if !moved || deadline_after(COORDINATOR_RETRY_MS) >= until { fail e }
     c.coordinator = .None
-    std.sys.Clock.sleep(std.time.millis(COORDINATOR_RETRY_MS))
+    std.sys.Clock.sleep(std.time.millis(COORDINATOR_RETRY_MS.to_i64()))
 }

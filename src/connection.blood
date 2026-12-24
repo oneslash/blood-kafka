@@ -12,9 +12,9 @@ const NO_LIMIT: u64 = std.u64.MAX
 
 pub struct Config {
     pub client_id: str = "blood-kafka",
-    /// For a `Producer`, the time limit of one `open` or `send`. For a `Connection` and a `Consumer`,
-    /// the time limit to open the TCP connection, for the TLS handshake, and for each request. The DNS
-    /// lookup has no time limit.
+    /// For a `Producer` and a `Consumer`, the time limit of one call. For a `Connection`, the time limit
+    /// to open the TCP connection, for the TLS handshake, and for each request. The DNS lookup has no
+    /// time limit.
     pub timeout_ms: u32 = 30_000,
     /// `.None` means no encryption.
     pub tls: Option<Tls> = .None,
