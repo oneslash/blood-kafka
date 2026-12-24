@@ -1,0 +1,72 @@
+namespace kafka
+
+priv fn uvarint_error(d: [u8]) -> Option<Error> {
+    let r = std.bytes.Reader.new(d)
+    try {
+        let _ = read_uvarint(mut r)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn varlong_error(d: [u8]) -> Option<Error> {
+    let r = std.bytes.Reader.new(d)
+    try {
+        let _ = read_varlong(mut r)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn tags_error(d: [u8]) -> Option<Error> {
+    let r = std.bytes.Reader.new(d)
+    try {
+        skip_tags(mut r)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "uvarint reads the full u32 range" {
+    let r = std.bytes.Reader.new(b"\x00\x7f\x80\x01\xff\xff\xff\xff\x0f")
+    assert read_uvarint(mut r)? == 0
+    assert read_uvarint(mut r)? == 127
+    assert read_uvarint(mut r)? == 128
+    assert read_uvarint(mut r)? == 4_294_967_295
+    assert r.is_empty()
+}
+
+test "uvarint refuses more than 32 bits" {
+    assert uvarint_error(b"\xff\xff\xff\xff\x10") == .Some(.Malformed)
+    assert uvarint_error(b"\x80\x80\x80\x80\x80\x01") == .Some(.Malformed)
+    assert uvarint_error(b"\x80") == .Some(.UnexpectedEof)
+    assert uvarint_error(b"") == .Some(.UnexpectedEof)
+}
+
+test "varint and varlong read the limits" {
+    let r = std.bytes.Reader.new(b"\x00\x01\x02\xff\xff\xff\xff\x0f\xfe\xff\xff\xff\x0f")
+    assert read_varint(mut r)? == 0
+    assert read_varint(mut r)? == -1
+    assert read_varint(mut r)? == 1
+    assert read_varint(mut r)? == -2_147_483_648
+    assert read_varint(mut r)? == 2_147_483_647
+
+    let long = std.bytes.Reader.new(
+        b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\xfe\xff\xff\xff\xff\xff\xff\xff\xff\x01",
+    )
+    assert read_varlong(mut long)? == std.i64.MIN
+    assert read_varlong(mut long)? == std.i64.MAX
+    assert varlong_error(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02") == .Some(.Malformed)
+}
+
+test "compact length keeps null different from empty" {
+    let r = std.bytes.Reader.new(b"\x00\x01\x03")
+    assert read_compact_len(mut r)? is .None
+    assert read_compact_len(mut r)? == .Some(0)
+    assert read_compact_len(mut r)? == .Some(2)
+}
+
+test "tags are skipped" {
+    let r = std.bytes.Reader.new(b"\x02\x00\x02ab\x05\x00z")
+    skip_tags(mut r)?
+    assert r.remaining() == 1
+    assert tags_error(b"\x01\x00\x05ab") == .Some(.UnexpectedEof)
+    assert tags_error(b"\xff\xff\xff\xff\x0f") == .Some(.UnexpectedEof)
+}

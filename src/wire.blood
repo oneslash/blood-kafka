@@ -1,0 +1,96 @@
+/// Kafka wire types on top of `std.bytes.Reader`.
+///
+/// Reads return positions (`Span`), not slices. A slice from the reader would borrow the reader.
+namespace kafka
+
+/// A byte range in the buffer that the reader was made from.
+@derive(Copy)
+priv struct Span {
+    from: u64,
+    to: u64,
+}
+
+priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let .Some(v) = r.u8() else { fail .UnexpectedEof }
+    v
+}
+
+priv fn read_i16(mut r: std.bytes.Reader) -> i16 fails { Error } {
+    let .Some(v) = r.i16_be() else { fail .UnexpectedEof }
+    v
+}
+
+priv fn read_i32(mut r: std.bytes.Reader) -> i32 fails { Error } {
+    let .Some(v) = r.i32_be() else { fail .UnexpectedEof }
+    v
+}
+
+priv fn read_u32(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    let .Some(v) = r.u32_be() else { fail .UnexpectedEof }
+    v
+}
+
+priv fn read_i64(mut r: std.bytes.Reader) -> i64 fails { Error } {
+    let .Some(v) = r.i64_be() else { fail .UnexpectedEof }
+    v
+}
+
+/// Moves past `n` bytes and returns their position.
+priv fn read_span(mut r: std.bytes.Reader, n: u64) -> Span fails { Error } {
+    let from = r.pos()
+    let .Some(_) = r.skip(n) else { fail .UnexpectedEof }
+    Span { from, to: r.pos() }
+}
+
+/// LEB128 with at most `max_bytes` bytes. `last_max` is the largest value of the last one.
+priv fn read_leb128(mut r: std.bytes.Reader, max_bytes: u64, last_max: u8) -> u64 fails { Error } {
+    let value: u64 = 0
+    for i in 0..max_bytes {
+        let b = read_u8(mut r)?
+        if i + 1 == max_bytes && b > last_max { fail .Malformed }
+        value |= (b & 0x7f).to_u64() << (i * 7)
+        if b & 0x80 == 0 { return value }
+    }
+    fail .Malformed
+}
+
+/// Unsigned varint, 32 bits.
+priv fn read_uvarint(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    read_leb128(mut r, 5, 0x0f)?
+}
+
+priv fn unzigzag(raw: u64) -> i64 {
+    let half = (raw >> 1).to_i64()
+    if raw & 1 == 1 { -half - 1 } else { half }
+}
+
+/// Signed varint in the `i32` range.
+priv fn read_varint(mut r: std.bytes.Reader) -> i64 fails { Error } {
+    unzigzag(read_uvarint(mut r)?)
+}
+
+/// Signed varint, 64 bits.
+priv fn read_varlong(mut r: std.bytes.Reader) -> i64 fails { Error } {
+    unzigzag(read_leb128(mut r, 10, 0x01)?)
+}
+
+/// Length of a compact string, compact bytes or a compact array. `.None` is null.
+priv fn read_compact_len(mut r: std.bytes.Reader) -> Option<u64> fails { Error } {
+    let raw = read_uvarint(mut r)?
+    if raw == 0 { return .None }
+    .Some(raw - 1)
+}
+
+/// Same as `read_compact_len`, but null is an error.
+priv fn read_len(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(n) = read_compact_len(mut r)? else { fail .Malformed }
+    n
+}
+
+priv fn skip_tags(mut r: std.bytes.Reader) fails { Error } {
+    for _ in 0..read_uvarint(mut r)? {
+        let _ = read_uvarint(mut r)?
+        let size = read_uvarint(mut r)?
+        let _ = read_span(mut r, size)?
+    }
+}

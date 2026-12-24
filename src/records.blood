@@ -1,0 +1,199 @@
+/// RecordBatch v2, not compressed.
+namespace kafka
+
+priv const MAGIC_V2: u8 = 2
+/// Size of the base offset and the batch length.
+priv const BATCH_PREFIX: u64 = 12
+priv const COMPRESSION_MASK: i16 = 0x07
+priv const LOG_APPEND_TIME_FLAG: i16 = 0x08
+priv const CONTROL_FLAG: i16 = 0x20
+
+@derive(Copy, Eq, Show)
+pub enum TimestampType {
+    CreateTime,
+    LogAppendTime,
+}
+
+@derive(Copy)
+priv struct HeaderPos {
+    key: Span,
+    value: Option<Span>,
+}
+
+priv struct RecordPos {
+    offset: i64,
+    timestamp: i64,
+    timestamp_type: TimestampType,
+    key: Option<Span>,
+    value: Option<Span>,
+    /// Range in `RecordSet.headers`.
+    headers: Span,
+}
+
+/// The decoded records of one partition.
+///
+/// It keeps positions and not bytes, so it can move freely. Give `record` and `header` the same
+/// bytes that `decode` got.
+pub struct RecordSet {
+    priv records: Vec<RecordPos>,
+    priv headers: Vec<HeaderPos>,
+    /// The offset for the next fetch.
+    pub next_offset: i64,
+}
+
+/// One record. `.None` is a Kafka null, which is different from an empty value.
+pub struct Record {
+    pub offset: i64,
+    /// Milliseconds since the Unix epoch.
+    pub timestamp: i64,
+    pub timestamp_type: TimestampType,
+    pub key: Option<[u8]>,
+    pub value: Option<[u8]>,
+    pub header_count: u64,
+}
+
+/// One record header. Kafka does not make sure that the key is valid UTF-8.
+@derive(Copy)
+pub struct Header {
+    pub key: [u8],
+    pub value: Option<[u8]>,
+}
+
+/// Decodes the batches in `set` and keeps the records from offset `requested`.
+///
+/// Brokers can cut the last batch, so an incomplete last batch is not an error.
+pub fn RecordSet.decode(set: [u8], requested: i64) -> RecordSet fails { Error } {
+    let out = RecordSet { records: [], headers: [], next_offset: requested }
+    let r = std.bytes.Reader.new(set)
+    while r.remaining() >= BATCH_PREFIX {
+        let base_offset = read_i64(mut r)?
+        let length = read_i32(mut r)?
+        if base_offset < 0 || length < 0 { fail .Malformed }
+        if length.to_u64() > r.remaining() { break }
+        let batch = read_span(mut r, length.to_u64())?
+        read_batch(set, batch, base_offset, requested, mut out)?
+    }
+    out
+}
+
+pub fn RecordSet.len(rs: RecordSet) -> u64 { rs.records.len() }
+
+/// Record `i` of `rs`. Traps if `i` is not less than `rs.len()`.
+pub fn RecordSet.record(rs: RecordSet, set: [u8], i: u64) -> Record from { set } {
+    let p = rs.records[i]
+    Record {
+        offset: p.offset,
+        timestamp: p.timestamp,
+        timestamp_type: p.timestamp_type,
+        key: view_span(set, p.key),
+        value: view_span(set, p.value),
+        header_count: p.headers.to - p.headers.from,
+    }
+}
+
+/// Header `j` of record `i`. Traps if `j` is not less than the `header_count` of the record.
+pub fn RecordSet.header(rs: RecordSet, set: [u8], i: u64, j: u64) -> Header from { set } {
+    let range = rs.records[i].headers
+    assert j < range.to - range.from
+    let p = rs.headers[range.from + j]
+    Header { key: set[p.key.from..p.key.to], value: view_span(set, p.value) }
+}
+
+priv fn view_span(set: [u8], span: Option<Span>) -> Option<[u8]> from { set } {
+    let .Some(s) = span else { return .None }
+    .Some(set[s.from..s.to])
+}
+
+/// A reader for `span` only. Its positions are positions in `set`.
+priv fn reader_at(set: [u8], span: Span) -> std.bytes.Reader from { set } fails { Error } {
+    let r = std.bytes.Reader.new(set[0..span.to])
+    let _ = read_span(mut r, span.from)?
+    r
+}
+
+/// Reads the batch content after the batch length.
+priv fn read_batch(
+    set: [u8],
+    batch: Span,
+    base_offset: i64,
+    requested: i64,
+    mut out: RecordSet,
+) fails { Error } {
+    let r = reader_at(set, batch)?
+    let _leader_epoch = read_i32(mut r)?
+    if read_u8(mut r)? != MAGIC_V2 { fail .UnsupportedMagic }
+    let crc = read_u32(mut r)?
+    // Check the CRC first. The fields after it are not reliable before that.
+    if std.hash.crc32c(set[r.pos()..batch.to]) != crc { fail .BadCrc }
+
+    let attributes = read_i16(mut r)?
+    let last_offset_delta = read_i32(mut r)?.to_i64()
+    let base_timestamp = read_i64(mut r)?
+    let max_timestamp = read_i64(mut r)?
+    let _producer_id = read_i64(mut r)?
+    let _producer_epoch = read_i16(mut r)?
+    let _base_sequence = read_i32(mut r)?
+    let count = read_i32(mut r)?
+    if last_offset_delta < 0 || count < 0 { fail .Malformed }
+
+    // Control batches and compacted batches also move the offset.
+    let end_offset = add(base_offset, last_offset_delta + 1)?
+    out.next_offset = std.num.max(out.next_offset, end_offset)
+
+    if attributes & CONTROL_FLAG != 0 { return }
+    if attributes & COMPRESSION_MASK != 0 { fail .UnsupportedCompression }
+
+    let previous_delta: i64 = -1
+    for _ in 0..count.to_u64() {
+        let length = read_varint(mut r)?
+        if length < 0 { fail .Malformed }
+        let body = reader_at(set, read_span(mut r, length.to_u64())?)?
+
+        let _attributes = read_u8(mut body)?
+        let timestamp_delta = read_varlong(mut body)?
+        let offset_delta = read_varint(mut body)?
+        // Compaction can remove records, so gaps are correct.
+        if offset_delta <= previous_delta || offset_delta > last_offset_delta { fail .Malformed }
+        previous_delta = offset_delta
+
+        let offset = base_offset + offset_delta
+        let keep = offset >= requested
+        let key = read_record_bytes(mut body)?
+        let value = read_record_bytes(mut body)?
+
+        let first_header = out.headers.len()
+        let header_count = read_varint(mut body)?
+        if header_count < 0 { fail .Malformed }
+        for _ in 0..header_count.to_u64() {
+            let .Some(header_key) = read_record_bytes(mut body)? else { fail .Malformed }
+            let header_value = read_record_bytes(mut body)?
+            if keep { out.headers.push(HeaderPos { key: header_key, value: header_value }) }
+        }
+        if !body.is_empty() { fail .Malformed }
+
+        if keep {
+            let log_append = attributes & LOG_APPEND_TIME_FLAG != 0
+            out.records.push(RecordPos {
+                offset,
+                timestamp: if log_append { max_timestamp } else { add(base_timestamp, timestamp_delta)? },
+                timestamp_type: if log_append { .LogAppendTime } else { .CreateTime },
+                key,
+                value,
+                headers: Span { from: first_header, to: out.headers.len() },
+            })
+        }
+    }
+    if !r.is_empty() { fail .Malformed }
+}
+
+/// Bytes with a signed varint length. A negative length is null.
+priv fn read_record_bytes(mut r: std.bytes.Reader) -> Option<Span> fails { Error } {
+    let length = read_varint(mut r)?
+    if length < 0 { return .None }
+    .Some(read_span(mut r, length.to_u64())?)
+}
+
+/// Adds without a trap: the values come from the network.
+priv fn add(a: i64, b: i64) -> i64 fails { Error } {
+    std.i64.checked_add(a, b) catch { std.Overflow { .. } => fail Error.Malformed }
+}

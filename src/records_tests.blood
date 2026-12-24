@@ -1,0 +1,218 @@
+namespace kafka
+
+/// Batch fields that the tests change. The defaults are one batch with one record at offset 0.
+@derive(Copy)
+priv struct TestBatch {
+    base_offset: i64 = 0,
+    magic: u8 = 2,
+    attributes: i16 = 0,
+    last_offset_delta: i32 = 0,
+    base_timestamp: i64 = 1000,
+    max_timestamp: i64 = 2000,
+    count: i32 = 1,
+}
+
+/// Null key, value "a", no headers.
+priv const RECORD_A: [u8; 8] = b"\x0e\x00\x00\x00\x01\x02a\x00"
+
+/// Builds a batch with a correct length and CRC.
+priv fn build(b: TestBatch, records: [u8]) -> Vec<u8> {
+    let body = std.bytes.Writer.new()
+    body.push_u16_be(b.attributes.to_u16())
+    body.push_u32_be(b.last_offset_delta.to_u32())
+    body.push_u64_be(b.base_timestamp.to_u64())
+    body.push_u64_be(b.max_timestamp.to_u64())
+    body.push_bytes(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff") // producer
+    body.push_u32_be(b.count.to_u32())
+    body.push_bytes(records)
+
+    let out = std.bytes.Writer.new()
+    out.push_u64_be(b.base_offset.to_u64())
+    out.push_u32_be((body.view_of().len() + 9).to_u32())
+    out.push_u32_be(0) // leader epoch
+    out.push_u8(b.magic)
+    out.push_u32_be(std.hash.crc32c(body.view_of()))
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+/// Decodes `set` and reads all records and headers.
+priv fn records_error(set: [u8]) -> Option<Error> {
+    try {
+        let rs = RecordSet.decode(set, 0)?
+        for i in 0..rs.len() {
+            for j in 0..rs.record(set, i).header_count { let _ = rs.header(set, i, j) }
+        }
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "one record" {
+    let set = build(TestBatch {}, RECORD_A)
+    let rs = RecordSet.decode(set, 0)?
+    assert rs.len() == 1 && rs.next_offset == 1
+    let r = rs.record(set, 0)
+    assert r.offset == 0
+    assert r.timestamp == 1000
+    assert r.timestamp_type == .CreateTime
+    assert r.key is .None
+    assert r.value is .Some(v) && v == b"a"
+    assert r.header_count == 0
+}
+
+test "null is different from empty" {
+    // Offset 0: empty key, null value. Offset 1: null key, empty value.
+    let set = build(
+        TestBatch { count: 2, last_offset_delta: 1 },
+        b"\x0c\x00\x00\x00\x00\x01\x00\x0c\x00\x00\x02\x01\x00\x00",
+    )
+    let rs = RecordSet.decode(set, 0)?
+    let first = rs.record(set, 0)
+    assert first.key is .Some(k) && k.len() == 0
+    assert first.value is .None
+    let second = rs.record(set, 1)
+    assert second.key is .None
+    assert second.value is .Some(v) && v.len() == 0
+}
+
+test "headers keep their order, duplicates and nulls" {
+    // Offset 0 has h=1, h=null. Offset 1 has x="".
+    let set = build(
+        TestBatch { count: 2, last_offset_delta: 1 },
+        b"\x1a\x00\x00\x00\x01\x01\x04\x02h\x021\x02h\x01\x12\x00\x00\x02\x01\x01\x02\x02x\x00",
+    )
+    let rs = RecordSet.decode(set, 0)?
+    assert rs.record(set, 0).header_count == 2
+    let h0 = rs.header(set, 0, 0)
+    assert h0.key == b"h"
+    assert h0.value is .Some(v) && v == b"1"
+    let h1 = rs.header(set, 0, 1)
+    assert h1.key == b"h" && h1.value is .None
+    assert rs.record(set, 1).header_count == 1
+    let h2 = rs.header(set, 1, 0)
+    assert h2.key == b"x"
+    assert h2.value is .Some(e) && e.len() == 0
+}
+
+test "timestamps" {
+    // Timestamp delta -5.
+    let earlier: [u8; 8] = b"\x0e\x00\x09\x00\x01\x02a\x00"
+    let created = build(TestBatch {}, earlier)
+    assert RecordSet.decode(created, 0)?.record(created, 0).timestamp == 995
+
+    let appended = build(TestBatch { attributes: 0x08 }, earlier)
+    let r = RecordSet.decode(appended, 0)?.record(appended, 0)
+    assert r.timestamp == 2000 && r.timestamp_type == .LogAppendTime
+
+    assert records_error(build(TestBatch { base_timestamp: std.i64.MIN }, earlier)) == .Some(.Malformed)
+}
+
+test "records before the requested offset are dropped" {
+    let two = b"\x0e\x00\x00\x00\x01\x02a\x00\x0e\x00\x00\x02\x01\x02b\x00"
+    let set = build(TestBatch { base_offset: 10, count: 2, last_offset_delta: 1 }, two)
+    let rs = RecordSet.decode(set, 11)?
+    assert rs.len() == 1 && rs.next_offset == 12
+    let r = rs.record(set, 0)
+    assert r.offset == 11
+    assert r.value is .Some(v) && v == b"b"
+
+    // The offset never moves back.
+    let later = RecordSet.decode(set, 50)?
+    assert later.len() == 0 && later.next_offset == 50
+}
+
+test "control batches and compacted batches move the offset" {
+    let control = build(TestBatch { attributes: 0x20 }, RECORD_A)
+    let rs = RecordSet.decode(control, 0)?
+    assert rs.len() == 0 && rs.next_offset == 1
+
+    let empty = build(TestBatch { last_offset_delta: 9, count: 0 }, b"")
+    let rs2 = RecordSet.decode(empty, 0)?
+    assert rs2.len() == 0 && rs2.next_offset == 10
+
+    // One record is left, at the start of a batch of 10.
+    let gap = build(TestBatch { last_offset_delta: 9 }, RECORD_A)
+    let rs3 = RecordSet.decode(gap, 0)?
+    assert rs3.len() == 1 && rs3.next_offset == 10
+}
+
+test "an incomplete last batch is ignored" {
+    let first = build(TestBatch {}, RECORD_A)
+    let second = build(TestBatch { base_offset: 1 }, RECORD_A)
+    for n in 0..second.len() {
+        let set = first.clone()
+        for b in second[0..n] { set.push(b) }
+        let rs = RecordSet.decode(set, 0)?
+        assert rs.len() == 1 && rs.next_offset == 1
+    }
+    let set = first.clone()
+    for b in second { set.push(b) }
+    let rs = RecordSet.decode(set, 0)?
+    assert rs.len() == 2 && rs.next_offset == 2
+}
+
+test "a change in the CRC or after it gives BadCrc" {
+    let set = build(TestBatch {}, RECORD_A)
+    for i in 17..set.len() {
+        let bad = set.clone()
+        bad[i] = bad[i] ^ 0x01
+        assert records_error(bad) == .Some(.BadCrc)
+    }
+}
+
+test "unsupported batches" {
+    assert records_error(build(TestBatch { magic: 1 }, RECORD_A)) == .Some(.UnsupportedMagic)
+    assert records_error(build(TestBatch { attributes: 1 }, RECORD_A)) == .Some(.UnsupportedCompression)
+}
+
+test "record offsets must be in the batch and must increase" {
+    // Offset delta 5 in a batch that ends at delta 0. rs-kafka 0.6.1 accepts this.
+    let outside: [u8; 8] = b"\x0e\x00\x00\x0a\x01\x02a\x00"
+    assert records_error(build(TestBatch {}, outside)) == .Some(.Malformed)
+    let negative: [u8; 8] = b"\x0e\x00\x00\x01\x01\x02a\x00"
+    assert records_error(build(TestBatch {}, negative)) == .Some(.Malformed)
+    let same = b"\x0e\x00\x00\x00\x01\x02a\x00\x0e\x00\x00\x00\x01\x02b\x00"
+    assert records_error(build(TestBatch { count: 2, last_offset_delta: 1 }, same)) == .Some(.Malformed)
+}
+
+test "wrong counts, lengths and offsets give an error" {
+    assert records_error(build(TestBatch { base_offset: std.i64.MAX }, RECORD_A)) == .Some(.Malformed)
+    assert records_error(build(TestBatch { base_offset: -1 }, RECORD_A)) == .Some(.Malformed)
+    assert records_error(build(TestBatch { last_offset_delta: -1 }, RECORD_A)) == .Some(.Malformed)
+    assert records_error(build(TestBatch { count: -1 }, RECORD_A)) == .Some(.Malformed)
+    assert records_error(build(TestBatch { count: 0 }, RECORD_A)) == .Some(.Malformed)
+    assert records_error(build(TestBatch { count: std.i32.MAX, last_offset_delta: std.i32.MAX }, RECORD_A)) == .Some(.UnexpectedEof)
+    // Negative batch length.
+    assert records_error(b"\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff") == .Some(.Malformed)
+    // Negative record length.
+    assert records_error(build(TestBatch {}, b"\x01")) == .Some(.Malformed)
+    // One extra byte in the record.
+    assert records_error(build(TestBatch {}, b"\x10\x00\x00\x00\x01\x02a\x00\x00")) == .Some(.Malformed)
+    // Value longer than the record.
+    assert records_error(build(TestBatch {}, b"\x0e\x00\x00\x00\x01\x04a\x00")) == .Some(.UnexpectedEof)
+    // Header counts: -1, then 2147483647.
+    assert records_error(build(TestBatch {}, b"\x0e\x00\x00\x00\x01\x02a\x01")) == .Some(.Malformed)
+    assert records_error(build(TestBatch {}, b"\x16\x00\x00\x00\x01\x02a\xfe\xff\xff\xff\x0f")) == .Some(.UnexpectedEof)
+    // Null header key.
+    assert records_error(build(TestBatch {}, b"\x12\x00\x00\x00\x01\x02a\x02\x01\x01")) == .Some(.Malformed)
+}
+
+/// Every value of every byte, with a correct CRC. A trap stops the test.
+test "no changed byte can cause a trap" {
+    let set = build(TestBatch {}, b"\x1a\x00\x00\x00\x01\x01\x04\x02h\x021\x02h\x01")
+    for i in 0..set.len() {
+        let bad = set.clone()
+        for value in 0..256 {
+            bad[i] = value.to_u8()
+            if i >= 21 {
+                let crc = std.hash.crc32c(bad[21..])
+                bad[17] = (crc >> 24).to_u8()
+                bad[18] = (crc >> 16).to_u8()
+                bad[19] = (crc >> 8).to_u8()
+                bad[20] = crc.to_u8()
+            }
+            let error = records_error(bad)
+            assert error is .None || bad[i] != set[i]
+        }
+    }
+}
