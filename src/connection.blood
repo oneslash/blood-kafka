@@ -32,6 +32,8 @@ pub linear struct Connection {
     priv apis: Vec<ApiRange>,
     /// `.None` if the connection does not use TLS.
     priv secure: Option<Secure>,
+    /// When to stop using the connection, because Kafka ends the login soon after it.
+    priv login_until: u64 = std.u64.MAX,
 }
 
 /// A request that has no answer yet.
@@ -51,7 +53,7 @@ pub fn Connection.connect(host: str, port: u16, config: Config) -> Connection
 }
 
 pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
-    let Connection { fd, poll, client_id: _, timeout_ms: _, next_id: _, usable, apis: _, secure } = move c
+    let Connection { fd, poll, client_id: _, timeout_ms: _, next_id: _, usable, apis: _, secure, login_until: _ } = move c
     if move secure is .Some(s) {
         let bye = s.close()
         // After an error, the last TLS record can be incomplete. Then nothing can follow it.
@@ -341,8 +343,10 @@ fn Connection.send_raw(mut c: Connection, data: std.bytes.Bytes, deadline: u64)
     }
 }
 
-/// Finds out if the broker closed the connection while we did not use it. Then it is not usable.
-fn Connection.check(mut c: Connection) needs { std.sys.Poll } {
+/// Finds out if the broker closed the connection while we did not use it, or if the login ends. Then
+/// it is not usable.
+fn Connection.check(mut c: Connection) needs { std.sys.Poll, std.sys.Clock } {
+    if std.sys.Clock.now() >= c.login_until { c.usable = false }
     let events: Vec<std.sys.PollEvent> = []
     let polled: Result<u64, std.sys.IoError> = try {
         std.sys.Poll.modify_fd(mut c.poll, c.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable))?

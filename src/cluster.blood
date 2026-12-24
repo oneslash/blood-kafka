@@ -73,8 +73,9 @@ fn Cluster.addresses(c: Cluster) -> Vec<Address> {
     all
 }
 
-/// Kafka closes connections that nobody uses. After this, `peer` connects again.
-fn Cluster.check_peers(mut c: Cluster) needs { std.sys.Poll } {
+/// Kafka closes connections that nobody uses, and it can end a login. After this, `peer` connects
+/// again.
+fn Cluster.check_peers(mut c: Cluster) needs { std.sys.Poll, std.sys.Clock } {
     let count = c.peers.len()
     for i in 0..count { c.peers[i].conn.check() }
 }

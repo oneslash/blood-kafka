@@ -32,7 +32,7 @@ priv fn test_security()
     refused_connections(trusted)?
     passed("a wrong password, a wrong host and an unknown authority are errors")
     login_ends(trusted)?
-    passed("the consumer logs in again after Kafka ends the login")
+    passed("the consumer and the producer log in again after Kafka ends the login")
 }
 
 priv fn secure(trusted: kafka.Tls, mechanism: kafka.Mechanism, username: str, password: str) -> kafka.Config {
@@ -99,12 +99,19 @@ priv fn login_ends(trusted: kafka.Tls)
         connection: config.clone(),
     })?
     defer consumer.close()
+    let producer = kafka.Producer.open(kafka.ProducerConfig {
+        hosts: ["localhost:${SECURE_PORT}"],
+        connection: config.clone(),
+    })?
+    defer producer.close()
+    let _ = send_numbers(mut producer, "idle", 1, 10)?
     let c = kafka.Connection.connect(HOST, SECURE_PORT, config)?
     defer c.close()
 
     let end = std.sys.Clock.now() + 5 * SECOND / 2
     while std.sys.Clock.now() < end { assert consumer.poll()?.is_empty() }
     consumer.commit()?
+    let _ = send_numbers(mut producer, "idle", 11, 20)?
     let error: Option<kafka.Error> = try {
         let _ = c.metadata([])?
         .None
