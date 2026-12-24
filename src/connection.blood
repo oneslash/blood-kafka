@@ -129,6 +129,17 @@ fn Connection.receive_produce(mut c: Connection, sent: Sent) -> ProduceResponse
     ProduceResponse.decode(version, c.receive_response(sent)?)?
 }
 
+/// Gets a new producer ID. Each broker can do this.
+fn Connection.init_producer_id(mut c: Connection) -> Sequence
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, INIT_PRODUCER_ID, 4, 4)?
+    let w = c.request(INIT_PRODUCER_ID, version)
+    write_init_producer_id(mut w)
+    decode_init_producer_id(c.round_trip(move w, 0)?)?
+}
+
 /// Reads record batches. This broker must be the leader of all the partitions.
 ///
 /// Each partition has its own error code.

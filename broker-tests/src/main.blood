@@ -51,10 +51,12 @@ pub fn broker_tests.main()
     test_security()?
     test_producer(mut c)?
     test_consumer(mut c)?
+    answer_is_late()?
+    passed("the answer is late, and Kafka does not store the same record two times")
     broker_freezes(mut c)?
     passed("a broker freezes, and send still ends in time and stores the records of the other broker")
     rolling_restart()?
-    passed("both brokers restart, and the producer and the consumer do not lose a record")
+    passed("both brokers restart, no send fails, and Kafka has each record one time")
 
     // The restart closed the first connection.
     let next = kafka.Connection.connect(HOST, PORT, kafka.Config { timeout_ms: 20_000 })?

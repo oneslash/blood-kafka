@@ -1,0 +1,38 @@
+/// The answers are from a real Kafka 4.4.0. Kafka 3.8.1 sends the same bytes.
+namespace kafka
+
+priv fn first_sequence(frame: [u8]) -> Result<Sequence, Error> {
+    try { .Ok(decode_init_producer_id(frame)?) } catch { e => .Err(e) }
+}
+
+test "InitProducerId v4" {
+    let frame = b"\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert first_sequence(frame) == .Ok(Sequence { producer_id: 0, epoch: 0, number: 0 })
+    for n in 0..frame.len() { assert first_sequence(frame[0..n]) is .Err(_) }
+    let long = frame.to_vec()
+    long.push(0)
+    assert first_sequence(long) == .Err(.Malformed)
+
+    // A new broker has no IDs yet.
+    let wait = b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x0e\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00"
+    assert first_sequence(wait) == .Err(.Broker(COORDINATOR_LOAD_IN_PROGRESS))
+    // The same ID without an error, and only the epoch.
+    for error in [b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00", b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x00"] {
+        assert first_sequence(error) == .Err(.Malformed)
+    }
+
+    let w = std.bytes.Bytes.new()
+    write_init_producer_id(mut w)
+    assert w.view_of() == b"\x00\x7f\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00"
+}
+
+test "the next sequence" {
+    let s = Sequence { producer_id: 7, epoch: 3, number: std.i32.MAX - 1 }
+    assert s.after(1) == Sequence { producer_id: 7, epoch: 3, number: std.i32.MAX }
+    assert s.after(2) == Sequence { producer_id: 7, epoch: 3, number: 0 }
+    assert s.after(5).number == 3
+    assert s.next_epoch() == .Some(Sequence { producer_id: 7, epoch: 4, number: 0 })
+    let last = Sequence { producer_id: 7, epoch: std.i16.MAX, number: 0 }
+    assert Sequence { producer_id: 7, epoch: std.i16.MAX - 1, number: 9 }.next_epoch() == .Some(last)
+    assert last.next_epoch() is .None
+}

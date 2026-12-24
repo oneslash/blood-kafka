@@ -52,6 +52,10 @@ fn BatchBuilder.push_encoded(
 
 /// The encoded batch. Fails with `InvalidInput` if there are no records.
 pub fn BatchBuilder.finish(move b: BatchBuilder, compression: Compression) -> Vec<u8> fails { Error } {
+    b.finish_as(compression, NO_SEQUENCE)?
+}
+
+fn BatchBuilder.finish_as(move b: BatchBuilder, compression: Compression, s: Sequence) -> Vec<u8> fails { Error } {
     if b.count == 0 { fail .InvalidInput }
     let w = std.bytes.Bytes.new()
     write_i64(mut w, 0) // base offset: the broker sets it
@@ -63,9 +67,9 @@ pub fn BatchBuilder.finish(move b: BatchBuilder, compression: Compression) -> Ve
     write_i32(mut w, b.count - 1) // last offset delta
     write_i64(mut w, b.base_timestamp)
     write_i64(mut w, b.max_timestamp)
-    write_i64(mut w, -1) // producer ID
-    write_i16(mut w, -1) // producer epoch
-    write_i32(mut w, -1) // base sequence
+    write_i64(mut w, s.producer_id)
+    write_i16(mut w, s.epoch)
+    write_i32(mut w, s.number)
     write_i32(mut w, b.count)
     w.push_bytes(compress(b.records.view_of(), compression)?)
 

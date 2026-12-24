@@ -24,7 +24,7 @@ priv fn fake_broker(mut c: Cluster, broker: i32) -> FakeBroker
     } }
     let conn = Connection { fd: client, poll, client_id: "me", timeout_ms: 1000, next_id: 0, usable: true, apis: [], secure: .None }
     std.sys.Poll.register_fd(mut conn.poll, conn.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable)) ?? ()
-    for api in [PRODUCE, FETCH, METADATA, LIST_OFFSETS, FIND_COORDINATOR, OFFSET_FETCH, OFFSET_COMMIT] {
+    for api in [PRODUCE, INIT_PRODUCER_ID, FETCH, METADATA, LIST_OFFSETS, FIND_COORDINATOR, OFFSET_FETCH, OFFSET_COMMIT] {
         conn.apis.push(ApiRange { api_key: api, min_version: 0, max_version: 99 })
     }
     c.peers.push_linear(Peer { address: address_of(broker), conn: move conn })

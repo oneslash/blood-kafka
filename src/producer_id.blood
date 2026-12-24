@@ -1,0 +1,53 @@
+/// The idempotent producer (KIP-98): Kafka finds a batch that it already has, and does not store it again.
+namespace kafka
+
+priv const INIT_PRODUCER_ID: i16 = 22
+
+/// Identifies a batch in its partition.
+@derive(Copy, Eq, Show)
+struct Sequence {
+    /// -1 if Kafka does not look for a second copy.
+    producer_id: i64,
+    /// Kafka refuses a batch with an older epoch.
+    epoch: i16,
+    /// The number of the first record. In each epoch, the numbers start at 0 and have no gaps.
+    number: i32,
+}
+
+priv const NO_SEQUENCE: Sequence = Sequence { producer_id: -1, epoch: -1, number: -1 }
+
+/// For the next batch, after Kafka stored a batch with `count` records.
+fn Sequence.after(s: Sequence, count: u64) -> Sequence {
+    // After the largest i32, the numbers start at 0 again.
+    let number = (s.number.to_u64() + count) & 0x7fff_ffff
+    Sequence { producer_id: s.producer_id, epoch: s.epoch, number: number.to_i32() }
+}
+
+/// For the next batch, if we do not know what Kafka has. `.None` if this needs a new producer ID.
+fn Sequence.next_epoch(s: Sequence) -> Option<Sequence> {
+    if s.epoch == std.i16.MAX { return .None }
+    .Some(Sequence { producer_id: s.producer_id, epoch: s.epoch + 1, number: 0 })
+}
+
+/// Request body, v4.
+priv fn write_init_producer_id(mut w: std.bytes.Bytes) {
+    write_null(mut w) // transactional ID
+    write_i32(mut w, std.i32.MAX) // time limit of a transaction
+    write_i64(mut w, -1) // no producer ID yet
+    write_i16(mut w, -1) // no epoch yet
+    write_no_tags(mut w)
+}
+
+/// The first sequence of the new producer ID.
+priv fn decode_init_producer_id(frame: [u8]) -> Sequence fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let error_code = read_i16(mut r)?
+    let producer_id = read_i64(mut r)?
+    let epoch = read_i16(mut r)?
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    if error_code != 0 { fail .Broker(error_code) }
+    if producer_id < 0 || epoch < 0 { fail .Malformed }
+    Sequence { producer_id, epoch, number: 0 }
+}
