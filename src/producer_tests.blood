@@ -374,7 +374,7 @@ test "all steps of one call have one time limit" {
         defer p.close()
         let before = std.sys.Clock.now()
         assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Err(.TimedOut)), (1, [1], .Err(.TimedOut))])
-        assert ms_since(before) == 1000
+        assert ms_since(before) <= 1000
         let before = std.sys.Clock.now()
         assert send(mut p, values(["a"])) == .Err(.TimedOut)
         assert ms_since(before) == 1000
@@ -441,6 +441,60 @@ test "send: a silent broker leaves time for the others" {
     }
 }
 
+test "send: a broker that does not read leaves time for a new try" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(0, 0, 100), (1, 0, 200)]))
+        provide { FrozenNet(p.cluster.peers[1].conn.fd.borrow().raw_fd()) } {
+            let before = std.sys.Clock.now()
+            assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Ok(100)), (1, [1], .Ok(200))])
+            // Half of the time for broker 2, and the time between two tries.
+            assert ms_since(before) == 600
+        }
+    }
+}
+
+test "send: without new metadata, the old leader still gets its request" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        one.answer(produced(TOPIC_ID, [(0, NOT_ENOUGH_REPLICAS, -1)]))
+        one.answer(no_metadata())
+        one.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(100))])
+    }
+}
+
+test "a slow DNS lookup is the last step" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        provide { SlowDns } {
+            let before = std.sys.Clock.now()
+            assert producer_error(["broker-1:9092", "broker-2:9092"]) == .Some(.TimedOut)
+            assert ms_since(before) == 31_000
+
+            // We still know that Kafka does not have the records.
+            let p = producer([1, 2])
+            defer p.close()
+            let one = fake_broker(mut p.cluster, 1)?
+            defer one.close()
+            one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1)]))
+            one.answer(no_metadata())
+            assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Broker(NOT_LEADER)))])
+        }
+    }
+}
+
 test "each broker has all the time for its answer" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = producer([1, 2])
@@ -457,6 +511,31 @@ test "each broker has all the time for its answer" {
         assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Ok(100)), (1, [1], .Ok(200))])
         assert ms_since(before) == 900
     }
+}
+
+/// The socket `frozen` does not take any data.
+priv layer FrozenNet(frozen: i32): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if fd.borrow().raw_fd() != frozen { return std.sys.Net.send_from(fd, tx, from)? }
+        std.sys.Clock.sleep(std.time.millis(1))
+        fail std.sys.io_of(std.os.EAGAIN, "")
+    }
+    ..
+}
+
+/// Each lookup takes 31 seconds.
+priv layer SlowDns: std.sys.Dns needs { std.sys.Dns, std.sys.Clock } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        std.sys.Clock.sleep(std.time.millis(31_000))
+        std.sys.Dns.resolve(host)?
+    }
+}
+
+/// The broker cannot answer the question for metadata.
+priv fn no_metadata() -> Vec<u8> {
+    let answer = metadata_with(TOPIC_ID, [])
+    answer[answer.len() - 2] = 29 // the error code
+    answer
 }
 
 /// Nobody answers at the addresses of these brokers.

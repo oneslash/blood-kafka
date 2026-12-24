@@ -464,6 +464,7 @@ priv fn dial(host: str, port: u16, deadline: u64) -> std.os.Fd
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock }
     fails { Error }
 {
+    if std.sys.Clock.now() >= deadline { fail .TimedOut }
     let hosts = std.sys.Dns.resolve(host) catch { _ => fail Error.HostNotFound }
     let addrs = std.sys.SocketAddr.from_dns(hosts, port) catch { std.Malformed { .. } => fail Error.HostNotFound }
     let last: Error = .HostNotFound

@@ -133,9 +133,10 @@ pub fn Producer.send(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResu
     p.send_once(mut batches, until)
     while batches.find_index({ b => !b.done }) is .Some(_) && deadline_after(SEND_AGAIN_MS) < until {
         std.sys.Clock.sleep(std.time.millis(SEND_AGAIN_MS.to_i64()))
-        // If no broker answers, the next try uses the old leaders.
-        p.refresh(mut batches, until) ?? ()
-        p.send_once(mut batches, until)
+        // If no broker answers, the next try uses the old leaders. It needs time too.
+        p.refresh(mut batches, share(until, 2)) ?? ()
+        // A slow DNS lookup can use all the time.
+        if std.sys.Clock.now() < until { p.send_once(mut batches, until) }
     }
     let results: Vec<SendResult> = []
     for b in batches {
@@ -317,8 +318,8 @@ priv fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     for n in 0..peers.len() {
         let (id, i) = peers[n]
         let mine = waiting_for(batches, id)
-        // A broker that does not read its request leaves time for the others.
-        p.cluster.peers[i].conn.until = share(until, peers.len() - n)
+        // A broker that does not read its request leaves time for the others, and for a new try.
+        p.cluster.peers[i].conn.until = share(until, peers.len() - n + 1)
         try {
             let s = p.cluster.peers[i].conn.send_produce(p.acks, requests(batches, mine), ms_until(until))?
             // For the answer, each broker has all the time.

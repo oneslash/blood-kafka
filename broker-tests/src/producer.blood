@@ -128,11 +128,11 @@ priv fn broker_freezes(mut c: kafka.Connection)
         connection: kafka.Config { timeout_ms: 4000 },
     })?
     defer p.close()
-    assert send_numbers(mut p, "freezes", 1, 25)?.len() == 25
-
     // The buffers of the network cannot take all of this.
     let records: Vec<kafka.ProducerRecord> = []
     for _ in 0..25u64 { records.push(kafka.ProducerRecord.new("freezes", .None, .Some(Vec.filled<u8>(900_000, 1)), [])) }
+    // Broker 2 closes a connection after 2 seconds without a request, so do nothing slow after this.
+    assert send_numbers(mut p, "freezes", 1, 25)?.len() == 25
     let _ = docker(["compose", "pause", "kafka2"])?
     let before = std.sys.Clock.now()
     let results = p.send(records)?
