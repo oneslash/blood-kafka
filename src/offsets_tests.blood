@@ -1,9 +1,12 @@
-/// The answers are from a real Kafka 4.4.0. Kafka 3.8.1 sends the same format.
+/// The answers are from a real Kafka 4.4.0. Kafka 3.8.1 sends the same format, but it does not have
+/// OffsetCommit v10.
 namespace kafka
+
+priv fn topic(name: str) -> Topic { Topic { name: name.clone(), id: b"0123456789abcdef" } }
 
 priv fn orders(offsets: [(i32, i64)]) -> Vec<PartitionOffset> {
     let all: Vec<PartitionOffset> = []
-    for (partition, offset) in offsets { all.push(PartitionOffset { topic: "orders", partition, offset }) }
+    for (partition, offset) in offsets { all.push(PartitionOffset { topic: topic("orders"), partition, offset }) }
     all
 }
 
@@ -11,7 +14,7 @@ priv fn orders(offsets: [(i32, i64)]) -> Vec<PartitionOffset> {
 priv fn summary(results: [OffsetResult]) -> Vec<(i32, i16, i64)> {
     let all: Vec<(i32, i16, i64)> = []
     for r in results {
-        assert r.topic == "orders"
+        assert r.topic.matches(topic("orders"))
         all.push((r.partition, r.error_code, r.offset))
     }
     all
@@ -24,7 +27,7 @@ priv fn decoded(api_key: i16, frame: [u8]) -> Result<Vec<(i32, i16, i64)>, Error
         } else if api_key == OFFSET_FETCH {
             decode_offset_fetch(frame)?
         } else {
-            decode_offset_commit(frame)?
+            decode_offset_commit(8, frame)?
         }
         .Ok(summary(results))
     } catch { e => .Err(e) }
@@ -70,11 +73,22 @@ test "OffsetCommit v8" {
 
     // Two topics. The partitions of a topic do not have to be next to each other.
     let partitions = orders([(0, 2)])
-    partitions.push(PartitionOffset { topic: "a", partition: 0, offset: 1 })
-    partitions.push(PartitionOffset { topic: "orders", partition: 2, offset: 5_000_000_000 })
+    partitions.push(PartitionOffset { topic: topic("a"), partition: 0, offset: 1 })
+    partitions.push(PartitionOffset { topic: topic("orders"), partition: 2, offset: 5_000_000_000 })
     let w = std.bytes.Bytes.new()
-    write_offset_commit(mut w, "billing", partitions)
+    write_offset_commit(mut w, 8, "billing", partitions)
     assert w.view_of() == b"\x08billing\xff\xff\xff\xff\x01\x00\x03\x07orders\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\xff\xff\xff\xff\x00\x00\x00\x00\x00\x02\x00\x00\x00\x01\x2a\x05\xf2\x00\xff\xff\xff\xff\x00\x00\x00\x02a\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\xff\xff\xff\xff\x00\x00\x00\x00"
+}
+
+test "OffsetCommit v10" {
+    // Error 100: Kafka does not know this topic ID.
+    let frame = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00\x020123456789abcdef\x02\x00\x00\x00\x02\x00\x64\x00\x00\x00"
+    let results = decode_offset_commit(10, frame)?
+    assert summary(results) == [(2, 100, -1)] && results[0].topic is .Id(_)
+
+    let w = std.bytes.Bytes.new()
+    write_offset_commit(mut w, 10, "billing", orders([(2, 1)]))
+    assert w.view_of() == b"\x08billing\xff\xff\xff\xff\x01\x00\x020123456789abcdef\x02\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x01\xff\xff\xff\xff\x00\x00\x00\x00"
 }
 
 priv fn coordinator(frame: [u8]) -> Result<Address, Error> {

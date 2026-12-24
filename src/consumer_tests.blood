@@ -152,7 +152,8 @@ priv fn offsets_answer(api_key: i16, partitions: [(i32, i16, i64)]) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
     w.push_bytes(b"\x00\x00\x00\x00\x00")
     if api_key == OFFSET_FETCH { w.push_bytes(b"\x02\x02g") }
-    w.push_bytes(b"\x02\x02t")
+    write_len(mut w, 1)
+    if api_key == OFFSET_COMMIT { w.push_bytes(TOPIC_ID) } else { write_bytes(mut w, "t") }
     write_len(mut w, partitions.len())
     for (partition, error_code, offset) in partitions {
         write_i32(mut w, partition)
@@ -191,7 +192,7 @@ priv fn fetch_of(partitions: [(i32, i64)], max_wait_ms: u32) -> Vec<u8> {
 
 priv fn offsets_of(partitions: [(i32, i64)]) -> Vec<PartitionOffset> {
     let all: Vec<PartitionOffset> = []
-    for (partition, offset) in partitions { all.push(PartitionOffset { topic: "t", partition, offset }) }
+    for (partition, offset) in partitions { all.push(PartitionOffset { topic: Topic { name: "t", id: TOPIC_ID }, partition, offset }) }
     all
 }
 
@@ -211,7 +212,7 @@ priv fn saved_of(partitions: [i32]) -> Vec<u8> {
 
 priv fn commit_of(partitions: [(i32, i64)]) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
-    write_offset_commit(mut w, "g", offsets_of(partitions))
+    write_offset_commit(mut w, 10, "g", offsets_of(partitions))
     w.into_vec()
 }
 
@@ -590,12 +591,22 @@ test "a topic that is created again does not use the old offsets" {
         // There is nothing to save.
         assert commit_error(mut c) is .None
 
-        // The topic is created again before `commit`. The coordinator cannot see this.
+        // The topic is created again before `commit`.
         c.seek("t", 0, 5)?
         let _ = one.requests()?
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         assert commit_error(mut c) is .None
         assert one.requests()?.len() == 1
+        assert next_offsets(c) == (NO_OFFSET, NO_OFFSET)
+
+        // The topic is created again while `commit` runs, so the coordinator does not know the old ID.
+        c.seek("t", 0, 5)?
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(coordinator_is(1))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, unknown_topic_id, 0)]))
+        assert commit_error(mut c) == .Some(.Broker(unknown_topic_id))
+        one.answer(metadata_with(b"fedcba9876543210", [1, 1]))
+        assert commit_error(mut c) is .None
         assert next_offsets(c) == (NO_OFFSET, NO_OFFSET)
     }
 }
@@ -898,8 +909,13 @@ test "commit waits for the coordinator" {
 
 test "wrong answers are errors" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        // Not all partitions, one of them two times, and one that we did not ask for.
-        let answers: Vec<Vec<(i32, i16, i64)>> = [[(0, 0, 0)], [(0, 0, 0), (0, 0, 0)], [(0, 0, 0), (2, 0, 0)]]
+        // Not all partitions, one of them two times, one that we did not ask for, and another topic.
+        let answers: Vec<Vec<u8>> = []
+        let wrong: Vec<Vec<(i32, i16, i64)>> = [[(0, 0, 0)], [(0, 0, 0), (0, 0, 0)], [(0, 0, 0), (2, 0, 0)]]
+        for partitions in wrong { answers.push(offsets_answer(OFFSET_COMMIT, partitions)) }
+        let other_topic = offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 0, 0)])
+        other_topic[6] ^= 1 // the topic ID
+        answers.push(move other_topic)
         for answer in answers {
             let c = consumer(.Fail, .Some("g"))
             defer c.close()
@@ -907,7 +923,7 @@ test "wrong answers are errors" {
             defer one.close()
             one.answer(metadata_with(TOPIC_ID, [1, 2]))
             one.answer(coordinator_is(1))
-            one.answer(offsets_answer(OFFSET_COMMIT, answer))
+            one.answer(answer)
             assert commit_error(mut c) == .Some(.Malformed)
         }
         let c = consumer(.Fail, .None)

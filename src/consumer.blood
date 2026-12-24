@@ -405,7 +405,7 @@ priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64)
     let wanted: Vec<PartitionOffset> = []
     for p in c.positions {
         if p.offset == NO_OFFSET && p.leader == leader {
-            wanted.push(PartitionOffset { topic: p.topic.name.clone(), partition: p.partition, offset: time })
+            wanted.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: time })
         }
     }
     let i = c.cluster.leader(leader, NO_LIMIT)?
@@ -438,7 +438,9 @@ priv fn checked(
     if results.len() != wanted.len() { fail .Malformed }
     let all: Vec<Checked> = []
     for r in results {
-        let .Some(position) = position_of(positions, r.topic, r.partition) else { fail .Malformed }
+        let .Some(position) = positions.find_index { p => p.partition == r.partition && r.topic.matches(p.topic) } else {
+            fail .Malformed
+        }
         if all.find_index({ a => a.position == position }) is .Some(_) { fail .Malformed }
         all.push(Checked { position, error_code: r.error_code, offset: r.offset })
     }
@@ -531,7 +533,7 @@ priv fn Consumer.load_saved_offsets(mut c: Consumer, mut positions: Vec<Position
     let .Some(group) = c.group.clone() else { return }
     let wanted: Vec<PartitionOffset> = []
     for p in positions {
-        wanted.push(PartitionOffset { topic: p.topic.name.clone(), partition: p.partition, offset: 0 })
+        wanted.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: 0 })
     }
     let i = c.coordinator_peer(group)?
     let results = c.cluster.peers[i].conn.offset_fetch(group, wanted)?
@@ -548,7 +550,7 @@ priv fn Consumer.commit_once(mut c: Consumer, group: str)
     fails { Error }
 {
     if c.not_saved().is_empty() { return }
-    // The request has the topic name, but not its ID. If the topic was deleted and created again, this
+    // An old broker gets only the topic name, not its ID. If the topic was deleted and created again, this
     // removes the old offsets.
     c.refresh()?
     let wanted = c.not_saved()
@@ -571,7 +573,7 @@ priv fn Consumer.not_saved(c: Consumer) -> Vec<PartitionOffset> {
     let all: Vec<PartitionOffset> = []
     for p in c.positions {
         if p.offset != NO_OFFSET && p.offset != p.saved {
-            all.push(PartitionOffset { topic: p.topic.name.clone(), partition: p.partition, offset: p.offset })
+            all.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: p.offset })
         }
     }
     all
