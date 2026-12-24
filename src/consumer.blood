@@ -112,7 +112,7 @@ pub linear struct Consumer {
 
 /// Connects, and finds the first offset of each partition.
 pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     if config.topics.is_empty() { fail .InvalidInput }
@@ -152,7 +152,7 @@ pub fn Consumer.close(move c: Consumer) needs { std.sys.Net, std.sys.Poll } {
 /// If a batch is damaged or too large, all tries fail. Then use `seek` to go past the end of this
 /// batch. Kafka always sends full batches, so a small step can give the same batch again.
 pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { PollError }
 {
     try { c.poll_twice()? } catch { e => {
@@ -170,7 +170,7 @@ pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
 /// Fails with `InvalidInput` if the consumer has no group. It waits for the group for at most
 /// `connection.timeout_ms`. After an error, you can call it again.
 pub fn Consumer.commit(mut c: Consumer)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let .Some(group) = c.config.group.clone() else { fail .InvalidInput }
@@ -199,7 +199,7 @@ priv fn parse_host(s: str) -> Address fails { Error } {
 
 /// The part of `open` that needs the network.
 fn Consumer.prepare(mut c: Consumer)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let m = c.load_metadata()?
@@ -257,7 +257,7 @@ priv fn can_retry(e: Error) -> bool { e is .Broker(_) | .HostNotFound | .TimedOu
 
 /// Gets new metadata.
 priv fn Consumer.refresh(mut c: Consumer)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let m = c.load_metadata()?
@@ -265,7 +265,7 @@ priv fn Consumer.refresh(mut c: Consumer)
 }
 
 priv fn Consumer.load_metadata(mut c: Consumer) -> Metadata
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let names: Vec<str> = []
@@ -315,7 +315,7 @@ priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) fails { Error } {
 
 /// The index of an open connection to this address. This can change the other indexes.
 priv fn Consumer.peer(mut c: Consumer, a: Address) -> u64
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     if c.peers.find_index({ p => p.address == a }) is .Some(i) {
@@ -335,7 +335,7 @@ priv fn close_peer(move p: Peer) needs { std.sys.Net, std.sys.Poll } {
 
 /// Same as `peer`, for the broker with this `node_id`.
 priv fn Consumer.leader(mut c: Consumer, id: i32) -> u64
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let .Some(i) = c.nodes.find_index { n => n.id == id } else {
@@ -358,7 +358,7 @@ priv fn Consumer.leaders(c: Consumer, only_no_offset: bool) -> Vec<i32> {
 
 /// Uses `start` for the positions without an offset.
 priv fn Consumer.find_offsets(mut c: Consumer)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     for id in c.leaders(true) {
@@ -413,7 +413,7 @@ priv fn Consumer.checked(
 }
 
 priv fn Consumer.poll_twice(mut c: Consumer) -> Vec<PartitionRecords>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     c.failed = .None
@@ -431,7 +431,7 @@ priv fn Consumer.poll_twice(mut c: Consumer) -> Vec<PartitionRecords>
 
 /// One fetch from each leader. Changes the positions only if all of them are successful.
 priv fn Consumer.poll_once(mut c: Consumer) -> Vec<PartitionRecords>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     c.find_offsets()?
@@ -525,7 +525,7 @@ priv fn Consumer.use_responses(mut c: Consumer, responses: [FetchResponse]) -> V
 }
 
 priv fn Consumer.load_saved_offsets(mut c: Consumer, group: str)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let wanted: Vec<PartitionOffset> = []
@@ -553,7 +553,7 @@ priv fn Consumer.load_saved_offsets(mut c: Consumer, group: str)
 }
 
 priv fn Consumer.commit_once(mut c: Consumer, group: str)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let wanted: Vec<PartitionOffset> = []
@@ -578,7 +578,7 @@ priv fn Consumer.commit_once(mut c: Consumer, group: str)
 
 /// The index of an open connection to the coordinator.
 priv fn Consumer.coordinator_peer(mut c: Consumer, group: str) -> u64
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     if c.coordinator is .None { c.coordinator = .Some(c.find_coordinator(group)?) }
@@ -587,7 +587,7 @@ priv fn Consumer.coordinator_peer(mut c: Consumer, group: str) -> u64
 }
 
 priv fn Consumer.find_coordinator(mut c: Consumer, group: str) -> Address
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let last: Error = .Broker(COORDINATOR_NOT_AVAILABLE)

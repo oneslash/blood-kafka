@@ -32,10 +32,10 @@ priv const APIS: [u8; 22] =
 priv const EMPTY_METADATA: [u8; 15] = b"\x00\x00\x00\x00\x00\x01\x00\xff\xff\xff\xff\x01\x00\x00\x00"
 
 priv fn start_error(move fd: std.os.Fd, config: Config) -> Option<Error>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     try {
-        let c = open_connection(move fd, config)?
+        let c = open_connection(move fd, "localhost", config)?
         c.close()
         .None
     } catch { e => .Some(e) }
@@ -72,11 +72,11 @@ test "the newest common version" {
 }
 
 test "the connection sends complete frames and increases the correlation ID" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let (client, server) = std.sim.SimNet.pair()?
         defer std.sys.Net.close_quiet(move server)
         answer_with(server, response(0, APIS))
-        let c = open_connection(move client, Config { client_id: "me" })?
+        let c = open_connection(move client, "localhost", Config { client_id: "me" })?
         defer c.close()
         // Length 32, API 18 v4, ID 0, client "me", no tags, name, version, no tags.
         let hello = b"\x00\x00\x00\x20\x00\x12\x00\x04\x00\x00\x00\x00\x00\x02me\x00\x0cblood-kafka\x060.1.0\x00"
@@ -99,13 +99,13 @@ test "the connection sends complete frames and increases the correlation ID" {
 }
 
 test "KIP-511: the connection uses ApiVersions v3 for an old broker" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let (client, server) = std.sim.SimNet.pair()?
         defer std.sys.Net.close_quiet(move server)
         // Error 35, one API in the v0 format: ApiVersions v0 to v3.
         answer_with(server, response(0, b"\x00\x23\x00\x00\x00\x01\x00\x12\x00\x00\x00\x03"))
         answer_with(server, response(1, APIS))
-        let c = open_connection(move client, Config {})?
+        let c = open_connection(move client, "localhost", Config {})?
         defer c.close()
         let sent = received(server)?
         let second = sent.len() / 2
@@ -131,7 +131,7 @@ test "the handshake fails and closes the socket" {
         ([], .TimedOut),
         (response(0, APIS)[0..20].to_vec(), .TimedOut),
     ]
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         for (answer, want) in cases {
             let (client, server) = std.sim.SimNet.pair()?
             defer std.sys.Net.close_quiet(move server)
@@ -147,11 +147,11 @@ test "the handshake fails and closes the socket" {
 }
 
 test "a request stops at its time limit, and the connection is not usable after it" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let (client, server) = std.sim.SimNet.pair()?
         defer std.sys.Net.close_quiet(move server)
         answer_with(server, response(0, APIS))
-        let c = open_connection(move client, Config { timeout_ms: 2000 })?
+        let c = open_connection(move client, "localhost", Config { timeout_ms: 2000 })?
         defer c.close()
 
         let before = std.sys.Clock.now()
@@ -172,11 +172,11 @@ test "a request stops at its time limit, and the connection is not usable after 
 }
 
 test "the broker closes the connection" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let (client, server) = std.sim.SimNet.pair()?
         defer std.sys.Net.close_quiet(move server)
         answer_with(server, response(0, APIS))
-        let c = open_connection(move client, Config {})?
+        let c = open_connection(move client, "localhost", Config {})?
         defer c.close()
         // Half of an answer, then the end of the stream.
         answer_with(server, response(1, EMPTY_METADATA)[0..10])
@@ -187,11 +187,11 @@ test "the broker closes the connection" {
 }
 
 test "an error code for the full response is an error, and the connection stays usable" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let (client, server) = std.sim.SimNet.pair()?
         defer std.sys.Net.close_quiet(move server)
         answer_with(server, response(0, APIS))
-        let c = open_connection(move client, Config {})?
+        let c = open_connection(move client, "localhost", Config {})?
         defer c.close()
         let refused = EMPTY_METADATA
         refused[13] = 29
@@ -203,7 +203,7 @@ test "an error code for the full response is an error, and the connection stays 
 }
 
 test "the network can split and delay all data" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         for seed in 0..20u64 {
             std.sim.TapeCtrl.seed(seed)
             let (client, server) = std.sim.SimNet.pair()?
@@ -211,7 +211,7 @@ test "the network can split and delay all data" {
             answer_with(server, response(0, APIS))
             answer_with(server, response(1, EMPTY_METADATA))
             std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 3 })
-            let c = open_connection(move client, Config { client_id: "me" })?
+            let c = open_connection(move client, "localhost", Config { client_id: "me" })?
             defer c.close()
             assert c.metadata([])?.correlation_id == 1
             std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
@@ -224,6 +224,7 @@ test "the network can split and delay all data" {
 test "connect tries all addresses of the host" {
     provide {
         std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory,
+        std.sys.Random.Fixed,
     } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
@@ -239,7 +240,7 @@ test "connect tries all addresses of the host" {
 }
 
 priv fn connect_error(host: str, port: u16) -> Option<Error>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     try {
         let c = Connection.connect(host, port, Config {})?

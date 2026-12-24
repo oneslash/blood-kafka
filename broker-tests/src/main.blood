@@ -15,12 +15,13 @@ priv const UNKNOWN_TOPIC: i16 = 3
 
 pub fn broker_tests.main()
     needs {
-        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio,
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots,
+        std.sys.Process, std.sys.Stdio,
     }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
     // Broker 1 is the leader of both partitions.
-    create_topics("1,1", "records large from-java compressed java-gzip java-snappy java-lz4 java-zstd turns")?
+    create_topics("1,1", "records large large-tls from-java compressed java-gzip java-snappy java-lz4 java-zstd turns")?
     // Each broker is the leader of one partition. Both brokers have both partitions.
     create_topics("1:2,2:1", "two-brokers one-is-quiet")?
 
@@ -39,17 +40,18 @@ pub fn broker_tests.main()
     passed("the Java consumer reads our gzip, snappy, lz4 and zstd")
     we_read_java_compression(mut c)?
     passed("we read gzip, snappy, lz4 and zstd of the Java producer")
-    large_batches(mut c)?
+    large_batches(mut c, "large")?
     passed("requests and responses of 2 MB")
     nothing_to_fetch(mut c)?
     passed("fetch without new records, and an offset out of range")
+    test_security()?
     test_consumer(mut c)?
     broker_stops(mut c)?
     passed("the broker stops")
 }
 
 priv fn metadata(mut c: kafka.Connection)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error }
 {
     let unknown = c.metadata(["no-such-topic"])?
@@ -192,11 +194,12 @@ priv fn we_read_java_compression(mut c: kafka.Connection)
 }
 
 /// One socket write or read cannot take all of the data.
-priv fn large_batches(mut c: kafka.Connection)
+/// Writes about 1 MB to each partition of this empty topic, and reads it.
+priv fn large_batches(mut c: kafka.Connection, name: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { kafka.Error }
 {
-    let topic = topic_named(mut c, "large")?
+    let topic = topic_named(mut c, name)?
     let batches: Vec<kafka.ProducePartitionRequest> = []
     for partition in 0..2i32 {
         let b = kafka.BatchBuilder.new()
@@ -235,7 +238,7 @@ priv fn nothing_to_fetch(mut c: kafka.Connection)
 }
 
 priv fn broker_stops(mut c: kafka.Connection)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
     fails { std.sys.IoError, std.sys.Nonzero }
 {
     let _ = docker(["compose", "kill", "kafka"])?

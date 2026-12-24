@@ -1,0 +1,237 @@
+/// `connection_tests.blood` explains the simulated broker. The certificates in `test-data/tls` are
+/// valid from 1970 to 2099. The broker is "localhost", and its private key is 32 bytes with the value 7.
+namespace kafka
+
+priv struct Certificates {
+    trusted: Tls,
+    broker: Vec<u8>,
+}
+
+priv fn certificates() -> Certificates needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let trusted = Tls.from_pem(std.sys.Fs.read("test-data/tls/ca.pem")?)?
+    Certificates { trusted, broker: std.sys.Fs.read("test-data/tls/broker.der")? }
+}
+
+priv fn config(trusted: Tls) -> Config {
+    Config { client_id: "me", timeout_ms: 1000, tls: .Some(trusted.clone()) }
+}
+
+/// For cases that stop the test. The call to itself only gives the compiler a value.
+priv fn impossible<T: ?Discard>(problem: str) -> T {
+    assert problem == ""
+    impossible<T>("again: ${problem}")
+}
+
+/// Both ends of a TLS handshake after the first answer of the broker.
+priv struct Started {
+    client: tls.TlsHandshake,
+    broker: tls.ServerHandshake,
+    /// Data for the client.
+    answer: std.bytes.Bytes,
+    /// The number of bytes that the client sent.
+    sent: u64,
+}
+
+/// Starts TLS in memory with a client that connects to `host`, and sends the answer to `fd`.
+///
+/// The answer depends on what the client sends. The simulated time and random bytes are always the
+/// same, so the real client sends the same data as this one, and it can use the same answer.
+priv fn send_tls_answer(fd: std.os.Fd, host: str, certs: Certificates) -> Started
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    let seed: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut seed, random_bytes(32) ?? [])
+    let server_name = tls.ServerName.parse(host) catch { e => impossible(std.text.show(e)) }
+    let settings = tls.ClientConfig { server_name, roots: certs.trusted.roots.clone() }
+    let hello = std.bytes.Bytes.new()
+    let nothing = std.bytes.Bytes.new()
+    let start = tls.TlsHandshake.client(move settings, seed, std.sys.Clock.wall())
+    let first = start.step(mut nothing, mut hello) catch { e => impossible(std.text.show(e)) }
+    let sent = hello.len()
+    let client: tls.TlsHandshake = match move first {
+        .NeedMore { hs } => hs,
+        .Established { session, peer: _ } => { session.abort(); impossible("too early") }
+    }
+
+    let key = tls.ServerKey.ed25519([7; 32])
+    let identity = tls.ServerIdentity { chain: [certs.broker.clone()], key, names: ["localhost"] }
+    let settings = tls.ServerConfig { identities: [identity], fallback: .Some(0) }
+    let listener = tls.TlsServer.from_config(move settings) catch { e => impossible(std.text.show(e)) }
+    let answer = std.bytes.Bytes.new()
+    let second = listener.handshake([1; 32]).step(mut hello, mut answer) catch { e => impossible(std.text.show(e)) }
+    listener.close()
+    let broker: tls.ServerHandshake = match move second {
+        .NeedMore { hs } => hs,
+        .Established { session, peer: _ } => { session.abort(); impossible("too early") }
+    }
+    answer_with(fd, answer.view_of())
+    Started { client, broker, answer, sent }
+}
+
+/// Does the full handshake. Returns the end of the broker, and the number of bytes that the client
+/// sends in the handshake.
+priv fn accept_tls(fd: std.os.Fd, certs: Certificates) -> (tls.Session, u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    let Started { client, broker, answer, sent } = send_tls_answer(fd, "localhost", certs)
+    let finished = std.bytes.Bytes.new()
+    let last: tls.Progress = client.step(mut answer, mut finished) catch { e => impossible(std.text.show(e)) }
+    match move last {
+        .Established { session, peer: _ } => session.abort(),
+        .NeedMore { hs } => { let _ = hs.abort(); assert false }
+    }
+    sent += finished.len()
+    let nothing = std.bytes.Bytes.new()
+    let last: tls.ServerProgress = broker.step(mut finished, mut nothing) catch { e => impossible(std.text.show(e)) }
+    match move last {
+        .Established { session, peer: _ } => (session, sent),
+        .NeedMore { hs } => { let _ = hs.abort(); impossible("too late") }
+    }
+}
+
+/// Encrypts these bytes as one record and sends them.
+priv fn send_record(mut s: tls.Session, fd: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(tls.sealed_len(data.len()))
+    assert s.seal(data, mut out) is .Ok(_)
+    answer_with(fd, out.view_of())
+}
+
+priv fn tls_start_error(move fd: std.os.Fd, host: str, trusted: Tls) -> Option<Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let c = open_connection(move fd, host, config(trusted))?
+        c.close()
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "Tls.from_pem needs a certificate" {
+    for wrong in ["", "no certificate", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"] {
+        let error: Option<Error> = try {
+            let _ = Tls.from_pem(wrong)?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.InvalidInput)
+    }
+}
+
+test "TLS encrypts all requests and decrypts all answers" {
+    let certs = provide { std.sys.SystemFs } { certificates()? }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        let (broker, handshake) = accept_tls(server, certs)
+        defer broker.abort()
+        send_record(mut broker, server, response(0, APIS))
+        // One answer in many records.
+        let answer = response(1, EMPTY_METADATA)
+        for i in 0..answer.len() { send_record(mut broker, server, answer[i..i + 1]) }
+        // Two answers in one record.
+        let two = response(2, EMPTY_METADATA)
+        two.push_bytes(response(3, EMPTY_METADATA))
+        send_record(mut broker, server, two)
+        // The broker asks for new keys. The client must tell the broker before it uses them.
+        let out = std.bytes.Bytes.new()
+        assert broker.update_keys(.Requested, mut out) is .Ok(_)
+        answer_with(server, out.view_of())
+        send_record(mut broker, server, response(4, EMPTY_METADATA))
+        send_record(mut broker, server, response(5, EMPTY_METADATA))
+
+        let c = open_connection(move client, "localhost", config(certs.trusted)) catch { e => impossible(std.text.show(e)) }
+        for id in 1..6i32 {
+            let m: Metadata = c.metadata([]) catch { e => impossible(std.text.show(e)) }
+            assert m.correlation_id == id
+        }
+        c.close()
+
+        let sent = std.bytes.Bytes.from_vec(received(server)?)
+        assert !contains(sent.view_of(), "blood-kafka")
+        sent.consume(handshake)
+        let plain = std.bytes.Bytes.new()
+        let nothing = std.bytes.Bytes.new()
+        let last: tls.Opened = .Data
+        while last is .Data | .Handled { last = broker.open(mut sent, mut plain, mut nothing) ?? .NeedMore }
+        assert last == .PeerClosed
+        // ApiVersions, and 5 requests for metadata.
+        assert plain.len() == 36 + 5 * 21
+        assert contains(plain.view_of(), "blood-kafka")
+    }
+}
+
+test "a TLS connection ends" {
+    let certs = provide { std.sys.SystemFs } { certificates()? }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        for case in 0..3u64 {
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move server)
+            let (broker, _) = accept_tls(server, certs)
+            send_record(mut broker, server, response(0, APIS))
+            let c = open_connection(move client, "localhost", config(certs.trusted)) catch { e => impossible(std.text.show(e)) }
+            defer c.close()
+
+            let out = std.bytes.Bytes.with_capacity(tls.sealed_len(100))
+            let want: Error = .TimedOut
+            if case == 1 {
+                broker.close_notify_in_place(mut out)
+                want = .Closed
+            }
+            if case == 2 {
+                assert broker.seal(response(1, EMPTY_METADATA), mut out) is .Ok(_)
+                let damaged = out.view_of().to_vec()
+                damaged[10] ^= 1
+                out = std.bytes.Bytes.from_vec(move damaged)
+                want = .Tls(.BadRecordMac)
+            }
+            broker.abort()
+            answer_with(server, out.view_of())
+            assert metadata_call_error(mut c) == .Some(want)
+            assert metadata_call_error(mut c) == .Some(.Closed)
+        }
+    }
+}
+
+test "the client does not accept the certificate" {
+    let certs = provide { std.sys.SystemFs } { certificates()? }
+    let nobody = Tls { roots: tls.TrustStore.new() }
+    let cases: Vec<(str, Tls, tls.CertError)> = [
+        ("other.test", certs.trusted.clone(), .NameMismatch),
+        ("127.0.0.1", certs.trusted.clone(), .NameMismatch),
+        ("localhost", move nobody, .UnknownIssuer),
+    ]
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        for (host, trusted, want) in cases {
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move server)
+            let Started { client: other, broker, answer: _, sent: _ } = send_tls_answer(server, host, certs)
+            let _ = other.abort()
+            let _ = broker.abort()
+            assert tls_start_error(move client, host, trusted) == .Some(.Certificate(want))
+            // After its first message, the client sends an alert.
+            let sent = received(server)?
+            assert sent.len() > 5 + std.bytes.load_u16_be(sent, 3).to_u64()
+        }
+    }
+}
+
+test "the broker does not support TLS" {
+    let certs = provide { std.sys.SystemFs } { certificates()? }
+    let cases: Vec<(str, Vec<u8>, Error)> = [
+        ("localhost", [], .TimedOut),
+        ("localhost", response(0, APIS), .Tls(.BadRecord)),
+        // The alert of a broker that has only TLS 1.2.
+        ("localhost", b"\x15\x03\x03\x00\x02\x02\x46".to_vec(), .TlsAlert(70)),
+        ("not a name", [], .InvalidInput),
+    ]
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        for (host, answer, want) in cases {
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move server)
+            answer_with(server, answer)
+            assert tls_start_error(move client, host, certs.trusted) == .Some(want)
+        }
+        let (client, server) = std.sim.SimNet.pair()?
+        std.sys.Net.close_quiet(move server)
+        assert tls_start_error(move client, "localhost", certs.trusted) is .Some(.Closed | .Io(_))
+    }
+}

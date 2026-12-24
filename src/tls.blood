@@ -1,0 +1,113 @@
+/// TLS 1.3 for a connection. The package `tls` is not audited, so do not use it in production.
+namespace kafka
+
+/// The certificate authorities (CA) that we trust.
+///
+/// Load them one time, and use them for all connections: `system` can take half a second.
+pub struct Tls {
+    priv roots: tls.TrustStore,
+}
+
+/// The authorities that the operating system trusts.
+pub fn Tls.system() -> Tls needs { std.sys.TlsRoots } fails { Error } {
+    let roots = tls.TrustStore.system() catch { e => fail tls_error(e) }
+    Tls { roots }
+}
+
+/// Your own authorities, from PEM text. Fails with `InvalidInput` if it has no usable certificate.
+pub fn Tls.from_pem(pem: [u8]) -> Tls fails { Error } {
+    let roots = tls.TrustStore.from_pem(pem) catch { _ => fail Error.InvalidInput }
+    if roots.len() == 0 { fail .InvalidInput }
+    Tls { roots }
+}
+
+/// The TLS state of an open connection.
+struct Secure {
+    session: tls.Session,
+    /// Encrypted data from the socket.
+    encrypted: std.bytes.Bytes,
+    /// Decrypted data that nobody read yet.
+    plain: std.bytes.Bytes,
+}
+
+/// Returns the last message for the broker.
+fn Secure.close(move s: Secure) -> std.bytes.Bytes {
+    let Secure { session, encrypted: _, plain: _ } = move s
+    let bye = std.bytes.Bytes.new()
+    session.close_notify(mut bye)
+    bye
+}
+
+/// Does the TLS handshake. The certificate of the broker must be for `host`.
+fn Connection.start_tls(mut c: Connection, host: str, trusted: Tls)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let deadline = deadline_after(c.config.timeout_ms.to_u64())
+    let server_name = tls.ServerName.parse(host) catch { _ => fail Error.InvalidInput }
+    let seed: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut seed, random_bytes(32)?)
+    let config = tls.ClientConfig { server_name, roots: trusted.roots.clone() }
+
+    let encrypted = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let session = loop (hs: tls.TlsHandshake = tls.TlsHandshake.client(move config, seed, std.sys.Clock.wall())) {
+        let step = try { hs.step(mut encrypted, mut out)? } catch { e => {
+            // `out` has the alert that tells the broker about the problem.
+            c.send_raw(out, deadline) ?? ()
+            fail tls_error(e)
+        } }
+        match move step {
+            .Established { session, peer: _ } => break session,
+            .NeedMore { hs: waiting } => {
+                let moved: Result<(), Error> = try {
+                    c.send_raw(out, deadline)?
+                    out.clear()
+                    .Ok(c.receive_some(mut encrypted, READ_CHUNK, deadline)?)
+                } catch { e => .Err(e) }
+                if moved is .Err(e) {
+                    let _ = waiting.abort()
+                    fail e
+                }
+                continue(waiting)
+            }
+        }
+    }
+    c.set_secure(Secure { session, encrypted, plain: std.bytes.Bytes.new() })
+    c.send_raw(out, deadline)?
+}
+
+fn Connection.set_secure(mut c: Connection, move s: Secure) {
+    if std.mem.replace<Option<Secure>>(mut c.secure, .Some(move s)) is .Some(old) { let _ = old.close() }
+}
+
+/// Encrypts `data`.
+fn Secure.seal(mut s: Secure, data: std.bytes.Bytes) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(tls.sealed_len(data.len()))
+    if s.session.seal(data.view_of(), mut out) is .Err(e) { fail tls_error(e) }
+    out
+}
+
+/// Decrypts until `plain` has `size` bytes. Returns false if this needs more encrypted data.
+/// `out` gets the answers of TLS itself.
+fn Secure.fill(mut s: Secure, size: u64, mut out: std.bytes.Bytes) -> bool fails { Error } {
+    while s.plain.len() < size {
+        let opened = s.session.open(mut s.encrypted, mut s.plain, mut out) catch { e => fail tls_error(e) }
+        match opened {
+            .NeedMore => return false,
+            .Data | .Handled => (),
+            .PeerClosed => fail .Closed,
+        }
+    }
+    true
+}
+
+priv fn tls_error(e: tls.Error) -> Error {
+    match e {
+        .Cert { fault, depth: _ } => .Certificate(fault),
+        .Alert { code, at: _ } => .TlsAlert(code),
+        .Protocol { rule, at: _ } => .Tls(rule),
+        .Truncated { at: _ } => .Closed,
+        .Io { fault } => .Io(fault.kind),
+    }
+}
