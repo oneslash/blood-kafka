@@ -79,7 +79,8 @@ pub fn Connection.metadata(mut c: Connection, names: [str]) -> Metadata
 /// Sends record batches. This broker must be the leader of all the partitions.
 ///
 /// Each partition has its own error code. After an error of the connection, you cannot know if
-/// Kafka has the records.
+/// Kafka has the records. The same is true for some error codes of a partition: with `.All`, a time
+/// limit (7) or too few replicas (20) can mean that the leader has the records.
 pub fn Connection.produce(mut c: Connection, acks: Acks, topics: [ProduceTopicRequest]) -> ProduceResponse
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
@@ -399,7 +400,7 @@ priv fn Connection.wait(mut c: Connection, want: std.sys.InterestFlag, deadline:
 
 priv fn deadline_after(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * 1_000_000 }
 
-/// Tries all addresses of `host`.
+/// Tries all addresses of `host`. An address that does not answer leaves time for the others.
 priv fn dial(host: str, port: u16, deadline: u64) -> std.os.Fd
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock }
     fails { Error }
@@ -407,12 +408,12 @@ priv fn dial(host: str, port: u16, deadline: u64) -> std.os.Fd
     let hosts = std.sys.Dns.resolve(host) catch { _ => fail Error.HostNotFound }
     let addrs = std.sys.SocketAddr.from_dns(hosts, port) catch { std.Malformed { .. } => fail Error.HostNotFound }
     let last: Error = .HostNotFound
-    for addr in addrs {
+    for i in 0..addrs.len() {
         let now = std.sys.Clock.now()
         if now >= deadline { fail .TimedOut }
-        let left = deadline - now
+        let left = (deadline - now) / (addrs.len() - i)
         let timeout = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
-        let dialed: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .Some(timeout))?) } catch {
+        let dialed: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addrs[i], .Some(timeout))?) } catch {
             e => {
                 last = if e.kind is .TimedOut { .TimedOut } else { .Io(e.kind) }
                 .None

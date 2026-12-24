@@ -24,6 +24,8 @@ pub fn broker_tests.main()
     create_topics("1,1", "records large large-tls from-java compressed java-gzip java-snappy java-lz4 java-zstd turns")?
     // Each broker is the leader of one partition. Both brokers have both partitions.
     create_topics("1:2,2:1", "two-brokers one-is-quiet")?
+    // The same, but each partition is only on its leader.
+    create_topics("1,2", "one-copy")?
 
     let c = kafka.Connection.connect(HOST, PORT, kafka.Config { timeout_ms: 20_000 })?
     defer c.close()

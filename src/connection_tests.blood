@@ -231,11 +231,24 @@ test "connect tries all addresses of the host" {
         let port = std.sys.Net.local_port(listener)?
         std.sys.DnsTable.set("both.test", ["127.0.0.2", "127.0.0.1"])
         std.sys.DnsTable.set("wrong.test", ["127.0.0.2"])
+        std.sys.DnsTable.set("silent.test", ["127.0.0.2", "127.0.0.3", "127.0.0.4"])
 
         // The second address accepts the connection, but nothing answers the handshake.
         assert connect_error("both.test", port) == .Some(.TimedOut)
         assert connect_error("wrong.test", port) is .Some(.Io(_))
         assert connect_error("unknown.test", port) == .Some(.HostNotFound)
+
+        // The first address does not answer. It uses only half of the 30 seconds, and the handshake has
+        // its own time limit.
+        for host in [0x7f000002u32, 0x7f000003, 0x7f000004] {
+            std.sim.NetCtrl.partition_both(std.sim.Endpoint.any(), std.sim.Endpoint.host(host))
+        }
+        let before = std.sys.Clock.now()
+        assert connect_error("both.test", port) == .Some(.TimedOut)
+        assert std.sys.Clock.now() - before == 45_000_000_000
+        // If no address answers, they use all the time.
+        assert connect_error("silent.test", port) == .Some(.TimedOut)
+        assert std.sys.Clock.now() - before >= 74_999_999_000
     }
 }
 
