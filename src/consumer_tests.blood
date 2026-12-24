@@ -883,7 +883,7 @@ test "commit waits for the coordinator" {
         assert commit_error(mut c) is .None
         assert std.sys.Clock.now() - before == 200_000_000
 
-        // It stops at the time limit, which is 1 second.
+        // The limit is 1 second. After 0.9 seconds, there is no time for another try.
         c.seek("t", 0, 3)?
         one.answer(metadata)
         for _ in 0..20 {
@@ -892,7 +892,191 @@ test "commit waits for the coordinator" {
             one.answer(coordinator_is(2))
         }
         assert commit_error(mut c) == .Some(.Broker(NOT_COORDINATOR))
-        assert std.sys.Clock.now() - before == 1_200_000_000
+        assert std.sys.Clock.now() - before == 1_100_000_000
+    }
+}
+
+test "open, poll and commit end at their time limit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        let before = std.sys.Clock.now()
+        assert open_error(["broker-1:9092", "broker-2:9092", "broker-3:9092"], ["t"]) == .Some(.TimedOut)
+        assert ms_since(before) == 30_000
+
+        // Nobody accepts a connection. A `poll` can also wait 0.5 seconds for new records.
+        for connected in [false, true] {
+            let c = consumer(.Fail, .Some("g"))
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut c.cluster, 2)?
+            defer two.close()
+            // Or they accept it, but do not answer.
+            if !connected { for i in 0..2 { c.cluster.peers[i].conn.usable = false } }
+            let before = std.sys.Clock.now()
+            assert poll_summary(mut c) == .Err(.TimedOut)
+            assert ms_since(before) <= 1500
+            let before = std.sys.Clock.now()
+            assert commit_error(mut c) == .Some(.TimedOut)
+            assert ms_since(before) <= 1000
+        }
+
+        // The broker answers only the question for metadata.
+        let c = consumer(.Fail, .Some("g"))
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        let before = std.sys.Clock.now()
+        assert commit_error(mut c) == .Some(.TimedOut)
+        assert ms_since(before) <= 1000
+    }
+}
+
+test "poll: a leader that does not answer leaves time for the new one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        two.answer(fetched([(1, 0, records_from(20, 1)?)]))
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, records_from(21, 1)?)]))
+        let before = std.sys.Clock.now()
+        assert poll_summary(mut c) == .Ok([(1, 20, 1), (0, 10, 1), (1, 21, 1)])
+        // The time for new records, and half of the time limit.
+        assert ms_since(before) == 1000
+
+        // Broker 1 does not accept a connection, and we need the first offsets of both.
+        let d = consumer(.Earliest, .None)
+        defer d.close()
+        for i in 0..2 { d.positions[i].offset = NO_OFFSET }
+        let two = fake_broker(mut d.cluster, 2)?
+        defer two.close()
+        two.answer(offsets_answer(LIST_OFFSETS, [(1, 0, 20)]))
+        two.answer(fetched([(1, 0, records_from(20, 1)?)]))
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 10)]))
+        two.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, [])]))
+        let before = std.sys.Clock.now()
+        assert poll_summary(mut d) == .Ok([(1, 20, 1), (0, 10, 1)])
+        assert ms_since(before) <= 1000
+    }
+}
+
+test "poll waits only one time for new records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        c.positions[1].leader = 1
+        c.limits.max_wait_ms = 60_000
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // This is longer than the time limit, but the broker is only waiting for records.
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 60_000_000_000 })
+        one.answer(fetched([(0, 0, []), (1, 0, [])]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert poll_summary(mut c) == .Ok([])
+        assert one.requests()? == [(FETCH, fetch_of([(0, 10), (1, 20)], 60_000))]
+
+        // The second try waits for the rest of the time.
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000_000 })
+        one.answer(fetched([(0, NOT_LEADER, []), (1, 0, [])]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(fetched([(0, 0, []), (1, 0, [])]))
+        assert poll_summary(mut c) == .Ok([])
+        assert one.requests()?[2] == (FETCH, fetch_of([(0, 10), (1, 20)], 40_000))
+    }
+}
+
+test "open and commit: a coordinator that does not answer leaves time for the new one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        let c = consumer(.Latest, .Some("g"))
+        defer c.close()
+        c.positions = []
+        c.order = []
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(coordinator_is(1))
+        two.answer(coordinator_is(2))
+        two.answer(offsets_answer(OFFSET_FETCH, [(0, 0, 7), (1, 0, -1)]))
+        // A leader that does not answer leaves time to ask again.
+        two.answer(offsets_answer(LIST_OFFSETS, [(1, NOT_LEADER, 0)]))
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(offsets_answer(LIST_OFFSETS, [(1, 0, 50)]))
+        let before = std.sys.Clock.now()
+        c.prepare()?
+        assert next_offsets(c) == (7, 50)
+        // Half of the time limit, and the time between two tries.
+        assert ms_since(before) == 600
+
+        c.coordinator = .Some(address_of(1))
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(coordinator_is(2))
+        two.answer(offsets_answer(OFFSET_COMMIT, [(1, 0, 0)]))
+        let before = std.sys.Clock.now()
+        assert commit_error(mut c) is .None
+        assert ms_since(before) == 600
+    }
+}
+
+test "open and poll: the second try has the same time limit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        // The number of answers to the question for metadata. Broker 1 does not accept a connection.
+        for answers in 1..3 {
+            let c = consumer(.Latest, .None)
+            defer c.close()
+            c.positions = []
+            c.order = []
+            let two = fake_broker(mut c.cluster, 2)?
+            defer two.close()
+            for _ in 0..answers { two.answer(metadata_with(TOPIC_ID, [1, 1])) }
+            let before = std.sys.Clock.now()
+            let error: Option<Error> = try {
+                c.prepare()?
+                .None
+            } catch { e => .Some(e) }
+            assert error == .Some(.TimedOut)
+            assert ms_since(before) <= 1000 && two.requests()?.len() == 2
+        }
+
+        // Broker 1 does not answer, and then it does not accept a connection.
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        c.positions[1].leader = 1
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        two.answer(metadata_with(TOPIC_ID, [1, 1]))
+        let before = std.sys.Clock.now()
+        assert poll_summary(mut c) == .Err(.TimedOut)
+        assert ms_since(before) <= 1500 && two.requests()?.len() == 1
+    }
+}
+
+test "commit: a new partition, and a coordinator that does not answer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        let c = consumer(.Fail, .Some("g"))
+        defer c.close()
+        c.coordinator = .Some(address_of(1))
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        for _ in 0..2 { two.answer(metadata_with(TOPIC_ID, [2, 2, 2])) }
+        two.answer(coordinator_is(2))
+        two.answer(offsets_answer(OFFSET_FETCH, [(2, 0, 5)]))
+        two.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 0, 0)]))
+        assert commit_error(mut c) is .None
+        assert two.requests()?.len() == 5
     }
 }
 
