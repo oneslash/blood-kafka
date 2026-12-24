@@ -1,0 +1,156 @@
+# blood-kafka
+
+A client for [Apache Kafka](https://kafka.apache.org/) in pure [Blood](https://github.com/anomalyco/blood),
+without C libraries. It has a producer and a consumer.
+
+> [!WARNING]
+> **Do not use this in production yet.** Blood is a very new language and still changes, its TLS
+> library has no security audit, and this client is new too.
+
+## Features
+
+- **Producer**: sends to all brokers at the same time. A key goes to the same partition as with the
+  Java client.
+- **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. You choose the
+  partitions of each consumer.
+- **Compression**: gzip, snappy, lz4 and zstd.
+- **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
+- **Kafka versions**: CI tests it with Kafka 3.8.1 and 4.4.0.
+
+Not supported: automatic sharing of partitions in a group, transactions, the idempotent producer,
+background sending, TLS 1.2, client certificates, OAuth and Kerberos.
+
+## Install
+
+You need Blood 0.0.22. Blood does not support repositories with SHA-256 commit IDs yet, so
+`blood pkg add` cannot download this one. Clone it into your project:
+
+```sh
+git clone https://github.com/oneslash/blood-kafka
+```
+
+Create `workspace.blood`:
+
+```blood
+Workspace {
+    members: [".", "blood-kafka"]
+}
+```
+
+Then add the package:
+
+```sh
+blood pkg add ./blood-kafka --name kafka --caps Clock,Fs,Net,Random
+```
+
+`Fs` is for the certificates of the operating system, and `Random` is for TLS and SCRAM. Blood needs
+both, also if you do not use them.
+
+## Send records
+
+```blood
+namespace app
+
+pub fn main()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { kafka.Error }
+{
+    let producer = kafka.Producer.open(kafka.ProducerConfig { hosts: ["localhost:9092"] })?
+    defer producer.close()
+
+    let results = producer.send([
+        kafka.ProducerRecord.new("events", .Some("user-1"), .Some("signed up"), []),
+        kafka.ProducerRecord.new("events", .None, .Some("no key"), []),
+    ])?
+    for r in results {
+        match r.offset {
+            .Ok(offset) => std.sys.Stdio.eprintln("partition ${r.partition}: stored at offset ${offset}"),
+            .Err(e) => std.sys.Stdio.eprintln("partition ${r.partition}: ${e}"),
+        }
+    }
+}
+```
+
+- The topic must exist. `send` returns one result for each partition, and `r.records` has the
+  positions of its records in your list.
+- `send` waits for Kafka, so give many records to each call. All records of one partition go in one
+  batch, and Kafka refuses a batch of more than about 1 MB.
+- `send` tries again only if Kafka surely does not have the records. After an error like `Closed` or
+  `TimedOut`, Kafka can have them. If you send them again, Kafka can have them two times.
+
+## Read records
+
+```blood
+namespace app
+
+pub fn main()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { kafka.Error, kafka.PollError }
+{
+    let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:9092"],
+        topics: [kafka.ConsumerTopic { name: "events" }],
+        start: .Earliest,
+        group: .Some("my-group"),
+    })?
+    defer consumer.close()
+
+    while true {
+        for found in consumer.poll()? {
+            for i in 0..found.records.len() {
+                let r = found.records.record(i)
+                if r.value is .Some(value) {
+                    std.sys.Stdio.eprintln("partition ${found.partition}, offset ${r.offset}: ${value.len()} bytes")
+                }
+            }
+        }
+        consumer.commit()?
+    }
+}
+```
+
+- `start` is for partitions without a saved offset. After `commit`, the next consumer of the group
+  continues after the last record.
+- If the program stops before `commit`, the next consumer gets the same records again.
+- An error of `poll` does not lose records. You can wait a short time and call it again.
+- `ConsumerTopic { name: "events", partitions: [0, 1] }` reads only these partitions.
+
+## TLS and login
+
+`ProducerConfig` and `ConsumerConfig` both have a `connection`:
+
+```blood
+connection: kafka.Config {
+    tls: .Some(kafka.Tls.system()?),
+    login: .Some(kafka.Login {
+        mechanism: .ScramSha512,
+        username: "alice",
+        password: std.Redacted.new("alice-secret"),
+    }),
+},
+```
+
+`Tls.system` trusts the certificates of the operating system, and `main` then also needs
+`std.sys.TlsRoots`. For your own certificates, use `Tls.from_pem`.
+
+## More control
+
+`Connection` is one connection to one broker, with the requests `metadata`, `produce` and `fetch`.
+Use it with `BatchBuilder` and `RecordSet`, for example to choose the partition or the timestamp of a
+record. The comments in the code describe all types: `blood map 'kafka.*' --docs`.
+
+## Tests
+
+```sh
+blood pkg fetch
+blood test
+broker-tests/run.sh
+```
+
+`broker-tests/run.sh` starts two Kafka brokers in Docker, and also compares this client with the Java
+tools.
+
+## Licence
+
+[MIT](LICENSE). The design comes from [kafkang](https://github.com/oneslash/rs-kafka), a Kafka client
+in Rust.
