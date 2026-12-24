@@ -3,11 +3,13 @@ namespace kafka
 
 priv const SASL_HANDSHAKE: i16 = 17
 priv const SASL_AUTHENTICATE: i16 = 36
+/// 30 days. A larger number from the broker must not cause an overflow.
+priv const MAX_LIFETIME_MS: u64 = 2_592_000_000
 
 /// A wrong user name or password fails with `.Broker(58)`.
 ///
 /// Kafka can limit the time of a login (`connections.max.reauth.ms`). Then it closes the
-/// connection, and you must connect again. A `Consumer` does this for you.
+/// connection, and you must connect again. `Consumer` and `Producer` do this for you.
 pub struct Login {
     pub mechanism: Mechanism,
     pub username: str,
@@ -84,7 +86,13 @@ priv fn Connection.sasl_authenticate(mut c: Connection, message: str) -> str
     let error_code = read_i16(mut r)?
     if error_code != 0 { fail .Broker(error_code) }
     skip_nullable(mut r)? // error message
-    read_string(frame, mut r)?
+    let answer = read_string(frame, mut r)?
+    let lifetime_ms = read_i64(mut r)?
+    if lifetime_ms > 0 {
+        // Kafka closes the connection at the first request after this time, and does not answer it.
+        c.login_until = deadline_after(std.num.min(lifetime_ms.to_u64(), MAX_LIFETIME_MS) * 9 / 10)
+    }
+    answer
 }
 
 priv fn random_bytes(count: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {

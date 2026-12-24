@@ -11,14 +11,16 @@ priv const HANDSHAKE_OK: [u8; 13] = b"\x00\x00\x00\x00\x00\x01\x00\x05PLAIN"
 /// "me", "pw" and the simulated random bytes give this nonce.
 priv const FIXED_NONCE: str = "4iCoOXsdza9ueJ5qobll9AbEXRiACUVP"
 
-/// A SaslAuthenticate answer without an error.
-priv fn accepted(message: str) -> Vec<u8> {
+/// A SaslAuthenticate answer without an error and without a time limit.
+priv fn accepted(message: str) -> Vec<u8> { accepted_for(message, 0) }
+
+priv fn accepted_for(message: str, lifetime_ms: i64) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
     write_no_tags(mut w)
     write_i16(mut w, 0)
     write_null(mut w) // error message
     write_bytes(mut w, message)
-    write_i64(mut w, 0) // no time limit
+    write_i64(mut w, lifetime_ms)
     write_no_tags(mut w)
     w.into_vec()
 }
@@ -54,6 +56,26 @@ test "PLAIN sends the user name and the password" {
         let handshake = b"\x00\x00\x00\x13\x00\x11\x00\x01\x00\x00\x00\x01\x00\x02me\x00\x05PLAIN"
         assert sent[0..23] == handshake
         assert sent[23..] == b"\x00\x00\x00\x15\x00\x24\x00\x02\x00\x00\x00\x02\x00\x02me\x00\x07\x00me\x00pw\x00"
+    }
+}
+
+test "the connection is not usable after 90% of the login time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let day: i64 = 86_400_000
+        for (lifetime_ms, usable_ms) in [(2000i64, 1799i64), (std.i64.MAX, 27 * day - 1), (0, 100 * day)] {
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move server)
+            let answers = [LOGIN_APIS.to_vec(), HANDSHAKE_OK.to_vec(), accepted_for("", lifetime_ms)]
+            for i in 0..answers.len() { answer_with(server, response(i.to_i32(), answers[i])) }
+            let c = open_connection(move client, "localhost", login(.Plain, "pw"))?
+            defer c.close()
+            std.sim.Env.advance(std.time.millis(usable_ms))
+            c.check()
+            assert c.usable
+            std.sim.Env.advance(std.time.millis(1))
+            c.check()
+            assert c.usable == (lifetime_ms == 0)
+        }
     }
 }
 
