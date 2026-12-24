@@ -1,0 +1,113 @@
+/// The checks for TLS and logins. Broker 1 has a certificate with an EC key, and broker 2 has one
+/// with an RSA key.
+namespace broker_tests
+
+priv const SECURE_PORT: u16 = 19094
+priv const SECURE_PORT_2: u16 = 19095
+
+/// Error code of Kafka.
+priv const LOGIN_FAILED: i16 = 58
+
+priv fn test_security()
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots,
+        std.sys.Process, std.sys.Stdio,
+    }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    for mechanism in ["SCRAM-SHA-512", "SCRAM-SHA-256"] {
+        let user = "--alter --entity-type users --entity-name bob --add-config ${mechanism}=[password=bob-secret]"
+        let _ = in_container("${TOOLS}/kafka-configs.sh ${SERVER} ${user}")?
+    }
+    let trusted = kafka.Tls.from_pem(std.sys.Fs.read("certificates/ca.pem")?)?
+
+    logins(trusted)?
+    passed("TLS, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512")
+    {
+        let c = kafka.Connection.connect(HOST, SECURE_PORT, secure(trusted, .Plain, "alice", "alice-secret"))?
+        defer c.close()
+        large_batches(mut c, "large-tls")?
+    }
+    passed("requests and responses of 2 MB with TLS")
+    refused_connections(trusted)?
+    passed("a wrong password, a wrong host and an unknown authority are errors")
+    login_ends(trusted)?
+    passed("the consumer logs in again after Kafka ends the login")
+}
+
+priv fn secure(trusted: kafka.Tls, mechanism: kafka.Mechanism, username: str, password: str) -> kafka.Config {
+    kafka.Config {
+        tls: .Some(trusted.clone()),
+        login: .Some(kafka.Login { mechanism, username: username.clone(), password: std.Redacted.new(password.clone()) }),
+    }
+}
+
+priv fn logins(trusted: kafka.Tls)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for config in [
+        secure(trusted, .Plain, "alice", "alice-secret"),
+        secure(trusted, .ScramSha512, "bob", "bob-secret"),
+        secure(trusted, .ScramSha256, "bob", "bob-secret"),
+    ] {
+        for port in [SECURE_PORT, SECURE_PORT_2] {
+            let c = kafka.Connection.connect(HOST, port, config)?
+            defer c.close()
+            assert c.metadata(["records"])?.topics[0].error_code == 0
+        }
+    }
+}
+
+priv fn connect_error(host: str, config: kafka.Config) -> Option<kafka.Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let c = kafka.Connection.connect(host, SECURE_PORT, config)?
+        c.close()
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn refused_connections(trusted: kafka.Tls)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { kafka.Error }
+{
+    assert connect_error(HOST, secure(trusted, .Plain, "alice", "wrong")) == .Some(.Broker(LOGIN_FAILED))
+    assert connect_error(HOST, secure(trusted, .ScramSha512, "bob", "wrong")) == .Some(.Broker(LOGIN_FAILED))
+
+    let config = secure(trusted, .Plain, "alice", "alice-secret")
+    assert connect_error("127.0.0.1", config) == .Some(.Certificate(.NameMismatch))
+    config.tls = .Some(kafka.Tls.system()?)
+    assert connect_error(HOST, config) == .Some(.Certificate(.UnknownIssuer))
+    // The broker expects TLS.
+    config.tls = .None
+    assert connect_error(HOST, config) is .Some(_)
+}
+
+/// Kafka closes a connection if it gets a request more than 2 seconds after the login.
+priv fn login_ends(trusted: kafka.Tls)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let config = secure(trusted, .ScramSha512, "bob", "bob-secret")
+    let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:${SECURE_PORT}"],
+        topics: [kafka.ConsumerTopic { name: "two-brokers" }],
+        start: .Latest,
+        group: .Some("secure"),
+        connection: config.clone(),
+    })?
+    defer consumer.close()
+    let c = kafka.Connection.connect(HOST, SECURE_PORT, config)?
+    defer c.close()
+
+    let end = std.sys.Clock.now() + 5 * SECOND / 2
+    while std.sys.Clock.now() < end { assert consumer.poll()?.is_empty() }
+    consumer.commit()?
+    let error: Option<kafka.Error> = try {
+        let _ = c.metadata([])?
+        .None
+    } catch { e => .Some(e) }
+    assert error is .Some(.Closed | .Io(_))
+}

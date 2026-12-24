@@ -1,0 +1,61 @@
+/// The expected values are from RFC 7677 (the first one) and from Python's `hashlib`.
+namespace kafka
+
+priv const NONCE: str = "rOprNGfwEbeRWgbNEkqO"
+priv const CHALLENGE: str =
+    "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+priv const LAST: str = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p="
+
+priv fn challenge_error(challenge: str) -> Option<Error> {
+    try {
+        let _ = Scram.start(false, "user", NONCE).prove("pencil", challenge)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "SCRAM-SHA-256" {
+    let s = Scram.start(false, "user", NONCE)
+    assert s.first == "n=user,r=rOprNGfwEbeRWgbNEkqO"
+    let p = s.prove("pencil", CHALLENGE)?
+    assert p.message == "${LAST}dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    assert p.answer == "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+}
+
+test "SCRAM-SHA-512" {
+    let p = Scram.start(true, "user", NONCE).prove("pencil", CHALLENGE)?
+    assert p.message ==
+        "${LAST}gMGXRcevScNtxZ6/8lQYpGtnsNAc3mGcmNomv+xnoOMw+3R2xNJdMNnzMlTN8PPC6wdp6dybEmDYXYTxwnYPJQ=="
+    assert p.answer == "v=ZQnYEgWQMFmmsM8aQMF0nDDCy/AgCzkwk8CmMZYcMg0vSVlKDanekLtifDSeVGT4+5ZxXnJq199RVG2rR7N7Zw=="
+}
+
+test "SCRAM names can have a comma and an equals sign" {
+    let s = Scram.start(false, "a=b,c", NONCE)
+    assert s.first == "n=a=3Db=2Cc,r=${NONCE}"
+    let p = s.prove("pä,ss", CHALLENGE)?
+    assert p.message == "${LAST}4CtWuqYr8C0iSzRT75HpNrrEciUm1SVxSVqacI60d/g="
+    assert p.answer == "v=BW4K0qhD2+WN6KyonbjLCbfAdg5UISLcG75vr+Hhd/k="
+}
+
+test "SCRAM refuses a wrong challenge" {
+    assert challenge_error(CHALLENGE) is .None
+    assert challenge_error("${CHALLENGE},x=an-extension") is .None
+    for wrong in [
+        "",
+        "r=${NONCE}x,s=c2FsdA==",
+        // Not our nonce.
+        "r=other,s=c2FsdA==,i=4096",
+        // Another order.
+        "s=c2FsdA==,r=${NONCE}x,i=4096",
+        // A required extension that we do not know.
+        "m=x,r=${NONCE}x,s=c2FsdA==,i=4096",
+        // Not base64.
+        "r=${NONCE}x,s=c2FsdA,i=4096",
+        // Rounds: too few, too many, not a number.
+        "r=${NONCE}x,s=c2FsdA==,i=4095",
+        "r=${NONCE}x,s=c2FsdA==,i=1000001",
+        "r=${NONCE}x,s=c2FsdA==,i=99999999999",
+        "r=${NONCE}x,s=c2FsdA==,i=many",
+    ] {
+        assert challenge_error(wrong) == .Some(.Malformed)
+    }
+}

@@ -2,6 +2,6 @@
 Package {
     name: "broker_tests"
     entry: "broker_tests.main"
-    deps: [Dep { name: "kafka", caps: [.Clock, .Net] }]
-    caps: [.Clock, .Net, .Process, .Stdio]
+    deps: [Dep { name: "kafka", caps: [.Clock, .Fs, .Net, .Random] }]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Stdio]
 }

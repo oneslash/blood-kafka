@@ -23,7 +23,7 @@ priv fn fake_broker(mut c: Consumer, broker: i32) -> FakeBroker
         std.sys.Poll.close(mut poll) ?? ()
         fail e
     } }
-    let conn = Connection { fd: client, poll, config: Config { client_id: "me", timeout_ms: 1000 }, next_id: 0, usable: true, apis: [] }
+    let conn = Connection { fd: client, poll, client_id: "me", timeout_ms: 1000, next_id: 0, usable: true, apis: [], secure: .None }
     for api in [FETCH, METADATA, LIST_OFFSETS, FIND_COORDINATOR, OFFSET_FETCH, OFFSET_COMMIT] {
         conn.apis.push(ApiRange { api_key: api, min_version: 0, max_version: 99 })
     }
@@ -194,7 +194,7 @@ priv fn commit_of(partitions: [(i32, i64)]) -> Vec<u8> {
 
 /// Partition, first offset and number of records of each result.
 priv fn poll_summary(mut c: Consumer) -> Result<Vec<(i32, i64, u64)>, Error>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     try {
         let all: Vec<(i32, i64, u64)> = []
@@ -208,7 +208,7 @@ priv fn poll_summary(mut c: Consumer) -> Result<Vec<(i32, i64, u64)>, Error>
 
 /// The error, with the topic, the partition and the offset.
 priv fn poll_error(mut c: Consumer) -> Option<PollError>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     try {
         let _ = c.poll()?
@@ -221,7 +221,7 @@ priv fn in_partition(error: Error, partition: i32, offset: i64) -> Option<PollEr
 }
 
 priv fn commit_error(mut c: Consumer) -> Option<Error>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     try {
         c.commit()?
@@ -232,7 +232,7 @@ priv fn commit_error(mut c: Consumer) -> Option<Error>
 priv fn next_offsets(c: Consumer) -> (i64, i64) { (c.positions[0].offset, c.positions[1].offset) }
 
 test "poll reads from all leaders and moves the position" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .None)
         defer c.close()
         let one = fake_broker(mut c, 1)?
@@ -271,7 +271,7 @@ test "poll reads from all leaders and moves the position" {
 }
 
 test "a partition with records goes to the end of the next request" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .None)
         defer c.close()
         c.positions[1].leader = 1
@@ -291,7 +291,7 @@ test "a partition with records goes to the end of the next request" {
 }
 
 test "a leader moves, and no record is lost" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .None)
         defer c.close()
         let one = fake_broker(mut c, 1)?
@@ -313,7 +313,7 @@ test "a leader moves, and no record is lost" {
 }
 
 test "poll tries only two times, and an error does not move the position" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .None)
         defer c.close()
         let one = fake_broker(mut c, 1)?
@@ -341,7 +341,7 @@ test "poll tries only two times, and an error does not move the position" {
 }
 
 test "a poll error has the partition with the problem" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Earliest, .None)
         defer c.close()
         c.positions[1].leader = 1
@@ -403,7 +403,7 @@ test "a poll error has the partition with the problem" {
 }
 
 test "a partition without a leader gets new metadata" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .None)
         defer c.close()
         c.positions[1].leader = -1
@@ -418,7 +418,7 @@ test "a partition without a leader gets new metadata" {
 }
 
 test "a broker stops, and the answer of the other broker is not mixed with later answers" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .None)
         defer c.close()
         let one = fake_broker(mut c, 1)?
@@ -438,7 +438,7 @@ test "a broker stops, and the answer of the other broker is not mixed with later
 }
 
 test "Kafka does not have the offset any more" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         for (start, time) in [(Start.Earliest, -2i64), (Start.Latest, -1i64)] {
             let c = consumer(start, .None)
             defer c.close()
@@ -474,7 +474,7 @@ test "Kafka does not have the offset any more" {
 }
 
 test "a topic that is created again does not use the old offsets" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .Some("g"))
         defer c.close()
         c.positions[0].saved = 10
@@ -494,7 +494,7 @@ test "a topic that is created again does not use the old offsets" {
 }
 
 test "the consumer starts at the saved offsets, and uses `start` for the others" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Latest, .Some("g"))
         defer c.close()
         let one = fake_broker(mut c, 1)?
@@ -527,7 +527,7 @@ test "the consumer starts at the saved offsets, and uses `start` for the others"
 }
 
 test "commit saves the offsets that changed" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .Some("g"))
         defer c.close()
         let one = fake_broker(mut c, 1)?
@@ -553,7 +553,7 @@ test "commit saves the offsets that changed" {
 }
 
 test "commit waits for the coordinator" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .Some("g"))
         defer c.close()
         let one = fake_broker(mut c, 1)?
@@ -582,7 +582,7 @@ test "commit waits for the coordinator" {
 }
 
 test "wrong answers are errors" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         // Not all partitions, one of them two times, and one that we did not ask for.
         let answers: Vec<Vec<(i32, i16, i64)>> = [[(0, 0, 0)], [(0, 0, 0), (0, 0, 0)], [(0, 0, 0), (2, 0, 0)]]
         for answer in answers {
@@ -605,7 +605,7 @@ test "wrong answers are errors" {
 }
 
 test "wrong input" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .None)
         defer c.close()
         assert commit_error(mut c) == .Some(.InvalidInput)
@@ -631,7 +631,7 @@ priv fn seek_error(mut c: Consumer, topic: str, partition: i32, offset: i64) -> 
 }
 
 priv fn open_error(move hosts: Vec<str>, names: [str]) -> Option<Error>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let topics: Vec<ConsumerTopic> = []
     for name in names { topics.push(ConsumerTopic { name: name.clone() }) }

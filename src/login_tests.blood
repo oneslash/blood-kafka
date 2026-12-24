@@ -1,0 +1,125 @@
+/// `connection_tests.blood` explains the simulated broker.
+namespace kafka
+
+/// The broker supports Metadata v0 to v13, SaslHandshake v0 to v1, and SaslAuthenticate v0 to v2.
+priv const LOGIN_APIS: [u8; 29] =
+    b"\x00\x00\x04\x00\x03\x00\x00\x00\x0d\x00\x00\x11\x00\x00\x00\x01\x00\x00\x24\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00"
+
+/// No error, and one mechanism.
+priv const HANDSHAKE_OK: [u8; 13] = b"\x00\x00\x00\x00\x00\x01\x00\x05PLAIN"
+
+/// "me", "pw" and the simulated random bytes give this nonce.
+priv const FIXED_NONCE: str = "4iCoOXsdza9ueJ5qobll9AbEXRiACUVP"
+
+/// A SaslAuthenticate answer without an error.
+priv fn accepted(message: str) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_no_tags(mut w)
+    write_i16(mut w, 0)
+    write_null(mut w) // error message
+    write_bytes(mut w, message)
+    write_i64(mut w, 0) // no time limit
+    write_no_tags(mut w)
+    w.into_vec()
+}
+
+priv fn login(mechanism: Mechanism, password: str) -> Config {
+    Config {
+        client_id: "me",
+        timeout_ms: 1000,
+        login: .Some(Login { mechanism, username: "me", password: std.Redacted.new(password.clone()) }),
+    }
+}
+
+priv fn contains(data: [u8], part: [u8]) -> bool { std.bytes.find(data, 0, data.len(), part) < data.len() }
+
+/// Connects to a broker that gives these answers. Returns the error and what the client sent
+/// after ApiVersions.
+priv fn log_in_with(config: Config, answers: [Vec<u8>]) -> (Option<Error>, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError }
+{
+    let (client, server) = std.sim.SimNet.pair()?
+    defer std.sys.Net.close_quiet(move server)
+    for i in 0..answers.len() { answer_with(server, response(i.to_i32(), answers[i])) }
+    let error = start_error(move client, config)
+    (error, received(server)?[36..].to_vec())
+}
+
+test "PLAIN sends the user name and the password" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let (error, sent) = log_in_with(login(.Plain, "pw"), [LOGIN_APIS.to_vec(), HANDSHAKE_OK.to_vec(), accepted("")])?
+        assert error is .None
+        // SaslHandshake v1 has request header v1, which has no tags.
+        let handshake = b"\x00\x00\x00\x13\x00\x11\x00\x01\x00\x00\x00\x01\x00\x02me\x00\x05PLAIN"
+        assert sent[0..23] == handshake
+        assert sent[23..] == b"\x00\x00\x00\x15\x00\x24\x00\x02\x00\x00\x00\x02\x00\x02me\x00\x07\x00me\x00pw\x00"
+    }
+}
+
+test "the broker refuses the login" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        // The broker does not have the mechanism. The client does not send the password.
+        let config = login(.Plain, "pw")
+        let (error, sent) = log_in_with(config, [LOGIN_APIS.to_vec(), b"\x00\x21\x00\x00\x00\x00".to_vec()])?
+        assert error == .Some(.Broker(33))
+        assert sent.len() == 23
+
+        let refused = b"\x00\x00\x3a\x03no\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec()
+        let (error, _) = log_in_with(config, [LOGIN_APIS.to_vec(), HANDSHAKE_OK.to_vec(), move refused])?
+        assert error == .Some(.Broker(58))
+
+        // The broker has no SASL at all.
+        let (error, sent) = log_in_with(config, [APIS.to_vec()])?
+        assert error == .Some(.UnsupportedVersion)
+        assert sent.is_empty()
+
+        // PLAIN uses this byte between the name and the password.
+        for (username, password) in [("me", "p\0w"), ("m\0e", "pw")] {
+            let secret = std.Redacted.new(password.clone())
+            config.login = .Some(Login { mechanism: .Plain, username: username.clone(), password: move secret })
+            let (error, sent) = log_in_with(config, [LOGIN_APIS.to_vec()])?
+            assert error == .Some(.InvalidInput)
+            assert sent.is_empty()
+        }
+    }
+}
+
+test "SCRAM checks the password in both directions" {
+    let cases: Vec<(Mechanism, str, str, str)> = [
+        (
+            .ScramSha256,
+            "SCRAM-SHA-256",
+            "spj6emD6m7hklc6Zpfbr4y8B9FNdEOSCvpQ5bjnsgC4=",
+            "8rEZQGrksy9DW/v7GZX7uqWhZMHYZdGmb4vW+n0r1ng=",
+        ),
+        (
+            .ScramSha512,
+            "SCRAM-SHA-512",
+            "DIdA2EtiuHAIHY80K1dVzItKyDZGI2o4TC2XSbbkaYtcE5HrTTcgCHy4TXn1vGzjVDg17+jQHBE8ntpkhQuV8Q==",
+            "Z2FyQQY6GACDrXj99N8M3Vc3GF9F9UvHBjmIP/scjcWT5tw519jKXFtWO+/0N1yiUn51+Bci4twfpU38ff8OIA==",
+        ),
+    ]
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        for (mechanism, name, proof, signature) in cases {
+            let config = login(mechanism, "secret")
+            let challenge = accepted("r=${FIXED_NONCE}server,s=c2FsdA==,i=4096")
+            let start = [LOGIN_APIS.to_vec(), HANDSHAKE_OK.to_vec(), move challenge]
+
+            let answers = start.to_vec()
+            answers.push(accepted("v=${signature},x=an-extension"))
+            let (error, sent) = log_in_with(config, answers)?
+            assert error is .None
+            assert contains(sent, name)
+            assert contains(sent, "n,,n=me,r=${FIXED_NONCE}\0")
+            assert contains(sent, "c=biws,r=${FIXED_NONCE}server,p=${proof}\0")
+            assert !contains(sent, "secret")
+
+            // This broker does not know the password.
+            let answers = start.to_vec()
+            answers.push(accepted("v=AAAA"))
+            let (error, _) = log_in_with(config, answers)?
+            assert error == .Some(.UnverifiedBroker)
+        }
+    }
+}

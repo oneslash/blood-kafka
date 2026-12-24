@@ -1,0 +1,92 @@
+/// Login to Kafka (SASL).
+namespace kafka
+
+priv const SASL_HANDSHAKE: i16 = 17
+priv const SASL_AUTHENTICATE: i16 = 36
+
+/// A wrong user name or password fails with `.Broker(58)`.
+///
+/// Kafka can limit the time of a login (`connections.max.reauth.ms`). Then it closes the
+/// connection, and you must connect again. A `Consumer` does this for you.
+pub struct Login {
+    pub mechanism: Mechanism,
+    pub username: str,
+    pub password: std.Redacted<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mechanism {
+    /// Sends the password as it is. Use this only with TLS.
+    Plain,
+    ScramSha256,
+    ScramSha512,
+}
+
+fn Connection.log_in(mut c: Connection, login: Login)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let password = login.password.expose()
+    if std.text.contains(login.username, "\0") || std.text.contains(password, "\0") { fail .InvalidInput }
+    match login.mechanism {
+        .Plain => {
+            c.sasl_handshake("PLAIN")?
+            let _ = c.sasl_authenticate("\0${login.username}\0${password}")?
+        }
+        .ScramSha256 => c.scram(false, login.username, password)?,
+        .ScramSha512 => c.scram(true, login.username, password)?,
+    }
+}
+
+priv fn Connection.scram(mut c: Connection, sha512: bool, username: str, password: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    c.sasl_handshake(if sha512 { "SCRAM-SHA-512" } else { "SCRAM-SHA-256" })?
+    let nonce = std.enc.base64_str(random_bytes(24)?, .Standard)
+    let scram = Scram.start(sha512, username, nonce)
+    let challenge = c.sasl_authenticate("n,,${scram.first}")?
+    let proof = scram.prove(password, challenge)?
+    let last = c.sasl_authenticate(proof.message)?
+    // Extensions can follow the signature.
+    if !std.crypto.ct_eq(std.text.split(last, ",")[0], proof.answer) { fail .UnverifiedBroker }
+}
+
+/// Tells the broker which mechanism we use.
+priv fn Connection.sasl_handshake(mut c: Connection, mechanism: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, SASL_HANDSHAKE, 1, 1)?
+    let w = c.request_v1(SASL_HANDSHAKE, version)
+    write_i16(mut w, mechanism.len().to_i16())
+    w.push_str(mechanism)
+    let frame = c.round_trip(move w, 0)?
+    let r = std.bytes.Reader.new(frame)
+    let _correlation_id = read_i32(mut r)?
+    let error_code = read_i16(mut r)?
+    if error_code != 0 { fail .Broker(error_code) }
+}
+
+/// Sends one message of the mechanism and returns the answer.
+priv fn Connection.sasl_authenticate(mut c: Connection, message: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, SASL_AUTHENTICATE, 2, 2)?
+    let w = c.request(SASL_AUTHENTICATE, version)
+    write_bytes(mut w, message)
+    write_no_tags(mut w)
+    let frame = c.round_trip(move w, 0)?
+    let r = std.bytes.Reader.new(frame)
+    let _correlation_id = read_i32(mut r)?
+    skip_tags(mut r)?
+    let error_code = read_i16(mut r)?
+    if error_code != 0 { fail .Broker(error_code) }
+    skip_nullable(mut r)? // error message
+    read_string(frame, mut r)?
+}
+
+priv fn random_bytes(count: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    std.sys.Random.bytes(count) catch { e => fail Error.Io(.Other { code: e.code }) }
+}
