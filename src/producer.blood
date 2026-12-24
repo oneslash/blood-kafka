@@ -6,8 +6,6 @@ priv const NOT_ENOUGH_REPLICAS: i16 = 19
 priv const UNKNOWN_TOPIC_ID: i16 = 100
 
 priv const SEND_AGAIN_MS: i64 = 100
-/// The Java client also gets new metadata after 5 minutes.
-priv const METADATA_MAX_AGE_MS: u64 = 300_000
 
 pub struct ProducerConfig {
     /// Some brokers of the cluster, for example "localhost:9092". The producer finds the others.

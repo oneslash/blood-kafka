@@ -23,7 +23,8 @@ pub enum Start {
 
 pub struct ConsumerTopic {
     pub name: str,
-    /// Empty means all partitions that the topic has when the consumer opens.
+    /// Empty means all partitions, also those that the topic gets later. `poll` finds them after at
+    /// most 5 minutes, and reads them from their first record if the group has no saved offset.
     pub partitions: Vec<i32> = [],
 }
 
@@ -88,7 +89,6 @@ pub linear struct Consumer {
     priv group: Option<str>,
     priv limits: FetchLimits,
     priv cluster: Cluster,
-    /// All partitions of a topic are next to each other.
     priv positions: Vec<Position>,
     /// Indexes in `positions`, in the order for the next fetch.
     priv order: Vec<u64>,
@@ -100,6 +100,8 @@ pub linear struct Consumer {
     priv problem: Option<PollError>,
     /// New metadata or a new connection can solve a problem.
     priv retry: bool,
+    /// When to get new metadata.
+    priv valid_until: u64,
 }
 
 /// Connects, and finds the first offset of each partition.
@@ -122,6 +124,7 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
         busy: false,
         problem: .None,
         retry: false,
+        valid_until: 0,
     }
     let ready: Result<(), Error> = try { .Ok(c.prepare()?) } catch { e => .Err(e) }
     if ready is .Err(e) {
@@ -135,14 +138,15 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
 pub fn Consumer.close(move c: Consumer) needs { std.sys.Net, std.sys.Poll } {
     let Consumer {
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
-        retry: _,
+        retry: _, valid_until: _,
     } = move c
     cluster.close()
 }
 
 /// Returns the new records of all partitions. Empty if there are none after `limits.max_wait_ms`.
 ///
-/// If a leader moved or a connection broke, it tries one more time with new metadata.
+/// If a leader moved or a connection broke, it tries one more time with new metadata. It also does
+/// this every 5 minutes, to find new partitions.
 ///
 /// A problem with one partition or one broker does not stop the others: `poll` returns their records,
 /// and the next `poll` fails with the problem. An error does not lose records, so you can wait a
@@ -155,7 +159,7 @@ pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
     fails { PollError }
 {
     if c.problem.take() is .Some(e) { fail e }
-    c.retry = false
+    c.retry = std.sys.Clock.now() >= c.valid_until
     let records: Vec<PartitionRecords> = []
     c.poll_once(mut records)
     if c.retry {
@@ -201,10 +205,16 @@ fn Consumer.prepare(mut c: Consumer)
     fails { Error }
 {
     let m = c.load_metadata()?
-    c.positions = first_positions(c.topics, m)?
-    for i in 0..c.positions.len() { c.order.push(i) }
+    c.valid_until = deadline_after(METADATA_MAX_AGE_MS)
+    let positions = first_positions(c.topics, m)?
+    let deadline = deadline_after(c.cluster.config.timeout_ms.to_u64())
+    while true {
+        let done: Result<(), Error> = try { .Ok(c.load_saved_offsets(mut positions)?) } catch { e => .Err(e) }
+        let .Err(e) = done else { break }
+        c.wait_for_coordinator(e, deadline)?
+    }
+    c.add(move positions)
     c.use_metadata(m)
-    if c.group.clone() is .Some(group) { c.load_saved_offsets(group)? }
 
     // `poll` reports this one, so that the caller can use `seek`.
     if c.start == .Fail { return }
@@ -260,13 +270,51 @@ priv fn Consumer.report(mut c: Consumer, error: Error, position: Option<u64>) {
     c.problem = .Some(PollError { error, partition: move partition })
 }
 
-/// Gets new metadata.
+priv fn Consumer.add(mut c: Consumer, move positions: Vec<Position>) {
+    for i in 0..positions.len() { c.order.push(c.positions.len() + i) }
+    c.positions.append_move(move positions)
+}
+
+/// Gets new metadata, and adds the new partitions.
 priv fn Consumer.refresh(mut c: Consumer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    // After an error, the next `poll` tries again.
+    c.valid_until = 0
     let m = c.load_metadata()?
     c.use_metadata(m)
+    let positions = c.new_positions(m)
+    if !positions.is_empty() {
+        // If this fails, we do not add them. `commit` could replace a saved offset with a lower one.
+        c.load_saved_offsets(mut positions) catch { e => {
+            c.coordinator = .None
+            fail e
+        } }
+        c.add(move positions)
+    }
+    c.valid_until = deadline_after(METADATA_MAX_AGE_MS)
+}
+
+/// The partitions that a topic got after `open`.
+priv fn Consumer.new_positions(c: Consumer, m: Metadata) -> Vec<Position> {
+    // All their records are newer than `open`, so `Latest` must not skip the first ones.
+    let offset: i64 = if c.start == .Fail { NO_OFFSET } else { 0 }
+    let positions: Vec<Position> = []
+    for t in m.topics {
+        if c.topics.find_index({ x => x.name == t.topic.name && x.partitions.is_empty() }) is .None { continue }
+        for p in t.partitions {
+            if position_of(c.positions, t.topic.name, p.partition) is .Some(_) { continue }
+            positions.push(Position {
+                topic: t.topic.clone(),
+                partition: p.partition,
+                leader: p.leader,
+                offset,
+                saved: NO_OFFSET,
+            })
+        }
+    }
+    positions
 }
 
 priv fn Consumer.load_metadata(mut c: Consumer) -> Metadata
@@ -346,7 +394,7 @@ priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64)
     }
     let i = c.cluster.leader(leader)?
     let results = c.cluster.peers[i].conn.list_offsets(wanted)?
-    for r in c.checked(wanted, move results)? {
+    for r in checked(c.positions, wanted, move results)? {
         if r.error_code != 0 {
             c.report(.Broker(r.error_code), .Some(r.position))
         } else if r.offset < 0 {
@@ -359,21 +407,22 @@ priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64)
 
 @derive(Copy)
 priv struct Checked {
+    /// The index in `positions`.
     position: u64,
     error_code: i16,
     offset: i64,
 }
 
 /// Fails if the broker did not answer for exactly the partitions in `wanted`.
-priv fn Consumer.checked(
-    c: Consumer,
+priv fn checked(
+    positions: [Position],
     wanted: [PartitionOffset],
     move results: Vec<OffsetResult>,
 ) -> Vec<Checked> fails { Error } {
     if results.len() != wanted.len() { fail .Malformed }
     let all: Vec<Checked> = []
     for r in results {
-        let .Some(position) = position_of(c.positions, r.topic, r.partition) else { fail .Malformed }
+        let .Some(position) = position_of(positions, r.topic, r.partition) else { fail .Malformed }
         if all.find_index({ a => a.position == position }) is .Some(_) { fail .Malformed }
         all.push(Checked { position, error_code: r.error_code, offset: r.offset })
     }
@@ -458,31 +507,23 @@ priv fn Consumer.use_response(mut c: Consumer, f: FetchResponse, mut records: Ve
     }
 }
 
-priv fn Consumer.load_saved_offsets(mut c: Consumer, group: str)
+/// Changes only the positions that have a saved offset.
+priv fn Consumer.load_saved_offsets(mut c: Consumer, mut positions: Vec<Position>)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    let .Some(group) = c.group.clone() else { return }
     let wanted: Vec<PartitionOffset> = []
-    for p in c.positions {
+    for p in positions {
         wanted.push(PartitionOffset { topic: p.topic.name.clone(), partition: p.partition, offset: 0 })
     }
-    let deadline = deadline_after(c.cluster.config.timeout_ms.to_u64())
-    while true {
-        let loaded: Result<Vec<OffsetResult>, Error> = try {
-            let i = c.coordinator_peer(group)?
-            .Ok(c.cluster.peers[i].conn.offset_fetch(group, wanted)?)
-        } catch { e => .Err(e) }
-        match move loaded {
-            .Err(e) => c.wait_for_coordinator(e, deadline)?,
-            .Ok(results) => {
-                for r in c.checked(wanted, move results)? {
-                    if r.error_code != 0 { fail .Broker(r.error_code) }
-                    c.positions[r.position].offset = r.offset
-                    c.positions[r.position].saved = r.offset
-                }
-                return
-            }
-        }
+    let i = c.coordinator_peer(group)?
+    let results = c.cluster.peers[i].conn.offset_fetch(group, wanted)?
+    for r in checked(positions, wanted, move results)? {
+        if r.error_code != 0 { fail .Broker(r.error_code) }
+        if r.offset < 0 { continue }
+        positions[r.position].offset = r.offset
+        positions[r.position].saved = r.offset
     }
 }
 
@@ -499,7 +540,7 @@ priv fn Consumer.commit_once(mut c: Consumer, group: str)
     let i = c.coordinator_peer(group)?
     let results = c.cluster.peers[i].conn.offset_commit(group, wanted)?
     let error: Option<Error> = .None
-    for r in c.checked(wanted, move results)? {
+    for r in checked(c.positions, wanted, move results)? {
         if r.error_code == 0 {
             c.positions[r.position].saved = c.positions[r.position].offset
         } else {

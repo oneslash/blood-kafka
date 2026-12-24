@@ -19,6 +19,8 @@ priv fn test_consumer(mut c: kafka.Connection)
     passed("a broker without records does not slow down the other broker")
     idle_connection()?
     passed("the consumer and the producer connect again after Kafka closes an idle connection")
+    topic_gets_a_partition()?
+    passed("the consumer finds a new partition and reads all its records")
     topic_is_created_again()?
     passed("commit does not save an old offset for a topic that was created again")
     leader_stops(mut c)?
@@ -185,6 +187,28 @@ priv fn idle_connection()
     std.sys.Clock.sleep(std.time.millis(4000))
     assert c.poll()?.is_empty()
     assert send_numbers(mut p, "idle", 11, 20)?.len() == 2
+}
+
+/// `commit` gets new metadata, so the test does not have to wait 5 minutes.
+priv fn topic_gets_a_partition()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    create_topics("1", "grows")?
+    {
+        let c = open("grows", "grows", .Latest, kafka.FetchLimits {})?
+        defer c.close()
+        let _ = in_container("${TOOLS}/kafka-topics.sh ${SERVER} --alter --topic grows --partitions 2 --replica-assignment 1,2")?
+        java_writes("grows", 1, 1000)?
+        let first = c.poll()?
+        assert first.len() == 1 && first[0].partition == 0 && first[0].records.len() < 1000
+        c.commit()?
+        assert read(mut c, 1000 - first[0].records.len())?.len() > 0
+        c.commit()?
+    }
+    let saved = java_describes("grows")?
+    assert saved.len() == 2
+    for (offset, end) in saved { assert offset == end && offset != "0" }
 }
 
 priv fn topic_is_created_again()

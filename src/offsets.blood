@@ -14,7 +14,6 @@ priv struct Address {
     port: u16,
 }
 
-/// In a list, all partitions of a topic are next to each other.
 priv struct PartitionOffset {
     topic: str,
     partition: i32,
@@ -144,19 +143,19 @@ priv fn write_topics(
     partitions: [PartitionOffset],
     write: (mut std.bytes.Bytes, PartitionOffset) -> (),
 ) {
-    let topics: Vec<Span> = []
+    // The indexes of the partitions of each topic.
+    let topics: Vec<Vec<u64>> = []
     for i in 0..partitions.len() {
-        if i > 0 && partitions[i].topic == partitions[i - 1].topic {
-            topics[topics.len() - 1].to = i + 1
-        } else {
-            topics.push(Span { from: i, to: i + 1 })
+        match topics.find_index({ t => partitions[t[0]].topic == partitions[i].topic }) {
+            .Some(t) => topics[t].push(i),
+            .None => topics.push([i]),
         }
     }
     write_len(mut w, topics.len())
     for t in topics {
-        write_bytes(mut w, partitions[t.from].topic)
-        write_len(mut w, t.to - t.from)
-        for i in t.from..t.to { write(mut w, partitions[i]) }
+        write_bytes(mut w, partitions[t[0]].topic)
+        write_len(mut w, t.len())
+        for i in t { write(mut w, partitions[i]) }
         write_no_tags(mut w)
     }
 }
