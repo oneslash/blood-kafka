@@ -1,0 +1,40 @@
+namespace kafka
+
+/// A topic from `Metadata`. New API versions use the ID and old versions use the name (KIP-516).
+@derive(Eq, Show)
+pub struct Topic {
+    pub name: str,
+    pub id: [u8; 16],
+}
+
+/// How a response names a topic. This depends on the API version.
+@derive(Eq, Show)
+pub enum TopicKey {
+    Name(str),
+    Id([u8; 16]),
+}
+
+pub fn TopicKey.matches(key: TopicKey, topic: Topic) -> bool {
+    match key {
+        .Name(name) => name == topic.name,
+        .Id(id) => id == topic.id,
+    }
+}
+
+/// Produce and Fetch use topic IDs from v13.
+priv const FIRST_TOPIC_ID_VERSION: i16 = 13
+
+priv fn read_topic_id(mut r: std.bytes.Reader) -> [u8; 16] fails { Error } {
+    let id: [u8; 16] = [0; 16]
+    for i in 0..16 { id[i] = read_u8(mut r)? }
+    id
+}
+
+priv fn read_topic_key(version: i16, frame: [u8], mut r: std.bytes.Reader) -> TopicKey fails { Error } {
+    if version >= FIRST_TOPIC_ID_VERSION { return .Id(read_topic_id(mut r)?) }
+    .Name(read_string(frame, mut r)?)
+}
+
+priv fn write_topic_key(mut w: std.bytes.Bytes, version: i16, topic: Topic) {
+    if version >= FIRST_TOPIC_ID_VERSION { w.push_bytes(topic.id) } else { write_bytes(mut w, topic.name) }
+}

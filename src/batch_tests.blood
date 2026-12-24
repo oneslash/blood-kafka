@@ -1,0 +1,56 @@
+namespace kafka
+
+priv fn push_error(timestamp: i64) -> Option<Error> {
+    let b = BatchBuilder.new()
+    try {
+        b.push(timestamp, .None, .None, [])?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn finish_error(move b: BatchBuilder) -> Option<Error> {
+    try {
+        let _ = b.finish()?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "a batch reads back the same" {
+    let b = BatchBuilder.new()
+    b.push(1000, .Some("key"), .Some("value"), [
+        Header { key: "h", value: .Some("1") },
+        Header { key: "h", value: .None },
+    ])?
+    b.push(3000, .None, .Some(""), [])?
+    // Earlier than the first record. A record longer than 63 bytes has a 2-byte length.
+    b.push(400, .Some(""), .Some(Vec.filled<u8>(200, 7)), [])?
+    let set = b.finish()?
+
+    let rs = RecordSet.decode(set, 0)?
+    assert rs.len() == 3 && rs.next_offset == 3
+    let first = rs.record(set, 0)
+    assert first.timestamp == 1000 && first.timestamp_type == .CreateTime
+    assert first.key is .Some(k) && k == b"key"
+    assert first.value is .Some(v) && v == b"value"
+    assert first.header_count == 2
+    let h0 = rs.header(set, 0, 0)
+    assert h0.key == b"h"
+    assert h0.value is .Some(hv) && hv == b"1"
+    assert rs.header(set, 0, 1).value is .None
+    let second = rs.record(set, 1)
+    assert second.timestamp == 3000 && second.key is .None
+    assert second.value is .Some(empty) && empty.len() == 0
+    let third = rs.record(set, 2)
+    assert third.timestamp == 400
+    assert third.key is .Some(empty_key) && empty_key.len() == 0
+    assert third.value is .Some(long) && long.len() == 200
+    // Base timestamp, then max timestamp.
+    assert std.bytes.load_u64_be(set, 27) == 1000
+    assert std.bytes.load_u64_be(set, 35) == 3000
+}
+
+test "a batch refuses negative timestamps and no records" {
+    assert push_error(-1) == .Some(.InvalidInput)
+    assert push_error(0) is .None
+    assert finish_error(BatchBuilder.new()) == .Some(.InvalidInput)
+}

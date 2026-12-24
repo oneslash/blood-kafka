@@ -70,3 +70,16 @@ test "tags are skipped" {
     assert tags_error(b"\x01\x00\x05ab") == .Some(.UnexpectedEof)
     assert tags_error(b"\xff\xff\xff\xff\x0f") == .Some(.UnexpectedEof)
 }
+
+test "varint writes what it reads" {
+    for value in [0i64, -1, 1, 63, -64, 64, -65, 2_147_483_647, -2_147_483_648, std.i64.MAX, std.i64.MIN] {
+        let w = std.bytes.Bytes.new()
+        write_varint(mut w, value)
+        let r = std.bytes.Reader.new(w.view_of())
+        assert read_varlong(mut r)? == value
+        assert r.is_empty()
+    }
+    let w = std.bytes.Bytes.new()
+    write_varint(mut w, -65)
+    assert w.view_of() == b"\x81\x01"
+}

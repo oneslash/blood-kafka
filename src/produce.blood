@@ -1,0 +1,107 @@
+namespace kafka
+
+priv const PRODUCE: i16 = 0
+
+/// Which replicas must have the records before the broker answers.
+@derive(Copy, Eq, Show)
+pub enum Acks {
+    Leader,
+    /// All in-sync replicas.
+    All,
+}
+
+pub struct ProducePartitionRequest {
+    pub partition: i32,
+    /// From `BatchBuilder.finish`.
+    pub batch: Vec<u8>,
+}
+
+/// Use each topic one time in a request, and each partition one time in a topic. Kafka ignores
+/// duplicates and does not report them.
+pub struct ProduceTopicRequest {
+    pub topic: Topic,
+    pub partitions: Vec<ProducePartitionRequest>,
+}
+
+pub struct ProducePartition {
+    pub partition: i32,
+    pub error_code: i16,
+    /// The offset of the first record.
+    pub base_offset: i64,
+    pub error_message: Option<str>,
+}
+
+pub struct ProduceTopic {
+    pub key: TopicKey,
+    pub partitions: Vec<ProducePartition>,
+}
+
+/// Produce response, v9 to v13. Each partition has its own error code.
+pub struct ProduceResponse {
+    pub correlation_id: i32,
+    pub topics: Vec<ProduceTopic>,
+}
+
+/// Decodes a response frame without its 4-byte length prefix.
+pub fn ProduceResponse.decode(version: i16, frame: [u8]) -> ProduceResponse fails { Error } {
+    if version < 9 || version > 13 { fail .UnsupportedVersion }
+    let r = std.bytes.Reader.new(frame)
+    let correlation_id = read_i32(mut r)?
+    skip_tags(mut r)?
+    let topics: Vec<ProduceTopic> = []
+    for _ in 0..read_len(mut r)? {
+        let key = read_topic_key(version, frame, mut r)?
+        let partitions: Vec<ProducePartition> = []
+        for _ in 0..read_len(mut r)? {
+            partitions.push(read_produce_partition(frame, mut r)?)
+        }
+        skip_tags(mut r)?
+        topics.push(ProduceTopic { key: move key, partitions: move partitions })
+    }
+    let _throttle_time_ms = read_i32(mut r)?
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    ProduceResponse { correlation_id, topics: move topics }
+}
+
+priv fn read_produce_partition(frame: [u8], mut r: std.bytes.Reader) -> ProducePartition fails { Error } {
+    let partition = read_i32(mut r)?
+    let error_code = read_i16(mut r)?
+    let base_offset = read_i64(mut r)?
+    let _log_append_time = read_i64(mut r)?
+    let _log_start_offset = read_i64(mut r)?
+    // Errors of single records.
+    for _ in 0..read_len(mut r)? {
+        let _batch_index = read_i32(mut r)?
+        skip_nullable(mut r)?
+        skip_tags(mut r)?
+    }
+    let error_message = read_nullable_string(frame, mut r)?
+    skip_tags(mut r)?
+    ProducePartition { partition, error_code, base_offset, error_message: move error_message }
+}
+
+/// Request body, v9 to v13.
+priv fn write_produce(
+    mut w: std.bytes.Bytes,
+    version: i16,
+    acks: Acks,
+    timeout_ms: u32,
+    topics: [ProduceTopicRequest],
+) {
+    write_null(mut w) // transactional ID
+    write_i16(mut w, match acks { .Leader => 1, .All => -1 })
+    w.push_u32_be(timeout_ms)
+    write_len(mut w, topics.len())
+    for t in topics {
+        write_topic_key(mut w, version, t.topic)
+        write_len(mut w, t.partitions.len())
+        for p in t.partitions {
+            write_i32(mut w, p.partition)
+            write_bytes(mut w, p.batch)
+            write_no_tags(mut w)
+        }
+        write_no_tags(mut w)
+    }
+    write_no_tags(mut w)
+}

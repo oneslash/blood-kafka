@@ -1,4 +1,4 @@
-/// Kafka wire types on top of `std.bytes.Reader`.
+/// Kafka wire types on top of `std.bytes.Reader` and `std.bytes.Bytes`.
 ///
 /// Reads return positions (`Span`), not slices. A slice from the reader would borrow the reader.
 namespace kafka
@@ -87,6 +87,24 @@ priv fn read_len(mut r: std.bytes.Reader) -> u64 fails { Error } {
     n
 }
 
+/// A compact string. `frame` is the buffer that `r` was made from. `.None` is null.
+priv fn read_nullable_string(frame: [u8], mut r: std.bytes.Reader) -> Option<str> fails { Error } {
+    let .Some(n) = read_compact_len(mut r)? else { return .None }
+    let s = read_span(mut r, n)?
+    .Some(std.text.from_utf8_slice(frame[s.from..s.to]) catch { std.Malformed { .. } => fail Error.Malformed })
+}
+
+/// Same as `read_nullable_string`, but null is an error.
+priv fn read_string(frame: [u8], mut r: std.bytes.Reader) -> str fails { Error } {
+    let .Some(s) = read_nullable_string(frame, mut r)? else { fail .Malformed }
+    s
+}
+
+/// Moves past a compact string or compact bytes.
+priv fn skip_nullable(mut r: std.bytes.Reader) fails { Error } {
+    let _ = read_span(mut r, read_compact_len(mut r)? ?? 0)?
+}
+
 priv fn skip_tags(mut r: std.bytes.Reader) fails { Error } {
     for _ in 0..read_uvarint(mut r)? {
         let _ = read_uvarint(mut r)?
@@ -94,3 +112,39 @@ priv fn skip_tags(mut r: std.bytes.Reader) fails { Error } {
         let _ = read_span(mut r, size)?
     }
 }
+
+priv fn write_i16(mut w: std.bytes.Bytes, value: i16) { w.push_u16_be(value.to_u16()) }
+
+priv fn write_i32(mut w: std.bytes.Bytes, value: i32) { w.push_u32_be(value.to_u32()) }
+
+priv fn write_i64(mut w: std.bytes.Bytes, value: i64) { w.push_u64_be(value.to_u64()) }
+
+priv fn write_uvarint(mut w: std.bytes.Bytes, value: u64) {
+    let rest = value
+    while rest >= 0x80 {
+        w.push_byte((rest & 0x7f).to_u8() | 0x80)
+        rest >>= 7
+    }
+    w.push_byte(rest.to_u8())
+}
+
+/// Signed varint. `varint` and `varlong` have the same format.
+priv fn write_varint(mut w: std.bytes.Bytes, value: i64) {
+    let raw = if value < 0 { ((-(value + 1)).to_u64() << 1) | 1 } else { value.to_u64() << 1 }
+    write_uvarint(mut w, raw)
+}
+
+/// Length of a compact string, compact bytes or a compact array.
+priv fn write_len(mut w: std.bytes.Bytes, len: u64) { write_uvarint(mut w, len + 1) }
+
+/// Compact string or compact bytes.
+priv fn write_bytes(mut w: std.bytes.Bytes, bytes: [u8]) {
+    write_len(mut w, bytes.len())
+    w.push_bytes(bytes)
+}
+
+/// A null compact string, bytes or array.
+priv fn write_null(mut w: std.bytes.Bytes) { w.push_byte(0) }
+
+/// We never send tags.
+priv fn write_no_tags(mut w: std.bytes.Bytes) { w.push_byte(0) }

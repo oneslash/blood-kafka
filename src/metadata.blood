@@ -1,0 +1,103 @@
+namespace kafka
+
+priv const METADATA: i16 = 3
+priv const NO_TOPIC_ID: [u8; 16] = [0; 16]
+
+pub struct Broker {
+    pub node_id: i32,
+    pub host: str,
+    pub port: i32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PartitionMetadata {
+    pub partition: i32,
+    pub error_code: i16,
+    /// The `node_id` of the leader, or -1 if there is no leader.
+    pub leader: i32,
+}
+
+pub struct TopicMetadata {
+    pub topic: Topic,
+    pub error_code: i16,
+    pub partitions: Vec<PartitionMetadata>,
+}
+
+/// Metadata response, v12 and v13.
+pub struct Metadata {
+    pub correlation_id: i32,
+    /// Always 0 in v12.
+    pub error_code: i16,
+    pub brokers: Vec<Broker>,
+    pub topics: Vec<TopicMetadata>,
+}
+
+/// Decodes a response frame without its 4-byte length prefix.
+pub fn Metadata.decode(version: i16, frame: [u8]) -> Metadata fails { Error } {
+    if version < 12 || version > 13 { fail .UnsupportedVersion }
+    let r = std.bytes.Reader.new(frame)
+    let correlation_id = read_i32(mut r)?
+    skip_tags(mut r)?
+    let _throttle_time_ms = read_i32(mut r)?
+
+    let brokers: Vec<Broker> = []
+    for _ in 0..read_len(mut r)? {
+        let node_id = read_i32(mut r)?
+        let host = read_string(frame, mut r)?
+        let port = read_i32(mut r)?
+        skip_nullable(mut r)? // rack
+        skip_tags(mut r)?
+        brokers.push(Broker { node_id, host: move host, port })
+    }
+    skip_nullable(mut r)? // cluster ID
+    let _controller_id = read_i32(mut r)?
+
+    let topics: Vec<TopicMetadata> = []
+    for _ in 0..read_len(mut r)? {
+        topics.push(read_topic_metadata(frame, mut r)?)
+    }
+    let error_code: i16 = if version >= 13 { read_i16(mut r)? } else { 0 }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    Metadata { correlation_id, error_code, brokers: move brokers, topics: move topics }
+}
+
+priv fn read_topic_metadata(frame: [u8], mut r: std.bytes.Reader) -> TopicMetadata fails { Error } {
+    let error_code = read_i16(mut r)?
+    let name = read_string(frame, mut r)?
+    let id = read_topic_id(mut r)?
+    let _is_internal = read_u8(mut r)?
+    let partitions: Vec<PartitionMetadata> = []
+    for _ in 0..read_len(mut r)? {
+        let partition_error = read_i16(mut r)?
+        let partition = read_i32(mut r)?
+        let leader = read_i32(mut r)?
+        let _leader_epoch = read_i32(mut r)?
+        // Replicas, in-sync replicas and offline replicas.
+        for _ in 0..3 {
+            for _ in 0..read_len(mut r)? { let _ = read_i32(mut r)? }
+        }
+        skip_tags(mut r)?
+        partitions.push(PartitionMetadata { partition, error_code: partition_error, leader })
+    }
+    let _authorized_operations = read_i32(mut r)?
+    skip_tags(mut r)?
+    TopicMetadata { topic: Topic { name: move name, id }, error_code, partitions: move partitions }
+}
+
+/// Request body, v12 and v13. No names means all topics.
+priv fn write_metadata(mut w: std.bytes.Bytes, names: [str]) {
+    if names.len() == 0 {
+        write_null(mut w)
+    } else {
+        write_len(mut w, names.len())
+        for name in names {
+            w.push_bytes(NO_TOPIC_ID) // we search by name
+            write_bytes(mut w, name)
+            write_no_tags(mut w)
+        }
+    }
+    w.push_byte(0) // do not create topics
+    w.push_byte(0) // no authorized operations
+    write_no_tags(mut w)
+}

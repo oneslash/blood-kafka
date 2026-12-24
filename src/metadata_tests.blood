@@ -1,0 +1,69 @@
+namespace kafka
+
+priv fn metadata_error(version: i16, frame: [u8]) -> Option<Error> {
+    try {
+        let _ = Metadata.decode(version, frame)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "real Kafka 4.4.0 Metadata response" {
+    provide { std.sys.SystemFs } {
+        let frame = std.sys.Fs.read("test-data/k4/metadata_v13_k440.bin")?
+        let m = Metadata.decode(13, frame)?
+        assert m.correlation_id == 2 && m.error_code == 0
+        assert m.brokers.len() == 1
+        assert m.brokers[0].node_id == 1
+        assert m.brokers[0].host == "127.0.0.1" && m.brokers[0].port == 9092
+        assert m.topics.len() == 1
+        assert m.topics[0].error_code == 0
+        assert m.topics[0].topic == Topic {
+            name: "kafka-rust-test",
+            id: b"\x62\xd6\x15\x81\x8f\x28\x49\xd9\x9a\x12\x29\xbd\xfd\xe1\xca\xe7",
+        }
+        assert m.topics[0].partitions == [
+            PartitionMetadata { partition: 0, error_code: 0, leader: 1 },
+            PartitionMetadata { partition: 1, error_code: 0, leader: 1 },
+        ]
+
+        for n in 0..frame.len() { assert metadata_error(13, frame[0..n]) is .Some(_) }
+        assert metadata_error(11, frame) == .Some(.UnsupportedVersion)
+        assert metadata_error(14, frame) == .Some(.UnsupportedVersion)
+        // v12 has no error code at the end, so there are 2 bytes too many.
+        assert metadata_error(12, frame) == .Some(.Malformed)
+        // v12 is the same frame without that error code.
+        let v12 = frame[0..frame.len() - 3].to_vec()
+        v12.push(0)
+        assert Metadata.decode(12, v12)?.topics[0].partitions.len() == 2
+    }
+}
+
+/// Every value of every byte. A trap stops the test.
+test "no changed byte can cause a trap in Metadata" {
+    provide { std.sys.SystemFs } {
+        let frame = std.sys.Fs.read("test-data/k4/metadata_v13_k440.bin")?
+        for i in 0..frame.len() {
+            let bad = frame.clone()
+            for value in 0..256 {
+                bad[i] = value.to_u8()
+                let error = metadata_error(13, bad)
+                assert error is .None || bad[i] != frame[i]
+            }
+        }
+    }
+}
+
+test "Metadata request" {
+    let all = std.bytes.Bytes.new()
+    write_metadata(mut all, [])
+    assert all.view_of() == b"\x00\x00\x00\x00"
+
+    let two = std.bytes.Bytes.new()
+    write_metadata(mut two, ["a", "bc"])
+    let want = std.bytes.Bytes.new()
+    want.push_bytes(b"\x03")
+    want.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02a\x00")
+    want.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03bc\x00")
+    want.push_bytes(b"\x00\x00\x00")
+    assert two.view_of() == want.view_of()
+}

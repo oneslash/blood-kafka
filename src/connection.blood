@@ -1,0 +1,269 @@
+/// One TCP connection to one broker. It sends one request at a time.
+namespace kafka
+
+/// Largest response that we accept: 100 MiB.
+priv const MAX_RESPONSE: i32 = 104_857_600
+priv const READ_CHUNK: u64 = 262_144
+priv const SOCKET: std.sys.Token = std.sys.Token { raw: 0 }
+
+pub struct Config {
+    pub client_id: str = "blood-kafka",
+    /// Time limit to open the TCP connection, and time limit for each request. The DNS lookup has
+    /// no time limit.
+    pub timeout_ms: u32 = 30_000,
+}
+
+/// An open connection. Close it with `close`.
+///
+/// After a network error, a time limit or a wrong response frame, all requests fail with `Closed`.
+/// Then close it and connect again.
+pub linear struct Connection {
+    priv fd: std.os.Fd,
+    priv poll: std.sys.Poller,
+    priv config: Config,
+    priv next_id: i32,
+    priv usable: bool,
+    priv apis: Vec<ApiRange>,
+}
+
+/// Connects to a broker and gets the API versions that it supports.
+pub fn Connection.connect(host: str, port: u16, config: Config) -> Connection
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let fd = dial(host, port, deadline_after(config.timeout_ms.to_u64()))?
+    open_connection(move fd, config)?
+}
+
+pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
+    let Connection { fd, poll, config: _, next_id: _, usable: _, apis: _ } = move c
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Gets the brokers and the named topics. No names means all topics. Does not create topics.
+///
+/// Each topic has its own error code.
+pub fn Connection.metadata(mut c: Connection, names: [str]) -> Metadata
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, METADATA, 12, 13)?
+    let w = c.request(METADATA, version)
+    write_metadata(mut w, names)
+    let m = Metadata.decode(version, c.round_trip(move w, 0)?)?
+    if m.error_code != 0 { fail .Broker(m.error_code) }
+    m
+}
+
+/// Sends record batches. This broker must be the leader of all the partitions.
+///
+/// Each partition has its own error code. After an error of the connection, you cannot know if
+/// Kafka has the records.
+pub fn Connection.produce(mut c: Connection, acks: Acks, topics: [ProduceTopicRequest]) -> ProduceResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, PRODUCE, 9, 13)?
+    let w = c.request(PRODUCE, version)
+    let timeout_ms = c.config.timeout_ms
+    write_produce(mut w, version, acks, timeout_ms, topics)
+    // The broker can use `timeout_ms` to wait for the replicas.
+    ProduceResponse.decode(version, c.round_trip(move w, timeout_ms)?)?
+}
+
+/// Reads record batches. This broker must be the leader of all the partitions.
+///
+/// Each partition has its own error code.
+pub fn Connection.fetch(mut c: Connection, topics: [FetchTopicRequest], limits: FetchLimits) -> FetchResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, FETCH, 12, 18)?
+    let w = c.request(FETCH, version)
+    write_fetch(mut w, version, topics, limits)
+    let f = FetchResponse.decode(version, c.round_trip(move w, limits.max_wait_ms)?)?
+    if f.error_code != 0 { fail .Broker(f.error_code) }
+    f
+}
+
+/// Takes a connected socket and closes it if this fails.
+priv fn open_connection(move fd: std.os.Fd, config: Config) -> Connection
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let opened: Result<std.sys.Poller, Error> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(.Io(e.kind)) }
+    let poll = match move opened {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let c = Connection { fd, poll, config: config.clone(), next_id: 0, usable: true, apis: [] }
+    let ready: Result<(), Error> = try { .Ok(c.handshake()?) } catch { e => .Err(e) }
+    if ready is .Err(e) {
+        c.close()
+        fail e
+    }
+    c
+}
+
+priv fn Connection.handshake(mut c: Connection)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if c.config.client_id.len() > 32_767 { fail .InvalidInput }
+    try {
+        std.sys.Net.set_nonblocking(c.fd, true)?
+        std.sys.Poll.register_fd(mut c.poll, c.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable))?
+    } catch { e => fail Error.Io(e.kind) }
+
+    let v = c.api_versions(4)?
+    if v.error_code == UNSUPPORTED_VERSION {
+        // KIP-511: the broker does not know v4, and it told us the versions that it knows.
+        v = c.api_versions(common_version(v.apis, API_VERSIONS, 3, 3)?)?
+    }
+    if v.error_code != 0 { fail .Broker(v.error_code) }
+    c.apis = v.apis.clone()
+}
+
+priv fn Connection.api_versions(mut c: Connection, version: i16) -> ApiVersions
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let w = c.request(API_VERSIONS, version)
+    write_api_versions(mut w)
+    ApiVersions.decode(c.round_trip(move w, 0)?)?
+}
+
+/// The newest version that the broker and we (`min` to `max`) support.
+priv fn common_version(apis: Vec<ApiRange>, api_key: i16, min: i16, max: i16) -> i16 fails { Error } {
+    for api in apis {
+        if api.api_key == api_key && api.max_version >= min && api.min_version <= max {
+            return std.num.min(api.max_version, max)
+        }
+    }
+    fail .UnsupportedVersion
+}
+
+/// Starts a request: space for the length, then request header v2.
+priv fn Connection.request(c: Connection, api_key: i16, version: i16) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.new()
+    write_i32(mut w, 0)
+    write_i16(mut w, api_key)
+    write_i16(mut w, version)
+    write_i32(mut w, c.next_id)
+    // The client ID is a classic string in all header versions.
+    write_i16(mut w, c.config.client_id.len().to_i16())
+    w.push_str(c.config.client_id)
+    write_no_tags(mut w)
+    w
+}
+
+/// Sends a request and returns the response frame without its length. `wait_ms` is the time that
+/// the broker can wait before it answers.
+priv fn Connection.round_trip(mut c: Connection, move request: std.bytes.Bytes, wait_ms: u32) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if !c.usable { fail .Closed }
+    let size = request.len() - 4
+    if size > std.i32.MAX.to_u64() { fail .InvalidInput }
+    request.put_u32_be(0, size.to_u32())
+
+    let id = c.next_id
+    c.next_id = if id == std.i32.MAX { 0 } else { id + 1 }
+    let deadline = deadline_after(c.config.timeout_ms.to_u64() + wait_ms.to_u64())
+
+    // Each error below leaves the stream in an unknown state.
+    c.usable = false
+    c.send(request, deadline)?
+    let prefix = c.receive(4, deadline)?
+    let length = std.bytes.load_u32_be(prefix, 0).to_i32()
+    if length < 4 || length > MAX_RESPONSE { fail .Malformed }
+    let frame = c.receive(length.to_u64(), deadline)?
+    if std.bytes.load_u32_be(frame, 0) != id.to_u32() { fail .Malformed }
+    c.usable = true
+    frame
+}
+
+priv fn Connection.send(mut c: Connection, data: std.bytes.Bytes, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let sent: u64 = 0
+    while sent < data.len() {
+        let n = try { std.sys.Net.send_from(c.fd, data, sent)? } catch { e => not_ready(e)? }
+        if n == 0 { c.wait(.Writable, deadline)? }
+        sent += n
+    }
+}
+
+/// Reads exactly `size` bytes.
+priv fn Connection.receive(mut c: Connection, size: u64, deadline: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < size {
+        let want = std.num.min(size - buf.len(), READ_CHUNK)
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(c.fd, mut buf, want)?) } catch {
+            e => {
+                let _ = not_ready(e)?
+                .None
+            }
+        }
+        match got {
+            .Some(n) => if n == 0 { fail .Closed },
+            .None => c.wait(.Readable, deadline)?,
+        }
+    }
+    buf.into_vec()
+}
+
+/// Returns 0 if the socket is not ready. Fails for all other errors.
+priv fn not_ready(e: std.sys.IoError) -> u64 fails { Error } {
+    if e.kind is .WouldBlock || e.is_interrupted() { return 0 }
+    fail .Io(e.kind)
+}
+
+/// Waits until the socket is ready or the deadline is over. It can return too early.
+priv fn Connection.wait(mut c: Connection, want: std.sys.InterestFlag, deadline: u64)
+    needs { std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .TimedOut }
+    let events: Vec<std.sys.PollEvent> = []
+    try {
+        std.sys.Poll.modify_fd(mut c.poll, c.fd.borrow(), SOCKET, std.sys.Interest.of(want))?
+        let _ = std.sys.Poll.wait(mut c.poll, mut events, .Some(deadline - now))?
+    } catch { e => fail Error.Io(e.kind) }
+}
+
+priv fn deadline_after(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * 1_000_000 }
+
+/// Tries all addresses of `host`.
+priv fn dial(host: str, port: u16, deadline: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock }
+    fails { Error }
+{
+    let hosts = std.sys.Dns.resolve(host) catch { _ => fail Error.HostNotFound }
+    let addrs = std.sys.SocketAddr.from_dns(hosts, port) catch { std.Malformed { .. } => fail Error.HostNotFound }
+    let last: Error = .HostNotFound
+    for addr in addrs {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .TimedOut }
+        let left = deadline - now
+        let timeout = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
+        let dialed: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .Some(timeout))?) } catch {
+            e => {
+                last = if e.kind is .TimedOut { .TimedOut } else { .Io(e.kind) }
+                .None
+            }
+        }
+        if move dialed is .Some(fd) { return fd }
+    }
+    fail last
+}
