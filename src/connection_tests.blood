@@ -79,7 +79,7 @@ test "the connection sends complete frames and increases the correlation ID" {
         let c = open_connection(move client, "localhost", Config { client_id: "me" })?
         defer c.close()
         // Length 32, API 18 v4, ID 0, client "me", no tags, name, version, no tags.
-        let hello = b"\x00\x00\x00\x20\x00\x12\x00\x04\x00\x00\x00\x00\x00\x02me\x00\x0cblood-kafka\x060.2.0\x00"
+        let hello = b"\x00\x00\x00\x20\x00\x12\x00\x04\x00\x00\x00\x00\x00\x02me\x00\x0cblood-kafka\x060.2.1\x00"
         assert received(server)? == hello
 
         answer_with(server, response(1, EMPTY_METADATA))

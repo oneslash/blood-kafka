@@ -4,6 +4,9 @@ namespace broker_tests
 
 priv const SECURE_PORT: u16 = 19094
 priv const SECURE_PORT_2: u16 = 19095
+/// The same two brokers, over IPv6.
+priv const SECURE_IPV6_PORT: u16 = 19098
+priv const SECURE_IPV6_PORT_2: u16 = 19099
 
 /// Error code of Kafka.
 priv const LOGIN_FAILED: i16 = 58
@@ -22,7 +25,7 @@ priv fn test_security()
     let trusted = kafka.Tls.from_pem(std.sys.Fs.read("certificates/ca.pem")?)?
 
     logins(trusted)?
-    passed("TLS, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512")
+    passed("TLS with a name and with an IPv6 address, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512")
     {
         let c = kafka.Connection.connect(HOST, SECURE_PORT, secure(trusted, .Plain, "alice", "alice-secret"))?
         defer c.close()
@@ -51,8 +54,13 @@ priv fn logins(trusted: kafka.Tls)
         secure(trusted, .ScramSha512, "bob", "bob-secret"),
         secure(trusted, .ScramSha256, "bob", "bob-secret"),
     ] {
-        for port in [SECURE_PORT, SECURE_PORT_2] {
-            let c = kafka.Connection.connect(HOST, port, config)?
+        for (host, port) in [
+            (HOST, SECURE_PORT),
+            (HOST, SECURE_PORT_2),
+            ("::1", SECURE_IPV6_PORT),
+            ("::1", SECURE_IPV6_PORT_2),
+        ] {
+            let c = kafka.Connection.connect(host, port, config)?
             defer c.close()
             assert c.metadata(["records"])?.topics[0].error_code == 0
         }
