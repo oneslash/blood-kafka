@@ -8,8 +8,6 @@ priv const NOT_ENOUGH_REPLICAS_AFTER_APPEND: i16 = 20
 priv const KAFKA_STORAGE_ERROR: i16 = 56
 priv const UNKNOWN_TOPIC_ID: i16 = 100
 
-priv const SEND_AGAIN_MS: u64 = 100
-
 pub struct ProducerConfig {
     /// Some brokers of the cluster, for example "localhost:9092" or "[::1]:9092". The producer finds
     /// the others.
@@ -149,8 +147,8 @@ pub fn Producer.send(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResu
     p.prepare(records, until)?
     let batches = p.batches(records)?
     p.send_once(mut batches, until)
-    while batches.find_index({ b => !b.done }) is .Some(_) && deadline_after(SEND_AGAIN_MS) < until {
-        std.sys.Clock.sleep(std.time.millis(SEND_AGAIN_MS.to_i64()))
+    while batches.find_index({ b => !b.done }) is .Some(_) && deadline_after(TRY_AGAIN_MS) < until {
+        std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
         // If no broker answers, the next try uses the old leaders. It needs time too.
         p.refresh(mut batches, share(until, 2)) ?? ()
         // A slow DNS lookup can use all the time.
@@ -179,8 +177,8 @@ priv fn Producer.prepare(mut p: Producer, records: [ProducerRecord], until: u64)
     while true {
         let ready: Result<(), Error> = try {
             // The metadata comes first, because it can have more brokers.
-            p.load_topics(records, share(until, 2))?
-            p.load_producer_id(share(until, 2))?
+            p.load_topics(records, end_of_try(until))?
+            p.load_producer_id(end_of_try(until))?
             .Ok(())
         } catch { e => .Err(e) }
         let .Err(e) = ready else { return }
@@ -189,8 +187,8 @@ priv fn Producer.prepare(mut p: Producer, records: [ProducerRecord], until: u64)
             .Broker(code) => code == COORDINATOR_LOAD_IN_PROGRESS,
             _ => can_retry(e),
         }
-        if !temporary || deadline_after(SEND_AGAIN_MS) >= until { fail e }
-        std.sys.Clock.sleep(std.time.millis(SEND_AGAIN_MS.to_i64()))
+        if !temporary || deadline_after(TRY_AGAIN_MS) >= until { fail e }
+        std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
     }
 }
 
@@ -373,6 +371,8 @@ priv fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>, until: u64)
 
 /// The topic was created again. See `use_metadata`.
 priv fn Batch.use_new_topic(mut b: Batch, topic: Topic) {
+    // The metadata can be old. With a new epoch, Kafka would store the records two times.
+    if b.unknown { b.done = true; return }
     b.topic = topic.clone()
     if b.sequence == NO_SEQUENCE { return }
     // Without a next epoch, only the next `send` can get a new producer ID.
@@ -430,10 +430,9 @@ priv fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     }
 }
 
-/// If a new try is possible after a missing answer, there must be time for it.
+/// Without a producer ID, there is no new try after a missing answer.
 priv fn Producer.answer_until(p: Producer, until: u64) -> u64 needs { std.sys.Clock } {
-    let last_try = p.first_sequence is .None || deadline_after(2 * SEND_AGAIN_MS) >= until
-    if last_try { until } else { share(until, 2) }
+    if p.acks == .All { end_of_try(until) } else { until }
 }
 
 /// `until` is not more than `timeout_ms` away.

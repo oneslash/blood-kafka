@@ -8,7 +8,6 @@ priv const NOT_COORDINATOR: i16 = 16
 
 /// Kafka also uses -1 if a group has no saved offset.
 priv const NO_OFFSET: i64 = -1
-priv const COORDINATOR_RETRY_MS: u64 = 100
 /// Kafka deletes a saved offset some time after its last save. The default is 7 days.
 priv const SAVE_ALL_MS: u64 = 3_600_000
 
@@ -41,8 +40,8 @@ pub struct ConsumerConfig {
     /// this group: you choose the partitions of each consumer.
     pub group: Option<str> = .None,
     pub limits: FetchLimits = FetchLimits {},
-    /// The most memory for the decompressed records of one partition in one `poll`. If one batch needs
-    /// more, `poll` fails with `TooLarge`.
+    /// The most memory for the decompressed records of one `PartitionRecords`. If one batch needs more,
+    /// `poll` fails with `TooLarge`. One `poll` can return each partition two times.
     pub max_records_bytes: u64 = DEFAULT_MAX_BYTES,
     pub connection: Config = Config {},
 }
@@ -212,8 +211,7 @@ pub fn Consumer.commit(mut c: Consumer)
     let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
     while true {
         // A coordinator that does not answer leaves time to find the new one.
-        let half = share(until, 2)
-        let done: Result<(), Error> = try { .Ok(c.commit_once(group, half)?) } catch { e => .Err(e) }
+        let done: Result<(), Error> = try { .Ok(c.commit_once(group, end_of_try(until))?) } catch { e => .Err(e) }
         let .Err(e) = done else { return }
         c.wait_for_coordinator(e, until)?
     }
@@ -239,8 +237,9 @@ fn Consumer.prepare(mut c: Consumer)
     let positions = first_positions(c.topics, m)?
     while true {
         // A coordinator that does not answer leaves time to find the new one.
-        let half = share(until, 2)
-        let done: Result<(), Error> = try { .Ok(c.load_saved_offsets(mut positions, half)?) } catch { e => .Err(e) }
+        let done: Result<(), Error> = try {
+            .Ok(c.load_saved_offsets(mut positions, end_of_try(until))?)
+        } catch { e => .Err(e) }
         let .Err(e) = done else { break }
         c.wait_for_coordinator(e, until)?
     }
@@ -612,10 +611,10 @@ priv fn Consumer.find_coordinator(mut c: Consumer, group: str, until: u64) -> Ad
     fails { Error }
 {
     let last: Error = .Broker(COORDINATOR_NOT_AVAILABLE)
-    for a in c.cluster.addresses() {
+    let all = c.cluster.addresses()
+    for n in 0..all.len() {
         try {
-            // The first one just answered the question for metadata, so the time is not shared.
-            let i = c.cluster.peer(a, until)?
+            let i = c.cluster.peer(all[n], share(until, all.len() - n))?
             return c.cluster.peers[i].conn.find_coordinator(group)?
         } catch { e => last = e }
     }
@@ -632,7 +631,7 @@ priv fn Consumer.wait_for_coordinator(mut c: Consumer, e: Error, until: u64)
         .Broker(code) => code == COORDINATOR_LOAD_IN_PROGRESS || code == COORDINATOR_NOT_AVAILABLE || code == NOT_COORDINATOR,
         _ => can_retry(e),
     }
-    if !moved || deadline_after(COORDINATOR_RETRY_MS) >= until { fail e }
+    if !moved || deadline_after(TRY_AGAIN_MS) >= until { fail e }
     c.coordinator = .None
-    std.sys.Clock.sleep(std.time.millis(COORDINATOR_RETRY_MS.to_i64()))
+    std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
 }

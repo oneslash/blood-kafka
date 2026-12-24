@@ -1047,6 +1047,54 @@ test "open and commit: a coordinator that does not answer leaves time for the ne
     }
 }
 
+test "open: a broker that stops after the metadata leaves time for the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Fail, .Some("g"))
+        defer c.close()
+        c.positions = []
+        c.order = []
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        two.answer(coordinator_is(2))
+        two.answer(offsets_answer(OFFSET_FETCH, [(0, 0, 7), (1, 0, 8)]))
+        let before = std.sys.Clock.now()
+        c.prepare()?
+        assert next_offsets(c) == (7, 8)
+        // One try has half of the time, and broker 1 gets half of it.
+        assert ms_since(before) == 250
+    }
+}
+
+test "open and commit: the last try has all the time that is left" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Fail, .Some("g"))
+        defer c.close()
+        c.cluster.config.timeout_ms = 200
+        c.positions = []
+        c.order = []
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let late = std.sim.NetFaults { base_delay_ns: 150_000_000 }
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(coordinator_is(1))
+        std.sim.NetCtrl.set_faults(late)
+        one.answer(offsets_answer(OFFSET_FETCH, [(0, 0, 7), (1, 0, 8)]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        c.prepare()?
+        assert next_offsets(c) == (7, 8)
+
+        c.positions[0].offset = 9
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        std.sim.NetCtrl.set_faults(late)
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0)]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert commit_error(mut c) is .None
+    }
+}
+
 test "open and poll: the second try has the same time limit" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         silent_brokers()

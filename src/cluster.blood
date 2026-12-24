@@ -7,6 +7,9 @@ priv const LEADER_NOT_AVAILABLE: i16 = 5
 /// After this time, a topic can have more partitions. The Java client uses the same time.
 priv const METADATA_MAX_AGE_MS: u64 = 300_000
 
+/// The time between two tries.
+priv const TRY_AGAIN_MS: u64 = 100
+
 /// A broker of the cluster.
 priv struct Node {
     id: i32,
@@ -60,6 +63,11 @@ fn share(until: u64, count: u64) -> u64 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if now >= until { return until }
     now + (until - now) / std.num.min(count, 3)
+}
+
+/// The end of the next try. It leaves time for one more try, but the last try gets all the time.
+fn end_of_try(until: u64) -> u64 needs { std.sys.Clock } {
+    if deadline_after(2 * TRY_AGAIN_MS) >= until { until } else { share(until, 2) }
 }
 
 /// Gets the metadata of these topics from any broker, and updates the brokers.
