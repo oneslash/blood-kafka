@@ -1,0 +1,7 @@
+/// Tests the client with a real Kafka broker. Run it with `broker-tests/run.sh`.
+Package {
+    name: "broker_tests"
+    entry: "broker_tests.main"
+    deps: [Dep { name: "kafka", caps: [.Clock, .Net] }]
+    caps: [.Clock, .Net, .Process, .Stdio]
+}

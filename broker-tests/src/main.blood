@@ -1,0 +1,277 @@
+/// Each check stops the program with an assertion if it fails.
+namespace broker_tests
+
+priv const HOST: str = "localhost"
+priv const PORT: u16 = 19092
+priv const TIMESTAMP: i64 = 1_797_752_972_000
+
+/// In the container.
+priv const TOOLS: str = "/opt/kafka/bin"
+priv const SERVER: str = "--bootstrap-server localhost:9092"
+
+/// Error codes of Kafka.
+priv const OFFSET_OUT_OF_RANGE: i16 = 1
+priv const UNKNOWN_TOPIC: i16 = 3
+
+pub fn broker_tests.main()
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio,
+    }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    create_topic("records")?
+    create_topic("large")?
+    create_topic("from-java")?
+
+    let c = kafka.Connection.connect(HOST, PORT, kafka.Config { timeout_ms: 20_000 })?
+    defer c.close()
+
+    metadata(mut c)?
+    passed("metadata")
+    records(mut c)?
+    passed("produce and fetch")
+    java_reads_our_records()?
+    passed("the Java consumer reads our records")
+    we_read_java_records(mut c)?
+    passed("we read the records of the Java producer")
+    large_batches(mut c)?
+    passed("requests and responses of 2 MB")
+    nothing_to_fetch(mut c)?
+    passed("fetch without new records, and an offset out of range")
+    broker_stops(mut c)?
+    passed("the broker stops")
+}
+
+priv fn metadata(mut c: kafka.Connection)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { kafka.Error }
+{
+    let unknown = c.metadata(["no-such-topic"])?
+    assert unknown.topics.len() == 1 && unknown.topics[0].error_code == UNKNOWN_TOPIC
+
+    let m = c.metadata(["records"])?
+    assert m.brokers.len() == 1 && m.topics.len() == 1
+    let t = m.topics[0]
+    assert t.error_code == 0 && t.topic.name == "records"
+    assert t.partitions.len() == 2
+    for p in t.partitions { assert p.error_code == 0 && p.leader == m.brokers[0].node_id }
+
+    // The address in the metadata is correct.
+    let leader = kafka.Connection.connect(m.brokers[0].host, m.brokers[0].port.to_u16(), kafka.Config {})?
+    defer leader.close()
+    let found = false
+    for topic in leader.metadata([])?.topics { found = found || topic.topic == t.topic }
+    assert found
+}
+
+/// Writes 3 records to each partition of the empty topic "records", and reads them.
+priv fn records(mut c: kafka.Connection)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { kafka.Error }
+{
+    let topic = topic_named(mut c, "records")?
+    let batches: Vec<kafka.ProducePartitionRequest> = []
+    for partition in 0..2i32 {
+        let b = kafka.BatchBuilder.new()
+        b.push(TIMESTAMP + 500, .Some("key"), .Some("value ${partition}"), [
+            kafka.Header { key: "h", value: .Some("1") },
+            kafka.Header { key: "n", value: .None },
+        ])?
+        b.push(TIMESTAMP, .None, .Some(""), [])?
+        b.push(TIMESTAMP + 900, .Some("tombstone"), .None, [])?
+        batches.push(kafka.ProducePartitionRequest { partition, batch: b.finish()? })
+    }
+    assert produce(mut c, topic, move batches)? == [0, 0]
+
+    let f = fetch(mut c, topic, [0, 0])?
+    for i in 0..2u64 {
+        let p = f.topics[0].partitions[i]
+        assert p.error_code == 0 && p.high_watermark == 3
+        let set = f.record_set(0, i)
+        let rs = kafka.RecordSet.decode(set, 0)?
+        assert rs.len() == 3 && rs.next_offset == 3
+
+        let first = rs.record(set, 0)
+        assert first.offset == 0 && first.timestamp == TIMESTAMP + 500
+        assert text(first.key) == "key" && text(first.value) == "value ${p.partition}"
+        assert first.header_count == 2
+        assert rs.header(set, 0, 0).key == b"h" && text(rs.header(set, 0, 0).value) == "1"
+        assert rs.header(set, 0, 1).key == b"n" && rs.header(set, 0, 1).value is .None
+
+        let second = rs.record(set, 1)
+        assert second.offset == 1 && second.timestamp == TIMESTAMP
+        assert second.key is .None && text(second.value) == ""
+
+        let third = rs.record(set, 2)
+        assert third.offset == 2 && third.timestamp == TIMESTAMP + 900
+        assert text(third.key) == "tombstone" && third.value is .None
+    }
+}
+
+priv fn java_reads_our_records() needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let limits = "--partition 1 --offset earliest --max-messages 3 --timeout-ms 20000"
+    let format = "--property print.timestamp=true --property print.headers=true --property print.key=true"
+    let out = in_container("${TOOLS}/kafka-console-consumer.sh ${SERVER} --topic records ${limits} ${format}")?
+    assert out.contains("CreateTime:1797752972500\th:1,n:null\tkey\tvalue 1\n")
+    assert out.contains("CreateTime:1797752972000\tNO_HEADERS\tnull\t\n")
+    assert out.contains("CreateTime:1797752972900\tNO_HEADERS\ttombstone\tnull\n")
+}
+
+priv fn we_read_java_records(mut c: kafka.Connection)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let format = "--property parse.key=true --property key.separator=:"
+    let producer = "${TOOLS}/kafka-console-producer.sh ${SERVER} --topic from-java ${format}"
+    let _ = in_container("printf 'k1:one\\nk1:two\\n' | ${producer}")?
+    let topic = topic_named(mut c, "from-java")?
+    let f = fetch(mut c, topic, [0, 0])?
+    let values: Vec<str> = []
+    for i in 0..2u64 {
+        let set = f.record_set(0, i)
+        let rs = kafka.RecordSet.decode(set, 0)?
+        for j in 0..rs.len() {
+            assert text(rs.record(set, j).key) == "k1"
+            values.push(text(rs.record(set, j).value))
+        }
+    }
+    // The two records have the same key, so they are in one partition.
+    assert values == ["one", "two"]
+}
+
+/// One socket write or read cannot take all of the data.
+priv fn large_batches(mut c: kafka.Connection)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { kafka.Error }
+{
+    let topic = topic_named(mut c, "large")?
+    let batches: Vec<kafka.ProducePartitionRequest> = []
+    for partition in 0..2i32 {
+        let b = kafka.BatchBuilder.new()
+        for i in 0..9u64 { b.push(TIMESTAMP, .None, .Some(Vec.filled<u8>(110_000, i.to_u8())), [])? }
+        batches.push(kafka.ProducePartitionRequest { partition, batch: b.finish()? })
+    }
+    assert produce(mut c, topic, move batches)? == [0, 0]
+
+    let f = fetch(mut c, topic, [0, 0])?
+    for i in 0..2u64 {
+        let set = f.record_set(0, i)
+        let rs = kafka.RecordSet.decode(set, 0)?
+        assert rs.len() == 9
+        for j in 0..9u64 {
+            assert rs.record(set, j).value is .Some(v) && v == Vec.filled<u8>(110_000, j.to_u8())
+        }
+    }
+}
+
+priv fn nothing_to_fetch(mut c: kafka.Connection)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { kafka.Error }
+{
+    let topic = topic_named(mut c, "records")?
+    let before = std.sys.Clock.now()
+    let end = fetch(mut c, topic, [3, 3])?
+    // The broker waits for `max_wait_ms`, which is 500.
+    assert std.sys.Clock.now() - before >= 400_000_000
+    assert end.topics[0].partitions[0].error_code == 0
+    assert end.record_set(0, 0).len() == 0
+
+    let wrong = fetch(mut c, topic, [99, 3])?
+    for p in wrong.topics[0].partitions {
+        assert p.error_code == (if p.partition == 0 { OFFSET_OUT_OF_RANGE } else { 0 })
+    }
+}
+
+priv fn broker_stops(mut c: kafka.Connection)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    let _ = docker(["compose", "kill", "kafka"])?
+    let first = metadata_error(mut c)
+    assert first is .Some(.Closed) || first is .Some(.Io(_))
+    assert metadata_error(mut c) == .Some(.Closed)
+
+    let again: Option<kafka.Error> = try {
+        let other = kafka.Connection.connect(HOST, PORT, kafka.Config {})?
+        other.close()
+        .None
+    } catch { e => .Some(e) }
+    assert again is .Some(.Io(_))
+}
+
+priv fn metadata_error(mut c: kafka.Connection) -> Option<kafka.Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    try {
+        let _ = c.metadata([])?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn topic_named(mut c: kafka.Connection, name: str) -> kafka.Topic
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { kafka.Error }
+{
+    let m = c.metadata([name.clone()])?
+    assert m.topics[0].error_code == 0
+    m.topics[0].topic.clone()
+}
+
+/// Returns the base offset of each partition, in the order of the partition numbers.
+priv fn produce(
+    mut c: kafka.Connection,
+    topic: kafka.Topic,
+    move batches: Vec<kafka.ProducePartitionRequest>,
+) -> Vec<i64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { kafka.Error }
+{
+    let offsets = Vec.filled<i64>(batches.len(), -1)
+    let r = c.produce(.All, [kafka.ProduceTopicRequest { topic: topic.clone(), partitions: move batches }])?
+    assert r.topics.len() == 1 && r.topics[0].key.matches(topic)
+    for p in r.topics[0].partitions {
+        assert p.error_code == 0
+        offsets[p.partition.to_u64()] = p.base_offset
+    }
+    offsets
+}
+
+/// Reads partition 0 and partition 1 from these offsets.
+priv fn fetch(mut c: kafka.Connection, topic: kafka.Topic, offsets: [i64; 2]) -> kafka.FetchResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { kafka.Error }
+{
+    let f = c.fetch([kafka.FetchTopicRequest {
+        topic: topic.clone(),
+        partitions: [
+            kafka.FetchPartitionRequest { partition: 0, offset: offsets[0] },
+            kafka.FetchPartitionRequest { partition: 1, offset: offsets[1] },
+        ],
+    }], kafka.FetchLimits {})?
+    assert f.topics.len() == 1 && f.topics[0].key.matches(topic)
+    assert f.topics[0].partitions.len() == 2
+    f
+}
+
+priv fn create_topic(name: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = in_container("${TOOLS}/kafka-topics.sh ${SERVER} --create --partitions 2 --topic ${name}")?
+}
+
+/// Runs a shell command in the Kafka container and returns its output.
+priv fn in_container(script: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    docker(["compose", "exec", "-T", "kafka", "sh", "-c", script.clone()])?
+}
+
+priv fn docker(args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("docker")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.Process.run(cmd)?.stdout
+}
+
+/// "<null>" is a Kafka null.
+priv fn text(bytes: Option<[u8]>) -> str {
+    let .Some(b) = bytes else { return "<null>" }
+    std.text.from_utf8_slice(b) catch { std.Malformed { .. } => "<not UTF-8>" }
+}
+
+priv fn passed(name: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("ok: ${name}") }
