@@ -4,27 +4,27 @@ Lock {
       name: "lz4"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.22"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:3a221a7492a7c1dd34033d8d79e77a5314e2f8723004ad27e2c1980862a25b53"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:86c47c4816531f9432cbe6f105aa520f59c1a99865b19c42318f41d57abf9533"
       path: "pkg/lz4"
     }
     LockedDep {
       name: "snappy"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.22"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:48f932f7613a2d72efb40cbed06029eaba2d0fd79cf02227d65bd8134ae47011"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:3e6f7ed9d6b0bcd0eeff18764bfc64e1ea6d65cbe7a7b1d596b2774da7122275"
       path: "pkg/snappy"
     }
     LockedDep {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.22"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:db457f8da8459849adaf68b9cf0b01a1ccba421094795c0dd6b8e22b614e0be9"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:e819c8b5ba13c7f8092233cdf04727fa7374ea8a5cf4ad6a2a654943867ce2b1"
       path: "pkg/tls"
       caps: [.Fs]
     }

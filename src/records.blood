@@ -42,6 +42,7 @@ pub struct RecordSet {
 }
 
 /// One record. `.None` is a Kafka null, which is different from an empty value.
+@derive(Copy)
 pub struct Record {
     pub offset: i64,
     /// Milliseconds since the Unix epoch.

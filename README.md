@@ -23,25 +23,19 @@ client certificates, OAuth and Kerberos.
 
 ## Install
 
-You need Blood 0.0.22. Blood does not support repositories with SHA-256 commit IDs yet, so
-`blood pkg add` cannot download this one. Clone it into your project:
-
-```sh
-git clone --branch v0.3.0 https://github.com/oneslash/blood-kafka
-```
-
-Create `workspace.blood`:
+You need Blood 0.0.28. First allow the TLS package of Blood to read the certificates of the operating
+system. Add this to your `package.blood`, or to `workspace.blood` if you have one:
 
 ```blood
-Workspace {
-    members: [".", "blood-kafka"]
-}
+grants: [
+    Grant { via: ["kafka", "tls"], source: .Blood, caps: [.Fs] },
+],
 ```
 
 Then add the package:
 
 ```sh
-blood pkg add ./blood-kafka --name kafka --caps Clock,Fs,Net,Random
+blood pkg add https://github.com/oneslash/blood-kafka --name=kafka --tag=v0.3.1 --caps=Clock,Fs,Net,Random
 ```
 
 `Fs` is for the certificates of the operating system, and `Random` is for TLS and SCRAM. Blood needs

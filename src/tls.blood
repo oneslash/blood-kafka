@@ -109,5 +109,7 @@ priv fn tls_error(e: tls.Error) -> Error {
         .Protocol { rule, at: _ } => .Tls(rule),
         .Truncated { at: _ } => .Closed,
         .Io { fault } => .Io(fault.kind),
+        // Only other TLS backends return this.
+        .Disabled => .Io(.NotPermitted),
     }
 }
