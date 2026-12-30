@@ -17,7 +17,7 @@ priv const RECORD_A: [u8; 8] = b"\x0e\x00\x00\x00\x01\x02a\x00"
 
 /// Builds a batch with a correct length and CRC.
 priv fn build(b: TestBatch, records: [u8]) -> Vec<u8> {
-    let body = std.bytes.Writer.new()
+    let body = Vec.new<u8>()
     body.push_u16_be(b.attributes.to_u16())
     body.push_u32_be(b.last_offset_delta.to_u32())
     body.push_u64_be(b.base_timestamp.to_u64())
@@ -26,14 +26,14 @@ priv fn build(b: TestBatch, records: [u8]) -> Vec<u8> {
     body.push_u32_be(b.count.to_u32())
     body.push_bytes(records)
 
-    let out = std.bytes.Writer.new()
+    let out = Vec.new<u8>()
     out.push_u64_be(b.base_offset.to_u64())
     out.push_u32_be((body.view_of().len() + 9).to_u32())
     out.push_u32_be(0) // leader epoch
-    out.push_u8(b.magic)
+    out.push(b.magic)
     out.push_u32_be(std.hash.crc32c(body.view_of()))
     out.push_bytes(body.view_of())
-    out.into_vec()
+    out
 }
 
 priv fn decode_error(set: [u8], requested: i64) -> Option<Error> {

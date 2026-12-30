@@ -47,7 +47,7 @@ test "real Kafka 4.4.0 Fetch v18 response" {
 
 /// `aborted` is the aborted transactions array. `tail` is the records and the partition tags.
 priv fn push_partition(
-    mut w: std.bytes.Writer,
+    mut w: Vec<u8>,
     partition: u32,
     error_code: u16,
     high_watermark: u64,
@@ -65,7 +65,7 @@ priv fn push_partition(
 }
 
 test "a partition with an error does not hide the next one" {
-    let w = std.bytes.Writer.new()
+    let w = Vec.new<u8>()
     w.push_bytes(b"\x00\x00\x00\x09\x01\x00\x01\xaa") // correlation ID 9, one tag
     w.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00") // throttle time, error, session
     w.push_bytes(b"\x02\x02t\x03") // one topic "t", two partitions
@@ -75,8 +75,7 @@ test "a partition with an error does not hide the next one" {
     push_partition(mut w, 1, 0, 5, b"\x00", b"\x03zz\x00")
     w.push_bytes(b"\x00\x00") // topic tags, response tags
 
-    let frame = w.into_vec()
-    let f = FetchResponse.decode(12, move frame)?
+    let f = FetchResponse.decode(12, move w)?
     assert f.correlation_id == 9
     assert f.topics[0].partitions.len() == 2
     let bad = f.topics[0].partitions[0]

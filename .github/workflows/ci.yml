@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Installs the version from `toolchain` in workspace.blood.
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.22
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
       # Downloads the packages in package.lock. The other commands do not do this.
       - run: blood pkg fetch
       - run: blood check
@@ -34,7 +34,7 @@ jobs:
         kafka: ["3.8.1", "4.4.0"]
     steps:
       - uses: actions/checkout@v7
-      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.22
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
       - run: blood pkg fetch
       - run: broker-tests/run.sh
         env:
