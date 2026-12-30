@@ -47,13 +47,25 @@ fn FakeBroker.answer(mut b: FakeBroker, body: [u8]) needs { std.sys.Net } {
 
 /// The API key and the body of each request that the consumer sent.
 fn FakeBroker.requests(b: FakeBroker) -> Vec<(i16, Vec<u8>)> needs { std.sys.Net } fails { std.sys.IoError } {
-    let data = received(b.fd)?
     let all: Vec<(i16, Vec<u8>)> = []
+    for (api_key, _, body) in b.requests_with_version()? { all.push((api_key, body.clone())) }
+    all
+}
+
+/// The API key, the version and the body of each request.
+fn FakeBroker.requests_with_version(b: FakeBroker) -> Vec<(i16, i16, Vec<u8>)>
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let data = received(b.fd)?
+    let all: Vec<(i16, i16, Vec<u8>)> = []
     let at: u64 = 0
     while at < data.len() {
         let end = at + 4 + std.bytes.load_u32_be(data, at).to_u64()
         // The header ends after the client ID "me" and the tags.
-        all.push((std.bytes.load_u16_be(data, at + 4).to_i16(), data[at + 17..end].to_vec()))
+        let api_key = std.bytes.load_u16_be(data, at + 4).to_i16()
+        let version = std.bytes.load_u16_be(data, at + 6).to_i16()
+        all.push((api_key, version, data[at + 17..end].to_vec()))
         at = end
     }
     all

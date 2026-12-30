@@ -6,11 +6,12 @@ namespace kafka
 priv const CONSUMER_GROUP_HEARTBEAT: i16 = 68
 
 priv const UNKNOWN_MEMBER_ID: i16 = 25
+priv const GROUP_ID_NOT_FOUND: i16 = 69
 priv const FENCED_MEMBER_EPOCH: i16 = 110
 
 /// The epoch of a member that is not in the group yet.
 priv const JOIN: i32 = 0
-/// In a request: the member leaves the group.
+/// The epoch of a member that must leave the group.
 priv const LEAVE: i32 = -1
 
 /// The most time that a member has to give a partition back. The Java client uses the same time.
@@ -52,17 +53,30 @@ fn Member.new() -> Member needs { std.sys.Random } fails { Error } {
 
 /// `sent_at` is the time of the request. Kafka can count from there.
 fn Member.use_heartbeat(mut m: Member, move h: Heartbeat, sent_at: u64) fails { Error } {
+    if m.epoch == LEAVE {
+        // The member left, so now it can join.
+        m.epoch = JOIN
+        return
+    }
     if h.epoch <= 0 || h.interval_ms <= 0 { fail .Malformed }
     m.epoch = h.epoch
     m.heartbeat_at = sent_at + h.interval_ms.to_u64() * 1_000_000
     if move h.assigned is .Some(assigned) { m.assigned = move assigned }
 }
 
-/// Kafka answered a request of this member with `e`. Returns if the member is not in the group any
-/// more. Then other members can have its partitions, so it must stop to read all of them and join again.
-fn Member.is_removed(mut m: Member, e: Error) -> bool {
-    if e != .Broker(UNKNOWN_MEMBER_ID) && e != .Broker(FENCED_MEMBER_EPOCH) { return false }
-    m.epoch = JOIN
+/// Kafka answered a request of this member with `e`. Returns if the member lost its place in the group.
+/// Then other members can have its partitions, so it must stop to read all of them. The next heartbeats
+/// join the group again.
+fn Member.lost_place(mut m: Member, e: Error) -> bool {
+    m.epoch = match e {
+        .Broker(UNKNOWN_MEMBER_ID) => JOIN,
+        // Somebody deleted the group. A new member gets this too if the name belongs to another type of
+        // group, and then it does not help to try again.
+        .Broker(GROUP_ID_NOT_FOUND) if m.epoch != JOIN => JOIN,
+        // Kafka still has the member, and Kafka 4.0 does not let it join before it leaves.
+        .Broker(FENCED_MEMBER_EPOCH) => LEAVE,
+        _ => return false,
+    }
     m.owned = []
     m.assigned = []
     m.heartbeat_at = 0
@@ -154,7 +168,11 @@ priv fn read_group_partitions(mut r: std.bytes.Reader) -> Vec<GroupPartition> fa
     let all: Vec<GroupPartition> = []
     for _ in 0..read_len(mut r)? {
         let topic_id = read_topic_id(mut r)?
-        for _ in 0..read_len(mut r)? { all.push(GroupPartition { topic_id, partition: read_i32(mut r)? }) }
+        for _ in 0..read_len(mut r)? {
+            let p = GroupPartition { topic_id, partition: read_i32(mut r)? }
+            if p.partition < 0 || all.contains(p) { fail .Malformed }
+            all.push(p)
+        }
         skip_tags(mut r)?
     }
     all
