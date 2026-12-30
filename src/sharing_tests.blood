@@ -686,7 +686,8 @@ test "open leaves the group after an error, in the same time limit" {
         one.answer(assigned(2, [0]))
         one.answer(metadata_with(TOPIC_ID, [2, 2]))
         one.answer(offsets_answer(OFFSET_FETCH, [(0, 0, -1)]))
-        one.answer(metadata_with(TOPIC_ID, [2, 2]))
+        // After the first and the second try to find the offset.
+        for _ in 0..2 { one.answer(metadata_with(TOPIC_ID, [2, 2])) }
         // Broker 2 does not answer, and broker 1 does not answer the last request.
         let before = std.sys.Clock.now()
         let error: Option<Error> = try {

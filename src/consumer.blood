@@ -5,6 +5,8 @@ priv const OFFSET_OUT_OF_RANGE: i16 = 1
 priv const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14
 priv const COORDINATOR_NOT_AVAILABLE: i16 = 15
 priv const NOT_COORDINATOR: i16 = 16
+/// A new leader does not know yet which records all copies have.
+priv const OFFSET_NOT_AVAILABLE: i16 = 78
 /// Kafka increased the epoch of the member. A heartbeat gets the new one.
 priv const STALE_MEMBER_EPOCH: i16 = 113
 
@@ -143,7 +145,9 @@ pub linear struct Consumer {
 }
 
 /// Connects, and finds the first offset of each partition. It takes at most `connection.timeout_ms`.
-/// Only a DNS lookup can take longer.
+/// Only a DNS lookup can take longer. In this time, it tries again after a temporary problem, for
+/// example if a broker still creates the partitions of a new topic. If a topic does not exist, it fails
+/// at once.
 ///
 /// With `share_partitions`, it joins the group. If all partitions belong to other consumers, `poll`
 /// gets some of them later.
@@ -393,13 +397,16 @@ fn Consumer.prepare(mut c: Consumer)
 
     // `poll` reports this one, so that the caller can use `seek`.
     if c.start == .Fail { return }
-    c.find_offsets(until)
-    if c.retry {
-        c.problem = .None
-        c.refresh(until)?
+    // After an error, `close_until` needs time to leave the group.
+    let until = if c.share { share(until, 2) } else { until }
+    while true {
         c.find_offsets(until)
+        let .Some(e) = c.problem.take() else { return }
+        if !is_partition_moving(e.error) || deadline_after(TRY_AGAIN_MS) >= until { fail e.error }
+        std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
+        // If no broker answers, the next try uses the old leaders. It needs time too.
+        c.refresh(share(until, 2)) ?? ()
     }
-    if c.problem.take() is .Some(e) { fail e.error }
 }
 
 priv fn first_positions(topics: [ConsumerTopic], m: Metadata) -> Vec<Position> fails { Error } {
@@ -794,6 +801,16 @@ priv fn Consumer.prepare_next_try(mut c: Consumer, e: Error, until: u64)
 /// The next request finds the coordinator again, or gets the new epoch first.
 priv fn Consumer.forget_group_state(mut c: Consumer, e: Error) {
     if e == .Broker(STALE_MEMBER_EPOCH) { c.member.heartbeat_at = 0 } else { c.coordinator = .None }
+}
+
+/// A broker needs some time to create the partitions of a new topic, or to become the leader.
+priv fn is_partition_moving(e: Error) -> bool {
+    match e {
+        .Broker(UNKNOWN_TOPIC_OR_PARTITION | LEADER_NOT_AVAILABLE | NOT_LEADER | UNKNOWN_TOPIC_ID) => true,
+        .Broker(KAFKA_STORAGE_ERROR | OFFSET_NOT_AVAILABLE) => true,
+        .Broker(_) => false,
+        _ => can_retry(e),
+    }
 }
 
 /// Kafka needs some seconds for the first group of a cluster, or if the coordinator stops.

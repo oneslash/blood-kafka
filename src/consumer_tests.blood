@@ -861,9 +861,20 @@ test "commit also finds new partitions" {
     }
 }
 
-test "open tries two times to find the first offsets" {
+test "open waits for a leader to find the first offsets" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        for error_code in [0i16, NOT_LEADER] {
+        // The error, and how often the broker answers with it. The limit is 1 second.
+        for (error_code, times, expected_ms) in [
+            (UNKNOWN_TOPIC_OR_PARTITION, 5u64, 500u64),
+            (LEADER_NOT_AVAILABLE, 1, 100),
+            (NOT_LEADER, 5, 500),
+            (KAFKA_STORAGE_ERROR, 1, 100),
+            (78i16, 1, 100), // OFFSET_NOT_AVAILABLE
+            (UNKNOWN_TOPIC_ID, 1, 100),
+            (NOT_LEADER, 20, 900),
+            // A new try cannot help: TOPIC_AUTHORIZATION_FAILED.
+            (29i16, 1, 0),
+        ] {
             let c = consumer(.Latest, .None)
             defer c.close()
             c.positions = []
@@ -871,18 +882,54 @@ test "open tries two times to find the first offsets" {
             let one = fake_broker(mut c.cluster, 1)?
             defer one.close()
             one.answer(metadata_with(TOPIC_ID, [1, 1]))
-            one.answer(offsets_answer(LIST_OFFSETS, [(0, NOT_LEADER, 0), (1, 0, 50)]))
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, error_code, 0), (1, 0, 50)]))
             one.answer(metadata_with(TOPIC_ID, [1, 1]))
-            one.answer(offsets_answer(LIST_OFFSETS, [(0, error_code, 40)]))
+            for _ in 1..times {
+                one.answer(offsets_answer(LIST_OFFSETS, [(0, error_code, 0)]))
+                one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            }
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 40)]))
+            let before = std.sys.Clock.now()
             let error: Option<Error> = try {
                 c.prepare()?
                 .None
             } catch { e => .Some(e) }
-            if error_code == 0 {
-                assert error is .None && next_offsets(c) == (40, 50)
+            assert ms_since(before) == expected_ms
+            if error_code == 29 || times == 20 {
+                assert error == .Some(.Broker(error_code))
             } else {
-                assert error == .Some(.Broker(NOT_LEADER))
+                assert error is .None && next_offsets(c) == (40, 50)
             }
+        }
+    }
+}
+
+test "open: between two tries, the metadata can fail or come late" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for late in [false, true] {
+            let c = consumer(.Latest, .None)
+            defer c.close()
+            c.positions = []
+            c.order = []
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut c.cluster, 2)?
+            defer two.close()
+            one.answer(metadata_with(TOPIC_ID, [2, 2]))
+            two.answer(offsets_answer(LIST_OFFSETS, [(0, NOT_LEADER, 0), (1, 0, 50)]))
+            // Broker 1 does not answer, or both answers are wrong.
+            if late {
+                two.answer(metadata_with(TOPIC_ID, [2, 2]))
+            } else {
+                one.answer([])
+                two.answer([])
+            }
+            two.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 40)]))
+            let before = std.sys.Clock.now()
+            c.prepare()?
+            assert next_offsets(c) == (40, 50)
+            // The wait before the second try, and a quarter of the other 900 ms for broker 1.
+            assert ms_since(before) == if late { 325 } else { 100 }
         }
     }
 }
@@ -1107,8 +1154,8 @@ test "open and commit: a coordinator that does not answer leaves time for the ne
         let before = std.sys.Clock.now()
         c.prepare()?
         assert next_offsets(c) == (7, 50)
-        // Half of the time limit, and the time between two tries.
-        assert ms_since(before) == 600
+        // Half of the time limit, and two times the time between two tries.
+        assert ms_since(before) == 700
 
         c.coordinator = .Some(address_of(1))
         two.answer(metadata_with(TOPIC_ID, [2, 2]))
@@ -1169,7 +1216,7 @@ test "open and commit: the last try has all the time that is left" {
     }
 }
 
-test "open and poll: the second try has the same time limit" {
+test "open and poll: all tries have the same time limit" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         silent_brokers()
         // The number of answers to the question for metadata. Broker 1 does not accept a connection.
@@ -1187,7 +1234,7 @@ test "open and poll: the second try has the same time limit" {
                 .None
             } catch { e => .Some(e) }
             assert error == .Some(.TimedOut)
-            assert ms_since(before) <= 1000 && two.requests()?.len() == 2
+            assert ms_since(before) <= 1000 && two.requests()?.len() == answers + 1
         }
 
         // Broker 1 does not answer, and then it does not accept a connection.
