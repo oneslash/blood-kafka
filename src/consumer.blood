@@ -130,6 +130,9 @@ priv struct Position {
     saved: i64,
     /// `seek_to_last_commit` goes back to this offset. It is from the last commit, or from a later `seek`.
     back: i64 = NO_OFFSET,
+    /// `poll` returned records of this partition after the last commit. The offsets cannot tell this: after a
+    /// `seek`, the position can come to the saved offset again.
+    used: bool = false,
     /// The end of the partition in the last answer, or `NO_OFFSET`.
     end: i64 = NO_OFFSET,
 }
@@ -424,12 +427,13 @@ fn Consumer.commit_in_transaction(mut c: Consumer, id: str, current: Sequence, o
             let i = c.coordinator_peer(group, try_until)?
             let member = c.member_of_group()
             let results = c.cluster.peers[i].conn.transaction_offset_commit(id, current, group, member, offsets)?
-            if results.len() != offsets.len() { fail Error.Malformed }
-            for r in results { if r.error_code != 0 { fail Error.Broker(r.error_code) } }
+            for r in checked(c.positions, offsets, move results)? { if r.error_code != 0 { fail Error.Broker(r.error_code) } }
             .Ok(())
         } catch { e => .Err(e) }
         let .Err(e) = done else { return }
-        c.prepare_next_try(if c.share && e == .Broker(ILLEGAL_GENERATION) { .Broker(STALE_MEMBER_EPOCH) } else { e }, until)?
+        // Here, Kafka uses this code for an old epoch. The caller must get the code from Kafka.
+        let reason: Error = if c.share && e == .Broker(ILLEGAL_GENERATION) { .Broker(STALE_MEMBER_EPOCH) } else { e }
+        c.prepare_next_try(reason, until) catch { _ => fail e }
     }
 }
 
@@ -439,6 +443,8 @@ fn Consumer.use_committed(mut c: Consumer, offsets: [PartitionOffset]) {
         let .Some(i) = c.positions.find_index { p => p.partition == o.partition && p.topic == o.topic } else { continue }
         c.positions[i].saved = o.offset
         c.positions[i].back = o.offset
+        // After an unknown result, the position can be newer than the one in the transaction.
+        if c.positions[i].offset == o.offset { c.positions[i].used = false }
     }
 }
 
@@ -448,7 +454,10 @@ fn Consumer.use_committed(mut c: Consumer, offsets: [PartitionOffset]) {
 /// If there was no commit yet, it goes back to the offset where this consumer started. After a `seek` or
 /// `seek_all`, it goes back to this new position. It does not ask Kafka.
 pub fn Consumer.seek_to_last_commit(mut c: Consumer) {
-    for p in mut c.positions { p.offset = p.back }
+    for p in mut c.positions {
+        p.offset = p.back
+        p.used = false
+    }
     c.lost_progress = false
     // It can be about the old position. If not, `poll` finds it again.
     c.problem = .None
@@ -462,7 +471,8 @@ pub fn Consumer.seek_to_last_commit(mut c: Consumer) {
 /// them, it waits only 5 minutes for the next `poll`, and then it removes the consumer.
 ///
 /// It has the same time limit and the same errors as `commit`. After `Broker(25)`, `Broker(69)` or
-/// `Broker(110)`, you can stop the work, because other consumers get these records again.
+/// `Broker(110)`, you can stop the work, because other consumers get these records again. If you use
+/// `Producer.commit_with_offsets`, then call `Producer.abort` and `seek_to_last_commit` before the next `poll`.
 pub fn Consumer.keep_alive(mut c: Consumer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -504,7 +514,10 @@ pub fn Consumer.seek_all(mut c: Consumer, start: Start)
     if start == .Fail || (start is .Time(ms) && ms < 0) { fail .InvalidInput }
     let old: Vec<(GroupPartition, i64, i64)> = []
     for p in c.positions { old.push((key_of(p), p.offset, p.back)) }
-    for p in mut c.positions { p.offset = NO_OFFSET }
+    for p in mut c.positions {
+        p.offset = NO_OFFSET
+        p.back = NO_OFFSET
+    }
     // It can be about an old position. If not, `poll` finds it again.
     c.problem = .None
     let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
@@ -677,7 +690,7 @@ priv fn Consumer.refresh(mut c: Consumer, until: u64)
     if !positions.is_empty() {
         // If this fails, we do not add them. `commit` could replace a saved offset with a lower one.
         c.load_saved_offsets(mut positions, until) catch { e => {
-            c.coordinator = .None
+            c.forget_group_state(e)
             fail e
         } }
         c.add(move positions)
@@ -732,6 +745,7 @@ priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) {
                 c.positions[i].offset = NO_OFFSET
                 c.positions[i].saved = NO_OFFSET
                 c.positions[i].back = NO_OFFSET
+                c.positions[i].used = false
                 c.positions[i].end = NO_OFFSET
             }
             c.positions[i].leader = leader_of(t, c.positions[i].partition)?
@@ -798,7 +812,10 @@ priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64, until:
             c.report(.Malformed, .Some(r.position))
         } else {
             c.positions[r.position].offset = r.offset
-            c.positions[r.position].back = r.offset
+            // If the old offset was out of range, there can be records before it that have no commit yet.
+            if !c.positions[r.position].used || c.positions[r.position].back == NO_OFFSET {
+                c.positions[r.position].back = r.offset
+            }
         }
     }
 }
@@ -919,6 +936,7 @@ priv fn Consumer.use_response(mut c: Consumer, f: FetchResponse, mut records: Ve
             } }
             c.positions[i].offset = rs.next_offset
             if rs.len() > 0 {
+                c.positions[i].used = true
                 let topic = c.positions[i].topic.name.clone()
                 records.push(PartitionRecords { topic, partition: p.partition, records: move rs })
             }
@@ -939,8 +957,10 @@ priv fn Consumer.load_saved_offsets(mut c: Consumer, mut positions: Vec<Position
     let i = c.coordinator_peer(group, until)?
     let member = c.member_of_group()
     let results = c.cluster.peers[i].conn.offset_fetch(group, member, wanted, c.isolation == .ReadCommitted)?
-    for r in checked(positions, wanted, move results)? {
-        if r.error_code != 0 { fail .Broker(r.error_code) }
+    let all = checked(positions, wanted, move results)?
+    // After an error, the next try must not find offsets of this one.
+    for r in all { if r.error_code != 0 { fail .Broker(r.error_code) } }
+    for r in all {
         if r.offset < 0 { continue }
         positions[r.position].offset = r.offset
         positions[r.position].saved = r.offset
@@ -965,6 +985,7 @@ priv fn Consumer.commit_once(mut c: Consumer, group: str, until: u64)
         if r.error_code == 0 {
             c.positions[r.position].saved = c.positions[r.position].offset
             c.positions[r.position].back = c.positions[r.position].offset
+            c.positions[r.position].used = false
         } else {
             error = .Some(.Broker(r.error_code))
         }
@@ -976,7 +997,7 @@ priv fn Consumer.commit_once(mut c: Consumer, group: str, until: u64)
 priv fn Consumer.not_saved(c: Consumer) -> Vec<PartitionOffset> {
     let all: Vec<PartitionOffset> = []
     for p in c.positions {
-        if p.offset != NO_OFFSET && p.offset != p.saved {
+        if p.offset != NO_OFFSET && (p.offset != p.saved || p.used) {
             all.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: p.offset })
         }
     }
@@ -1181,9 +1202,9 @@ priv fn Consumer.drop_old_topics(mut c: Consumer, m: Metadata) {
 }
 
 /// Removes the positions of the partitions that the member does not own any more.
-priv fn Consumer.drop_positions(mut c: Consumer) {
+fn Consumer.drop_positions(mut c: Consumer) {
     let owned = c.member.owned.clone()
-    for p in c.positions { if !owned.contains(key_of(p)) && p.offset != p.back { c.lost_progress = true } }
+    for p in c.positions { if !owned.contains(key_of(p)) && p.used { c.lost_progress = true } }
     c.positions.retain { p => owned.contains(key_of(p)) }
     c.order = []
     for i in 0..c.positions.len() { c.order.push(i) }

@@ -74,7 +74,7 @@ fn Transaction.failed(mut t: Transaction, e: Error) { if t.is_used() && t.proble
 /// nobody used it for some days. Then this producer cannot work any more. Close it.
 ///
 /// Fails with `InvalidInput` if the producer has no `transactional_id`, or after an unknown result of
-/// `commit_with_offsets`. Then call this function again.
+/// `commit_with_offsets`. Then call `commit_with_offsets` again.
 pub fn Producer.commit(mut p: Producer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }

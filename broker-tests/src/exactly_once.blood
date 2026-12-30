@@ -16,6 +16,8 @@ priv fn test_exactly_once(can_share: bool)
 {
     one_worker()?
     passed("a worker aborts, stops and starts again, and the results are in Kafka exactly one time")
+    stop_in_commit()?
+    passed("a program stops in the middle of a commit, and the next one waits for the end of the transaction")
     if !can_share { return }
     two_workers()?
     passed("two workers share the partitions, one freezes, and the results are in Kafka exactly one time")
@@ -97,6 +99,7 @@ priv fn one_worker()
     let old = open_worker("once", "once-in", "once", false)?
     defer old.close()
     let (sent, done): (u64, u64) = (0, 0)
+    let end = std.sys.Clock.now() + 60 * SECOND
     for round in 0..12u64 {
         let _ = send_numbers(mut p, "once-in", sent, sent + 9)?
         sent += 10
@@ -110,6 +113,7 @@ priv fn one_worker()
         }
     }
     while done < sent {
+        assert std.sys.Clock.now() < end
         done += old.work("once-out")?
         old.commit()?
     }
@@ -117,10 +121,11 @@ priv fn one_worker()
     // The old worker stops with an open transaction. The new one starts at the last commit.
     let _ = send_numbers(mut p, "once-in", sent, sent + 9)?
     sent += 10
-    while old.work("once-out")? == 0 {}
+    while old.work("once-out")? == 0 { assert std.sys.Clock.now() < end }
     let new = open_worker("once", "once-in", "once", false)?
     defer new.close()
     while done < sent {
+        assert std.sys.Clock.now() < end
         done += new.work("once-out")?
         new.commit()?
     }
@@ -160,7 +165,10 @@ priv fn two_workers()
 
     let _ = send_numbers(mut p, "once-shared-in", sent, sent + 59)?
     sent += 60
-    while b.work("once-shared-out")? == 0 { b.commit()? }
+    while b.work("once-shared-out")? == 0 {
+        assert std.sys.Clock.now() < end
+        b.commit()?
+    }
     // `a` gets the partitions of `b`, and the records after the last commit of `b`.
     while from_a + from_b < sent {
         assert std.sys.Clock.now() < end
@@ -170,27 +178,129 @@ priv fn two_workers()
     assert b.refused()? is .Some(UNKNOWN_MEMBER_ID | ILLEGAL_GENERATION)
     b.abort()?
 
-    // `b` joins again, and works.
-    from_b = 0
-    let before = from_a
-    while from_b == 0 {
+    // `b` joins again, and works. The records of its last transaction do not count.
+    let (before_a, before_b) = (from_a, from_b)
+    while from_b == before_b || from_a + from_b < sent {
         assert std.sys.Clock.now() < end
-        let _ = send_numbers(mut p, "once-shared-in", sent, sent + 19)?
-        sent += 20
+        if from_b == before_b {
+            let _ = send_numbers(mut p, "once-shared-in", sent, sent + 19)?
+            sent += 20
+        }
         from_a += a.work("once-shared-out")?
         a.commit()?
         from_b += b.work("once-shared-out")?
         b.commit()?
     }
+    assert from_a > before_a && from_a + from_b == sent
     // The reader stops with an error if a number comes two times.
     let out = open_reader("once-shared-out")?
     defer out.close()
-    for _ in 0..20 {
-        from_a += a.work("once-shared-out")?
-        a.commit()?
-        from_b += b.work("once-shared-out")?
-        b.commit()?
-    }
-    assert from_a > before
     assert read(mut out, sent)? == numbers(0, sent - 1)
+}
+
+/// A program that stops between the offsets and the end of the transaction. Our producer sends both in one call,
+/// so this check writes the requests itself. The next consumer must not start before Kafka ends the transaction.
+priv fn stop_in_commit()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    // InitProducerId. Kafka ends the transaction after 4 seconds.
+    let init = std.bytes.Bytes.new()
+    push_text(mut init, "stops")
+    init.push_u32_be(4000)
+    let answer = ask_coordinator(22, init)?
+    // The producer ID and the epoch, as Kafka sent them.
+    let producer = answer[10..20].to_vec()
+
+    // AddOffsetsToTxn
+    let add = std.bytes.Bytes.new()
+    push_text(mut add, "stops")
+    add.push_bytes(producer)
+    push_text(mut add, "stops-group")
+    let _ = ask_coordinator(25, add)?
+
+    // TxnOffsetCommit: offset 5 of partition 0
+    let save = std.bytes.Bytes.new()
+    push_text(mut save, "stops")
+    push_text(mut save, "stops-group")
+    save.push_bytes(producer)
+    save.push_u32_be(1)
+    push_text(mut save, "once-in")
+    save.push_u32_be(1)
+    save.push_u32_be(0)
+    save.push_u64_be(5)
+    push_text(mut save, "")
+    let _ = ask_coordinator(28, save)?
+
+    let c = kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:19092"],
+        topics: [kafka.ConsumerTopic { name: "once-in", partitions: [0] }],
+        start: .Earliest,
+        group: .Some("stops-group"),
+    })?
+    defer c.close()
+    assert c.partitions()[0].offset is .Some(0)
+
+    // EndTxn: it is too late for a commit.
+    let end = std.bytes.Bytes.new()
+    push_text(mut end, "stops")
+    end.push_bytes(producer)
+    end.push_bytes([1])
+    let refused = try {
+        let _ = ask_coordinator(26, end)?
+        false
+    } catch { e => if e is .Broker(_) { true } else { fail e } }
+    assert refused
+}
+
+priv fn push_text(mut w: std.bytes.Bytes, s: str) {
+    w.push_u16_be(s.len().to_u16())
+    w.push_bytes(s)
+}
+
+/// Sends a request, version 0, to both brokers until the coordinator answers. Returns the answer without the
+/// size. Fails with the error code in it.
+priv fn ask_coordinator(api_key: u16, body: std.bytes.Bytes) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Clock }
+    fails { kafka.Error }
+{
+    let end = std.sys.Clock.now() + 20 * SECOND
+    loop {
+        for port in [19092u16, 19093u16] {
+            assert std.sys.Clock.now() < end
+            let answer = ask_raw(port, api_key, body) catch { e => fail kafka.Error.Io(e.kind) }
+            // In the answer of TxnOffsetCommit, the code of the only partition is at the end. In the others, it
+            // is after the correlation ID and the throttle time.
+            let at = if api_key == 28 { answer.len() - 2 } else { 8 }
+            let code = std.bytes.load_u16_be(answer, at).to_i16()
+            // The coordinator starts or is the other broker, or the last transaction is not at its end yet.
+            if code == 14 || code == 15 || code == 16 || code == 51 { continue }
+            if code != 0 { fail kafka.Error.Broker(code) }
+            return answer
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+priv fn ask_raw(port: u16, api_key: u16, body: std.bytes.Bytes) -> Vec<u8>
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let w = std.bytes.Bytes.new()
+    w.push_u32_be((15 + body.len()).to_u32())
+    w.push_u16_be(api_key)
+    w.push_u16_be(0)
+    w.push_u32_be(1)
+    push_text(mut w, "stops")
+    w.push_bytes(body.view_of())
+    let sent: u64 = 0
+    while sent < w.len() { sent += std.sys.Net.send_from(fd, w, sent)? }
+    let got = std.bytes.Bytes.new()
+    while got.len() < 4 || got.len() < 4 + std.bytes.load_u32_be(got.view_of(), 0).to_u64() {
+        if std.sys.Net.recv_upto(fd, mut got, 1024)? == 0 { break }
+    }
+    assert got.len() > 12
+    got.view_of()[4..].to_vec()
 }
