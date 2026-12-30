@@ -249,8 +249,7 @@ pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
     loop {
         let group_error = c.update_group(share(until, 3))
         // Stop for the next request to the group.
-        let group_at = if c.group_fails_at == NO_LIMIT { c.member.heartbeat_at } else { c.group_try_at }
-        let step = if c.share { std.num.min(wait_until, group_at) } else { wait_until }
+        let step = if c.share { std.num.min(wait_until, c.group_at()) } else { wait_until }
         let records = c.poll_leaders(step, until)?
         if group_error is .Some(error) {
             let problem = PollError { error, partition: .None }
@@ -262,9 +261,16 @@ pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
         let now = std.sys.Clock.now()
         // The brokers did not wait, for example because of `min_bytes: 0`.
         if !c.positions.is_empty() && now + EARLY_NS < step { return records }
+        // It can be sooner now, if a topic was created again.
+        step = std.num.min(step, c.group_at())
         if now < step { std.sys.Clock.sleep(std.time.nanos(step - now)) }
         if std.sys.Clock.now() >= wait_until { return records }
     }
+}
+
+/// When to send the next request to the group.
+priv fn Consumer.group_at(c: Consumer) -> u64 {
+    if c.group_fails_at == NO_LIMIT { c.member.heartbeat_at } else { c.group_try_at }
 }
 
 priv fn Consumer.timeout_ns(c: Consumer) -> u64 { c.cluster.config.timeout_ms.to_u64() * 1_000_000 }

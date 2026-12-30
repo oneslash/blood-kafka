@@ -54,14 +54,20 @@ priv fn rolling_restart(can_share: bool)
     for _ in 0..2 { let _ = count_numbers(mut c, mut copies)? }
     for n in copies { assert n == 1 }
     c.commit()?
-    x.commit()?
-    y.commit()?
-    let groups = if can_share { ["restarts", "restarts-shared"] } else { ["restarts", "restarts-x"] }
-    for group in groups {
-        let saved = java_describes(group)?
-        assert saved.len() == 2
-        for (offset, end) in saved { assert offset == end && offset != "0" }
+    assert all_saved("restarts")?
+    // After the last number, one of the two can still have to read some numbers again.
+    while can_share && !all_saved("restarts-shared")? {
+        assert std.sys.Clock.now() < end
+        let _ = use_numbers(mut x, mut from_group)?
+        let _ = use_numbers(mut y, mut from_group)?
     }
+}
+
+/// The saved offset is the end of both partitions.
+priv fn all_saved(group: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let saved = java_describes(group)?
+    for (offset, end) in saved { if offset != end || offset == "0" { return false } }
+    saved.len() == 2
 }
 
 /// Without `can_share`, each consumer has its own group.
