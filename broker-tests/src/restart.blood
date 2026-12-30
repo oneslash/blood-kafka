@@ -1,7 +1,7 @@
-/// Both brokers restart, one after the other, while a producer and a consumer work.
+/// Both brokers restart, one after the other, while a producer and some consumers work.
 namespace broker_tests
 
-priv fn rolling_restart()
+priv fn rolling_restart(can_share: bool)
     needs {
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process,
     }
@@ -10,6 +10,11 @@ priv fn rolling_restart()
     create_topics("1:2,2:1", "restarts")?
     let c = open("restarts", "restarts", .Earliest, kafka.FetchLimits {})?
     defer c.close()
+    // Two consumers in one group. The restarts also move the coordinator of the group.
+    let x = open_member("restarts-x", can_share)?
+    defer x.close()
+    let y = open_member("restarts-y", can_share)?
+    defer y.close()
     let p = open_producer()?
     defer p.close()
 
@@ -21,27 +26,74 @@ priv fn rolling_restart()
 
     // How often we read each number.
     let copies: Vec<u64> = []
+    let from_group: Vec<u64> = []
+    let (from_x, from_y): (u64, u64) = (0, 0)
     let end = std.sys.Clock.now() + 120 * SECOND
     while !restarted() {
         assert std.sys.Clock.now() < end
         let first = copies.len()
-        for _ in 0..4 { copies.push(0) }
+        for _ in 0..4 {
+            copies.push(0)
+            from_group.push(0)
+        }
         let _ = send_numbers(mut p, "restarts", first, first + 3)?
-        count_numbers(mut c, mut copies)?
+        let _ = count_numbers(mut c, mut copies)?
         c.commit()?
+        from_x += use_numbers(mut x, mut from_group)?
+        from_y += use_numbers(mut y, mut from_group)?
         std.sys.Clock.sleep(std.time.millis(10))
     }
 
-    while copies.contains(0) {
+    while copies.contains(0) || from_group.contains(0) {
         assert std.sys.Clock.now() < end
-        count_numbers(mut c, mut copies)?
+        let _ = count_numbers(mut c, mut copies)?
+        from_x += use_numbers(mut x, mut from_group)?
+        from_y += use_numbers(mut y, mut from_group)?
     }
-    for _ in 0..2 { count_numbers(mut c, mut copies)? }
+    assert from_x > 0 && from_y > 0
+    for _ in 0..2 { let _ = count_numbers(mut c, mut copies)? }
     for n in copies { assert n == 1 }
     c.commit()?
-    let saved = java_describes("restarts")?
-    assert saved.len() == 2
-    for (offset, end) in saved { assert offset == end && offset != "0" }
+    assert all_saved("restarts")?
+    // After the last number, one of the two can still have to read some numbers again.
+    while can_share && !all_saved("restarts-shared")? {
+        assert std.sys.Clock.now() < end
+        let _ = use_numbers(mut x, mut from_group)?
+        let _ = use_numbers(mut y, mut from_group)?
+    }
+}
+
+/// The saved offset is the end of both partitions.
+priv fn all_saved(group: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let saved = java_describes(group)?
+    for (offset, end) in saved { if offset != end || offset == "0" { return false } }
+    saved.len() == 2
+}
+
+/// Without `can_share`, each consumer has its own group.
+priv fn open_member(group: str, can_share: bool) -> kafka.Consumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:19093", "localhost:19092"],
+        topics: [kafka.ConsumerTopic { name: "restarts" }],
+        start: .Earliest,
+        group: .Some(if can_share { "restarts-shared" } else { group.clone() }),
+        share_partitions: can_share,
+        limits: kafka.FetchLimits { max_wait_ms: 10 },
+    })?
+}
+
+/// Calls `poll` and `commit` one time, and returns the number of records. During a restart, both can fail
+/// with some errors.
+priv fn use_numbers(mut c: kafka.Consumer, mut copies: Vec<u64>) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let count = count_numbers(mut c, mut copies)?
+    try { c.commit()? } catch { e => if !(e is .Broker(_) | .Closed | .Io(_)) { fail e } }
+    count
 }
 
 priv fn restarted() -> bool needs { std.sys.Fs } {
@@ -51,14 +103,17 @@ priv fn restarted() -> bool needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => false }
 }
 
-/// Calls `poll` one time. During a restart, it can fail with some errors.
-priv fn count_numbers(mut c: kafka.Consumer, mut copies: Vec<u64>)
+/// Calls `poll` one time, and returns the number of records. During a restart, it can fail with some errors.
+priv fn count_numbers(mut c: kafka.Consumer, mut copies: Vec<u64>) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.PollError }
 {
+    let count: u64 = 0
     try {
         for p in c.poll()? {
+            count += p.records.len()
             for i in 0..p.records.len() { copies[std.text.parse_u64(text(p.records.record(i).value)) ?? 0] += 1 }
         }
     } catch { e => if !(e.error is .Broker(_) | .Closed | .Io(_)) { fail e } }
+    count
 }

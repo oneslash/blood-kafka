@@ -5,11 +5,15 @@ priv const OFFSET_OUT_OF_RANGE: i16 = 1
 priv const COORDINATOR_LOAD_IN_PROGRESS: i16 = 14
 priv const COORDINATOR_NOT_AVAILABLE: i16 = 15
 priv const NOT_COORDINATOR: i16 = 16
+/// Kafka increased the epoch of the member. A heartbeat gets the new one.
+priv const STALE_MEMBER_EPOCH: i16 = 113
 
 /// Kafka also uses -1 if a group has no saved offset.
 priv const NO_OFFSET: i64 = -1
 /// Kafka deletes a saved offset some time after its last save. The default is 7 days.
 priv const SAVE_ALL_MS: u64 = 3_600_000
+/// A broker counts in milliseconds, so its answer can come a bit before the end of the wait.
+priv const EARLY_NS: u64 = 5_000_000
 
 /// Where to start if the group has no saved offset, or if Kafka does not have the offset any more.
 @derive(Copy, Eq, Show)
@@ -36,9 +40,13 @@ pub struct ConsumerConfig {
     /// Use each topic one time, and each partition one time in a topic.
     pub topics: Vec<ConsumerTopic>,
     pub start: Start,
-    /// The name for the saved offsets. Kafka does not share the partitions between the consumers of
-    /// this group: you choose the partitions of each consumer.
+    /// The name for the saved offsets.
     pub group: Option<str> = .None,
+    /// Kafka shares all partitions of the topics between the consumers of `group`, and moves them if a
+    /// consumer comes or goes. This needs Kafka 4.0, a `group`, and topics without `partitions`.
+    ///
+    /// Without it, you choose the partitions of each consumer.
+    pub share_partitions: bool = false,
     pub limits: FetchLimits = FetchLimits {},
     /// The most memory for the decompressed records of one `PartitionRecords`. If one batch needs more,
     /// `poll` fails with `TooLarge`. One `poll` can return each partition two times.
@@ -86,14 +94,33 @@ priv struct Position {
     saved: i64,
 }
 
+priv fn key_of(p: Position) -> GroupPartition { GroupPartition { topic_id: p.topic.id, partition: p.partition } }
+
 /// An open consumer. Close it with `close`.
 ///
 /// `poll` returns new records and moves the position. `commit` saves the position in Kafka. If the
 /// program stops before `commit`, the next consumer of the group gets the same records again.
+///
+/// With `share_partitions`, each `poll` can give partitions to other consumers. They start at the last
+/// `commit`, so call `commit` before the next `poll`, or they get some records again. Kafka removes a
+/// consumer that is silent for some time, by default 45 seconds. If you need longer for the records of
+/// one `poll`, call `keep_alive` during this work.
 pub linear struct Consumer {
     priv topics: Vec<ConsumerTopic>,
     priv start: Start,
     priv group: Option<str>,
+    /// Kafka chooses the partitions.
+    priv share: bool,
+    /// Only for `share`. `positions` has exactly the partitions in `member.owned`.
+    priv member: Member,
+    /// Only for `share`. The partitions that the topics had when this consumer opened.
+    priv first_partitions: Vec<GroupPartition>,
+    /// When `poll` fails because of a temporary problem with the group. `NO_LIMIT` if there is none.
+    priv group_fails_at: u64,
+    /// After a problem with the group, `poll` does not try again before this time.
+    priv group_try_at: u64,
+    /// `commit` or `keep_alive` found that Kafka removed this consumer. They fail with this until the next `poll`.
+    priv removed: Option<Error>,
     priv limits: FetchLimits,
     priv max_records_bytes: u64,
     priv isolation: Isolation,
@@ -117,17 +144,33 @@ pub linear struct Consumer {
 
 /// Connects, and finds the first offset of each partition. It takes at most `connection.timeout_ms`.
 /// Only a DNS lookup can take longer.
+///
+/// With `share_partitions`, it joins the group. If all partitions belong to other consumers, `poll`
+/// gets some of them later.
 pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let ConsumerConfig { hosts, topics, start, group, limits, max_records_bytes, isolation, connection } = move config
+    let ConsumerConfig {
+        hosts, topics, start, group, share_partitions, limits, max_records_bytes, isolation, connection,
+    } = move config
     if topics.is_empty() { fail .InvalidInput }
+    if share_partitions {
+        if (group.clone() ?? "").is_empty() { fail .InvalidInput }
+        for t in topics { if !t.partitions.is_empty() { fail .InvalidInput } }
+    }
+    let member = if share_partitions { Member.new()? } else { Member { id: "" } }
     let cluster = Cluster.new(hosts, move connection)?
     let c = Consumer {
         topics: move topics,
         start,
         group: move group,
+        share: share_partitions,
+        member: move member,
+        first_partitions: [],
+        group_fails_at: NO_LIMIT,
+        group_try_at: 0,
+        removed: .None,
         limits,
         max_records_bytes,
         isolation,
@@ -142,18 +185,42 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
         retry: false,
         valid_until: 0,
     }
+    c.start_reading()?
+}
+
+/// Closes the consumer after an error.
+fn Consumer.start_reading(move c: Consumer) -> Consumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
     let ready: Result<(), Error> = try { .Ok(c.prepare()?) } catch { e => .Err(e) }
     if ready is .Err(e) {
-        c.close()
+        c.close_until(until)
         fail e
     }
     c
 }
 
 /// Does not save the position. Call `commit` before it.
-pub fn Consumer.close(move c: Consumer) needs { std.sys.Net, std.sys.Poll } {
+///
+/// With `share_partitions`, it leaves the group, so that the other consumers get the partitions soon.
+/// This takes at most `connection.timeout_ms`, and only a DNS lookup can take longer. If it does not
+/// work, Kafka removes the consumer after some time, by default 45 seconds.
+pub fn Consumer.close(move c: Consumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
+    c.close_until(until)
+}
+
+fn Consumer.close_until(move c: Consumer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    if c.share && c.member.epoch != JOIN { c.leave(until) ?? () }
     let Consumer {
-        save_all_at: _, max_records_bytes: _, isolation: _,
+        save_all_at: _, max_records_bytes: _, isolation: _, share: _, member: _, first_partitions: _, group_fails_at: _,
+        group_try_at: _, removed: _,
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
         retry: _, valid_until: _,
     } = move c
@@ -177,13 +244,46 @@ pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
     fails { PollError }
 {
     if c.problem.take() is .Some(e) { fail e }
-    let timeout_ns = c.cluster.config.timeout_ms.to_u64() * 1_000_000
     let wait_until = deadline_after(c.limits.max_wait_ms.to_u64())
-    let until = wait_until + timeout_ns
+    let until = wait_until + c.timeout_ns()
+    loop {
+        let group_error = c.update_group(share(until, 3))
+        // Stop for the next request to the group.
+        let step = if c.share { std.num.min(wait_until, c.group_at()) } else { wait_until }
+        let records = c.poll_leaders(step, until)?
+        if group_error is .Some(error) {
+            let problem = PollError { error, partition: .None }
+            if records.is_empty() { fail problem }
+            if c.problem is .None { c.problem = .Some(move problem) }
+            return records
+        }
+        if !c.share || !records.is_empty() { return records }
+        let now = std.sys.Clock.now()
+        // The brokers did not wait, for example because of `min_bytes: 0`.
+        if !c.positions.is_empty() && now + EARLY_NS < step { return records }
+        // It can be sooner now, if a topic was created again.
+        step = std.num.min(step, c.group_at())
+        if now < step { std.sys.Clock.sleep(std.time.nanos(step - now)) }
+        if std.sys.Clock.now() >= wait_until { return records }
+    }
+}
+
+/// When to send the next request to the group.
+priv fn Consumer.group_at(c: Consumer) -> u64 {
+    if c.group_fails_at == NO_LIMIT { c.member.heartbeat_at } else { c.group_try_at }
+}
+
+priv fn Consumer.timeout_ns(c: Consumer) -> u64 { c.cluster.config.timeout_ms.to_u64() * 1_000_000 }
+
+/// The part of `poll` for the leaders. They wait for new records until `wait_until`.
+priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> Vec<PartitionRecords>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { PollError }
+{
     c.retry = std.sys.Clock.now() >= c.valid_until
     let records: Vec<PartitionRecords> = []
     // A leader that does not answer leaves time to find the new one.
-    c.poll_once(mut records, wait_until, wait_until + timeout_ns / 2)
+    c.poll_once(mut records, wait_until, until - c.timeout_ns() / 2)
     if c.retry {
         c.problem = .None
         try {
@@ -202,11 +302,17 @@ pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
 ///
 /// Fails with `InvalidInput` if the consumer has no group. It takes at most `connection.timeout_ms`,
 /// and only a DNS lookup can take longer. After an error, you can call it again.
+///
+/// With `share_partitions`, the errors `Broker(25)`, `Broker(69)` and `Broker(110)` mean that this
+/// consumer lost its place in the group. It did not save the position, so the next owners of the
+/// partitions get the records since the last `commit` again. `commit` fails until the next `poll`, which
+/// joins the group again.
 pub fn Consumer.commit(mut c: Consumer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let .Some(group) = c.group.clone() else { fail .InvalidInput }
+    if c.removed is .Some(e) { fail e }
     if std.sys.Clock.now() >= c.save_all_at {
         for p in mut c.positions { p.saved = NO_OFFSET }
         c.save_all_at = deadline_after(SAVE_ALL_MS)
@@ -214,9 +320,38 @@ pub fn Consumer.commit(mut c: Consumer)
     let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
     while true {
         // A coordinator that does not answer leaves time to find the new one.
-        let done: Result<(), Error> = try { .Ok(c.commit_once(group, end_of_try(until))?) } catch { e => .Err(e) }
+        let try_until = end_of_try(until)
+        let done: Result<(), Error> = try {
+            // Only `poll` joins the group.
+            if c.member.epoch > JOIN { c.heartbeat(try_until)? }
+            .Ok(c.commit_once(group, try_until)?)
+        } catch { e => .Err(e) }
         let .Err(e) = done else { return }
-        c.wait_for_coordinator(e, until)?
+        c.prepare_next_try(e, until)?
+    }
+}
+
+/// With `share_partitions`, tells Kafka that this consumer still works. Call it if you need long for the
+/// records of one `poll`. You can call it often: it sends something only if it is time, by default
+/// every 5 seconds. Without `share_partitions`, it does nothing.
+///
+/// It does not move partitions, so you can still `commit` after it. But if Kafka wants to move some of
+/// them, it waits only 5 minutes for the next `poll`, and then it removes the consumer.
+///
+/// It has the same time limit and the same errors as `commit`. After `Broker(25)`, `Broker(69)` or
+/// `Broker(110)`, you can stop the work, because other consumers get these records again.
+pub fn Consumer.keep_alive(mut c: Consumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if c.removed is .Some(e) { fail e }
+    // Only `poll` joins the group.
+    if c.member.epoch <= JOIN { return }
+    let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
+    while true {
+        let done: Result<(), Error> = try { .Ok(c.heartbeat(end_of_try(until))?) } catch { e => .Err(e) }
+        let .Err(e) = done else { return }
+        c.prepare_next_try(e, until)?
     }
 }
 
@@ -238,16 +373,23 @@ fn Consumer.prepare(mut c: Consumer)
     let m = c.load_metadata(until)?
     c.valid_until = deadline_after(METADATA_MAX_AGE_MS)
     let positions = first_positions(c.topics, m)?
+    if c.share {
+        for p in positions { c.first_partitions.push(key_of(p)) }
+    }
     while true {
         // A coordinator that does not answer leaves time to find the new one.
+        let try_until = end_of_try(until)
         let done: Result<(), Error> = try {
-            .Ok(c.load_saved_offsets(mut positions, end_of_try(until))?)
+            .Ok(if c.share { c.follow_group(try_until)? } else { c.load_saved_offsets(mut positions, try_until)? })
         } catch { e => .Err(e) }
         let .Err(e) = done else { break }
-        c.wait_for_coordinator(e, until)?
+        c.prepare_next_try(e, until)?
     }
-    c.add(move positions)
-    c.use_metadata(m)
+    // `follow_group` has newer metadata.
+    if !c.share {
+        c.add(move positions)
+        c.use_metadata(m)
+    }
 
     // `poll` reports this one, so that the caller can use `seek`.
     if c.start == .Fail { return }
@@ -290,7 +432,7 @@ priv fn position_of(positions: [Position], topic: str, partition: i32) -> Option
 
 /// Keeps a problem for `poll`. `position` is an index in `positions`, or `.None` if the problem is
 /// not in one partition.
-priv fn Consumer.report(mut c: Consumer, error: Error, position: Option<u64>) {
+fn Consumer.report(mut c: Consumer, error: Error, position: Option<u64>) {
     let retry = can_retry(error)
     if retry { c.retry = true }
     // There is only one place. A problem that only the caller can solve is more important.
@@ -329,8 +471,9 @@ priv fn Consumer.refresh(mut c: Consumer, until: u64)
     c.valid_until = deadline_after(METADATA_MAX_AGE_MS)
 }
 
-/// The partitions that a topic got after `open`.
+/// The partitions that a topic got after `open`. With `share`, Kafka tells us about them in a heartbeat.
 priv fn Consumer.new_positions(c: Consumer, m: Metadata) -> Vec<Position> {
+    if c.share { return [] }
     // All their records are newer than `open`, so `Latest` must not skip the first ones.
     let offset: i64 = if c.start == .Fail { NO_OFFSET } else { 0 }
     let positions: Vec<Position> = []
@@ -354,13 +497,19 @@ priv fn Consumer.load_metadata(mut c: Consumer, until: u64) -> Metadata
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    let names = c.topic_names()
+    c.cluster.metadata(names, until)?
+}
+
+priv fn Consumer.topic_names(c: Consumer) -> Vec<str> {
     let names: Vec<str> = []
     for t in c.topics { names.push(t.name.clone()) }
-    c.cluster.metadata(names, until)?
+    names
 }
 
 /// Updates the leaders and the topic IDs.
 priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) {
+    if c.share { c.drop_old_topics(m) }
     for i in 0..c.positions.len() {
         try {
             let t = topic_metadata(m, c.positions[i].topic.name)?
@@ -557,7 +706,8 @@ priv fn Consumer.load_saved_offsets(mut c: Consumer, mut positions: Vec<Position
         wanted.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: 0 })
     }
     let i = c.coordinator_peer(group, until)?
-    let results = c.cluster.peers[i].conn.offset_fetch(group, .None, wanted)?
+    let member = c.member_of_group()
+    let results = c.cluster.peers[i].conn.offset_fetch(group, member, wanted)?
     for r in checked(positions, wanted, move results)? {
         if r.error_code != 0 { fail .Broker(r.error_code) }
         if r.offset < 0 { continue }
@@ -577,7 +727,8 @@ priv fn Consumer.commit_once(mut c: Consumer, group: str, until: u64)
     let wanted = c.not_saved()
     if wanted.is_empty() { return }
     let i = c.coordinator_peer(group, until)?
-    let results = c.cluster.peers[i].conn.offset_commit(group, .None, wanted)?
+    let member = c.member_of_group()
+    let results = c.cluster.peers[i].conn.offset_commit(group, member, wanted)?
     let error: Option<Error> = .None
     for r in checked(c.positions, wanted, move results)? {
         if r.error_code == 0 {
@@ -625,17 +776,184 @@ priv fn Consumer.find_coordinator(mut c: Consumer, group: str, until: u64) -> Ad
     fail last
 }
 
-/// Kafka needs some seconds for the first group of a cluster, or if the coordinator stops. Returns
-/// if it is useful to try again, and fails with `e` if not.
-priv fn Consumer.wait_for_coordinator(mut c: Consumer, e: Error, until: u64)
+/// After an error of a group request. Fails with `e` if it is not useful to try again.
+priv fn Consumer.prepare_next_try(mut c: Consumer, e: Error, until: u64)
     needs { std.sys.Clock }
     fails { Error }
 {
-    let moved = match e {
-        .Broker(code) => code == COORDINATOR_LOAD_IN_PROGRESS || code == COORDINATOR_NOT_AVAILABLE || code == NOT_COORDINATOR,
+    if c.lost_place(e) {
+        c.removed = .Some(e)
+        fail e
+    }
+    if !is_group_moving(e) { fail e }
+    c.forget_group_state(e)
+    if deadline_after(TRY_AGAIN_MS) >= until { fail e }
+    std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
+}
+
+/// The next request finds the coordinator again, or gets the new epoch first.
+priv fn Consumer.forget_group_state(mut c: Consumer, e: Error) {
+    if e == .Broker(STALE_MEMBER_EPOCH) { c.member.heartbeat_at = 0 } else { c.coordinator = .None }
+}
+
+/// Kafka needs some seconds for the first group of a cluster, or if the coordinator stops.
+priv fn is_group_moving(e: Error) -> bool {
+    match e {
+        .Broker(code) => code == COORDINATOR_LOAD_IN_PROGRESS || code == COORDINATOR_NOT_AVAILABLE
+            || code == NOT_COORDINATOR || code == STALE_MEMBER_EPOCH,
         _ => can_retry(e),
     }
-    if !moved || deadline_after(TRY_AGAIN_MS) >= until { fail e }
-    c.coordinator = .None
-    std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
+}
+
+/// `.None` if you choose the partitions.
+priv fn Consumer.member_of_group(c: Consumer) -> Option<Member> { if c.share { .Some(c.member.clone()) } else { .None } }
+
+/// The part of `poll` for the group. Returns a problem that the caller must know. A coordinator that moves
+/// is not one before `connection.timeout_ms`, because `poll` can read without it.
+priv fn Consumer.update_group(mut c: Consumer, until: u64) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    if !c.share { return .None }
+    c.removed = .None
+    if std.sys.Clock.now() < c.group_try_at { return .None }
+    let done: Result<(), Error> = try { .Ok(c.follow_group(until)?) } catch { e => .Err(e) }
+    let .Err(e) = done else {
+        c.group_fails_at = NO_LIMIT
+        return .None
+    }
+    c.forget_group_state(e)
+    c.group_try_at = deadline_after(TRY_AGAIN_MS)
+    if c.group_fails_at == NO_LIMIT { c.group_fails_at = deadline_after(c.cluster.config.timeout_ms.to_u64()) }
+    if is_group_moving(e) && std.sys.Clock.now() < c.group_fails_at { .None } else { .Some(e) }
+}
+
+/// Joins the group if necessary, and then does everything that Kafka asks for.
+priv fn Consumer.follow_group(mut c: Consumer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    while true {
+        let done: Result<(), Error> = try {
+            c.heartbeat(until)?
+            .Ok(c.move_partitions(until)?)
+        } catch { e => .Err(e) }
+        if done is .Err(e) {
+            // Then it joins again.
+            if !c.lost_place(e) { fail e }
+        } else if std.sys.Clock.now() < c.member.heartbeat_at {
+            return
+        }
+    }
+}
+
+/// Sends a heartbeat if it is time.
+priv fn Consumer.heartbeat(mut c: Consumer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if std.sys.Clock.now() < c.member.heartbeat_at { return }
+    let i = c.member_peer(until)?
+    let topics = c.topic_names()
+    let sent_at = std.sys.Clock.now()
+    let h = c.cluster.peers[i].conn.heartbeat(c.group.clone() ?? "", c.member, topics)?
+    c.member.use_heartbeat(move h, sent_at)?
+}
+
+/// If the coordinator moved or closed the connection, it tries one more time. Not more, because this can
+/// also mean that no broker works.
+fn Consumer.leave(mut c: Consumer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    c.leave_once(end_of_try(until)) catch { e => {
+        c.prepare_next_try(e, until)?
+        c.leave_once(until)?
+    } }
+}
+
+priv fn Consumer.leave_once(mut c: Consumer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let i = c.member_peer(until)?
+    c.cluster.peers[i].conn.leave_group(c.group.clone() ?? "", c.member)?
+}
+
+/// Same as `coordinator_peer`. Kafka can close the connection between two heartbeats.
+fn Consumer.member_peer(mut c: Consumer, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    c.cluster.check_peers()
+    let group = c.group.clone() ?? ""
+    c.coordinator_peer(group, until)?
+}
+
+/// Stops to read the partitions that Kafka wants to move, or starts to read the new ones.
+priv fn Consumer.move_partitions(mut c: Consumer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if c.member.give_back() {
+        c.drop_positions()
+        // Another consumer waits for the next heartbeat.
+        return
+    }
+    let wanted = c.member.new_partitions()
+    if wanted.is_empty() { return }
+    let m = c.load_metadata(until)?
+    c.use_metadata(m)
+    let positions: Vec<Position> = []
+    for t in m.topics {
+        for p in t.partitions {
+            let key = GroupPartition { topic_id: t.topic.id, partition: p.partition }
+            if !wanted.contains(key) { continue }
+            // All records of a partition that is newer than `open` are new, so `Latest` must not skip them.
+            let offset: i64 = if c.start == .Fail || c.first_partitions.contains(key) { NO_OFFSET } else { 0 }
+            positions.push(Position {
+                topic: t.topic.clone(),
+                partition: p.partition,
+                leader: p.leader,
+                offset,
+                saved: NO_OFFSET,
+            })
+        }
+    }
+    // This broker does not know the topic yet, or not any more. The next `poll` tries again.
+    if positions.is_empty() { return }
+    c.load_saved_offsets(mut positions, until)?
+    for p in positions { c.member.owned.push(key_of(p)) }
+    c.add(move positions)
+}
+
+/// Returns if Kafka removed this consumer from the group. Then it has no partitions any more.
+priv fn Consumer.lost_place(mut c: Consumer, e: Error) -> bool {
+    if !c.share || !c.member.lost_place(e) { return false }
+    c.drop_positions()
+    true
+}
+
+/// If a topic was deleted and created again, Kafka shares the new partitions with a heartbeat.
+priv fn Consumer.drop_old_topics(mut c: Consumer, m: Metadata) {
+    let old: Vec<[u8; 16]> = []
+    for p in c.positions {
+        if m.topics.find_index({ t => t.error_code == 0 && t.topic.name == p.topic.name && t.topic.id != p.topic.id }) is .Some(_) {
+            old.push(p.topic.id)
+        }
+    }
+    if old.is_empty() { return }
+    c.member.owned.retain { p => !old.contains(p.topic_id) }
+    c.member.assigned.retain { p => !old.contains(p.topic_id) }
+    c.member.heartbeat_at = 0
+    c.drop_positions()
+}
+
+/// Removes the positions of the partitions that the member does not own any more.
+priv fn Consumer.drop_positions(mut c: Consumer) {
+    let owned = c.member.owned.clone()
+    c.positions.retain { p => owned.contains(key_of(p)) }
+    c.order = []
+    for i in 0..c.positions.len() { c.order.push(i) }
+    // It can be about a partition that is gone. If not, `poll` finds it again.
+    c.problem = .None
 }

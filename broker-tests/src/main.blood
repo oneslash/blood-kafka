@@ -28,6 +28,7 @@ pub fn broker_tests.main()
     create_topics("1,2", "one-copy")?
     create_topics("1,2,1,2,1,2", "keys")?
     create_topics("1", "moves")?
+    create_topics("1:2,2:1,1:2,2:1,1:2,2:1", "shared")?
     create_topics("1:2", "transactions")?
 
     let c = kafka.Connection.connect(HOST, PORT, kafka.Config { timeout_ms: 20_000 })?
@@ -52,11 +53,13 @@ pub fn broker_tests.main()
     test_security()?
     test_producer(mut c)?
     test_consumer(mut c)?
+    let can_share = can_share_partitions()?
+    test_sharing(can_share)?
     answer_is_late()?
     passed("the answer is late, and Kafka does not store the same record two times")
     broker_freezes(mut c)?
     passed("a broker freezes, and the producer and the consumer still use the other broker in time")
-    rolling_restart()?
+    rolling_restart(can_share)?
     passed("both brokers restart, no send fails, and Kafka has each record one time")
 
     // The restart closed the first connection.
