@@ -261,8 +261,8 @@ pub fn SendQueue.run(q: SendQueue, failed: |move ProducerRecord, Error| -> () fr
         }
         s.answer_flushes()
         if s.batches.is_empty() && !s.has_waiting() { continue }
-        if !s.progress { std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64())) }
-        if s.batches.is_empty() || std.tasks.scope_cancelled() { continue }
+        if !s.progress { sleep_until(deadline_after(TRY_AGAIN_MS)) }
+        if s.batches.is_empty() { continue }
         // If no broker answers, the next try uses the old leaders.
         p.refresh(mut s.batches, share(until, 2)) ?? ()
         s.end_batches(q, mut p, failed)
@@ -302,6 +302,8 @@ priv fn Sending.has_waiting(s: Sending) -> bool { s.topics.find_index({ t => t.h
 /// end.
 priv fn Sending.take(mut s: Sending, q: SendQueue, timeout_ms: u64) -> bool needs { std.sys.Clock } {
     s.progress = false
+    // The end of the last round can have results too. Without an answer, a `flush` would wait for ever.
+    s.answer_flushes()
     if s.batches.is_empty() && !s.has_waiting() {
         let item = q.items.recv() catch { std.sync.ChannelClosed { .. } => return false }
         s.add(move item, deadline_after(timeout_ms))

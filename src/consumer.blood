@@ -221,7 +221,10 @@ pub fn Consumer.close(move c: Consumer)
 fn Consumer.close_until(move c: Consumer, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
-    if c.share && c.member.epoch != JOIN { c.leave(until) ?? () }
+    if c.share && c.member.epoch != JOIN {
+        // In a `defer`, a cancelled task can still send this request.
+        defer { c.leave(until) ?? () }
+    }
     let Consumer {
         save_all_at: _, max_records_bytes: _, isolation: _, share: _, member: _, first_partitions: _, group_fails_at: _,
         group_try_at: _, removed: _,
@@ -251,6 +254,8 @@ pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
     let wait_until = deadline_after(c.limits.max_wait_ms.to_u64())
     let until = wait_until + c.timeout_ns()
     loop {
+        // A cancelled task does not wait, so it must not call `poll` again and again.
+        if std.tasks.scope_cancelled() { fail PollError { error: .Closed, partition: .None } }
         let group_error = c.update_group(share(until, 3))
         // Stop for the next request to the group.
         let step = if c.share { std.num.min(wait_until, c.group_at()) } else { wait_until }
@@ -267,7 +272,7 @@ pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
         if !c.positions.is_empty() && now + EARLY_NS < step { return records }
         // It can be sooner now, if a topic was created again.
         step = std.num.min(step, c.group_at())
-        if now < step { std.sys.Clock.sleep(std.time.nanos(step - now)) }
+        sleep_until(step)
         if std.sys.Clock.now() >= wait_until { return records }
     }
 }

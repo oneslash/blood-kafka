@@ -533,6 +533,7 @@ priv fn dial(host: str, port: u16, deadline: u64) -> std.os.Fd
         let timeout = std.os.Timespec { sec: (left / 1_000_000_000).to_i64(), nsec: (left % 1_000_000_000).to_i64() }
         let dialed: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addrs[i], .Some(timeout))?) } catch {
             e => {
+                if std.tasks.scope_cancelled() { fail Error.Closed }
                 last = if e.kind is .TimedOut { .TimedOut } else { .Io(e.kind) }
                 .None
             }

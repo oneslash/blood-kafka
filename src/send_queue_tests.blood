@@ -792,3 +792,37 @@ test "a cancelled task does not wait for a silent broker" {
         assert ms_since(before) < 2000
     }
 }
+
+test "a flush gets its answer while run waits for more records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The batch ends after new metadata, or at its time limit.
+        for deleted in [true, false] {
+            let p = producer([1, 1])
+            let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+            defer one.close()
+            for _ in 0..11 {
+                one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1)]))
+                one.answer(if deleted { metadata_without_topic() } else { metadata_with(TOPIC_ID, [1, 1]) })
+            }
+            let q = SendQueue.new(move p, SendQueueConfig {})
+            defer q.close()
+            q.push(large("a1", key_for(0), 5))?
+            let result: Option<Error> = provide { std.tasks.PoolTasks } {
+                try {
+                    with_timeout(std.time.seconds(5)) {
+                        let running = fork { q.run { move _, _ => {} } }
+                        defer {
+                            q.finish()
+                            running.join_ok()
+                        }
+                        try {
+                            q.flush()?
+                            .None
+                        } catch { e => .Some(e) }
+                    }
+                } catch { std.tasks.Timeout { .. } => .None }
+            }
+            assert result == .Some(.Broker(if deleted { UNKNOWN_TOPIC_OR_PARTITION } else { NOT_LEADER }))
+        }
+    }
+}
