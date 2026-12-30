@@ -410,6 +410,8 @@ fn Consumer.offsets_for_transaction(mut c: Consumer, until: u64) -> Vec<Partitio
     }
     // The transaction can have results of records that another consumer reads again.
     if c.lost_progress { fail .Broker(ILLEGAL_GENERATION) }
+    // The transaction can have results of this partition, but there is no offset to save.
+    if c.positions.find_index({ p => p.used && p.offset == NO_OFFSET }) is .Some(_) { fail .NoOffset }
     c.not_saved()
 }
 
@@ -852,6 +854,7 @@ priv fn checked(
     if results.len() != wanted.len() { fail .Malformed }
     let all: Vec<Checked> = []
     for r in results {
+        if wanted.find_index({ w => w.partition == r.partition && r.topic.matches(w.topic) }) is .None { fail .Malformed }
         let .Some(position) = positions.find_index { p => p.partition == r.partition && r.topic.matches(p.topic) } else {
             fail .Malformed
         }
@@ -997,7 +1000,8 @@ priv fn Consumer.commit_once(mut c: Consumer, group: str, until: u64)
 priv fn Consumer.not_saved(c: Consumer) -> Vec<PartitionOffset> {
     let all: Vec<PartitionOffset> = []
     for p in c.positions {
-        if p.offset != NO_OFFSET && (p.offset != p.saved || p.used) {
+        // After a `seek`, the position can come to the saved offset again. Then `back` must move too.
+        if p.offset != NO_OFFSET && (p.offset != p.saved || p.offset != p.back || p.used) {
             all.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: p.offset })
         }
     }

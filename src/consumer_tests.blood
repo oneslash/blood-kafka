@@ -73,7 +73,7 @@ fn FakeBroker.requests_with_version(b: FakeBroker) -> Vec<(i16, i16, Vec<u8>)>
 }
 
 priv fn position(partition: i32, leader: i32, offset: i64) -> Position {
-    Position { topic: Topic { name: "t", id: TOPIC_ID }, partition, leader, offset, saved: NO_OFFSET }
+    Position { topic: Topic { name: "t", id: TOPIC_ID }, partition, leader, offset, saved: NO_OFFSET, back: offset }
 }
 
 /// Knows broker 1 and broker 2, but has no connection.

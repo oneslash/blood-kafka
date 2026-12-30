@@ -3,6 +3,7 @@
 namespace broker_tests
 
 priv const ILLEGAL_GENERATION: i16 = 22
+priv const INVALID_TXN_STATE: i16 = 48
 
 /// Its records come from `consumer`, and the results go to `producer`.
 linear struct Worker {
@@ -249,7 +250,7 @@ priv fn stop_in_commit()
     let refused = try {
         let _ = ask_coordinator(26, end)?
         false
-    } catch { e => if e is .Broker(_) { true } else { fail e } }
+    } catch { e => if e is .Broker(INVALID_PRODUCER_EPOCH | PRODUCER_FENCED | INVALID_TXN_STATE) { true } else { fail e } }
     assert refused
 }
 

@@ -218,20 +218,28 @@ test "the coordinator of the group moves" {
 
 test "an answer for another partition is not a commit" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        let p = sink()
-        defer p.close()
-        let to = fake_broker(mut p.cluster, 1)?
-        defer to.close()
-        let c = source()
-        defer c.close()
-        let from = fake_broker(mut c.cluster, 1)?
-        defer from.close()
-        c.positions[0].offset = 15
-        from.answer(metadata_with(TOPIC_ID, [1, 1]))
-        from.answer(added([(5, 0)]))
-        to.answer(ended_with(0))
-        assert commit_both(mut p, mut c) == .Some(.Malformed)
-        assert to.requests()? == [adds_group(0)]
+        // The consumer has partition 1, but did not ask for it. It does not have partition 5.
+        for other in [1i32, 5] {
+            let p = sink()
+            defer p.close()
+            let to = fake_broker(mut p.cluster, 1)?
+            defer to.close()
+            let c = source()
+            defer c.close()
+            let from = fake_broker(mut c.cluster, 1)?
+            defer from.close()
+            c.positions[0].offset = 15
+            from.answer(metadata_with(TOPIC_ID, [1, 1]))
+            from.answer(added([(other, 0)]))
+            to.answer(ended_with(0))
+            assert commit_both(mut p, mut c) == .Some(.Malformed)
+            assert to.requests()? == [adds_group(0)]
+
+            from.answer(metadata_with(TOPIC_ID, [1, 1]))
+            from.answer(offsets_answer(OFFSET_COMMIT, [(other, 0, 0)]))
+            assert commit_error(mut c) == .Some(.Malformed)
+            assert saved_offsets(c) == [(10, 10), (20, 20)]
+        }
     }
 }
 
@@ -645,5 +653,69 @@ test "an open transaction with offsets of a new partition" {
         two.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 30)]))
         d.prepare()?
         assert next_offsets(d) == (30, 20)
+    }
+}
+
+test "a commit moves the position of seek_to_last_commit also without new records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = source()
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        c.save_all_at = std.u64.MAX
+        c.seek("t", 0, 9)?
+        // `poll` skipped only the end of a transaction, and came to the saved offset.
+        c.positions[0].offset = 10
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0)]))
+        assert commit_error(mut c) is .None
+        assert saved_offsets(c) == [(10, 10), (20, 20)]
+        let _ = one.requests()?
+        assert commit_error(mut c) is .None && one.requests()?.is_empty()
+
+        // `poll` returned records, and then a `seek` went back to the saved offset. Kafka must still say if this
+        // consumer has the partition.
+        c.positions[0].used = true
+        c.seek("t", 0, 10)?
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0)]))
+        assert commit_error(mut c) is .None
+        assert one.requests()?.len() == 2 && !c.positions[0].used
+    }
+}
+
+test "results of a partition without an offset cannot be in a commit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = sink()
+        defer p.close()
+        let to = fake_broker(mut p.cluster, 1)?
+        defer to.close()
+        let c = source()
+        defer c.close()
+        let from = fake_broker(mut c.cluster, 1)?
+        defer from.close()
+        c.save_all_at = std.u64.MAX
+        from.answer(fetched([(0, 0, records_from(10, 2)?), (1, 0, [])]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 2)])
+        from.answer(fetched([(0, OFFSET_OUT_OF_RANGE, []), (1, 0, records_from(20, 1)?)]))
+        from.answer(metadata_with(TOPIC_ID, [1, 1]))
+        from.answer(fetched([(1, 0, [])]))
+        assert poll_summary(mut c) == .Ok([(1, 20, 1)])
+        assert next_offsets(c) == (NO_OFFSET, 21)
+        from.answer(metadata_with(TOPIC_ID, [1, 1]))
+        assert commit_both(mut p, mut c) == .Some(.NoOffset)
+        assert to.requests()?.is_empty()
+
+        to.answer(epoch_is(1))
+        assert abort_of_producer(mut p) is .None
+        c.seek_to_last_commit()
+        assert next_offsets(c) == (10, 20)
+        // Without results of partition 0, the others can commit.
+        c.positions[0].offset = NO_OFFSET
+        c.positions[1].offset = 21
+        from.answer(metadata_with(TOPIC_ID, [1, 1]))
+        from.answer(added([(1, 0)]))
+        for _ in 0..2 { to.answer(ended_with(0)) }
+        assert commit_both(mut p, mut c) is .None
     }
 }
