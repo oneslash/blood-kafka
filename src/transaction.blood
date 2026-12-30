@@ -6,6 +6,8 @@ namespace kafka
 priv const ADD_PARTITIONS_TO_TXN: i16 = 24
 priv const END_TXN: i16 = 26
 
+/// Something failed in the broker, before or after it did the work.
+priv const UNKNOWN_SERVER_ERROR: i16 = -1
 /// There is no transaction to end.
 priv const INVALID_TXN_STATE: i16 = 48
 /// Kafka still ends the last transaction.
@@ -30,7 +32,7 @@ struct Transaction {
     open: bool = false,
     /// Only `abort` can solve this. But if `unknown` is true, only `commit` can.
     problem: Option<Error> = .None,
-    /// We do not know if Kafka did the `commit`.
+    /// Kafka can have the `commit`, also from an earlier try. Only a `commit` without an error ends this.
     unknown: bool = false,
 }
 
@@ -61,9 +63,9 @@ fn Transaction.failed(mut t: Transaction, e: Error) { if t.is_used() && t.proble
 /// `Closed` or `TimedOut`, you cannot know if Kafka did the commit. Then call `commit` again, or close the
 /// producer.
 ///
-/// `Broker(90)` or `Broker(47)` mean that a newer producer has the same `transactional_id`, or that the
-/// transaction was open for longer than `transaction_timeout_ms`. Then this producer cannot work any more.
-/// Close it. Fails with `InvalidInput` if the producer has no `transactional_id`.
+/// `Broker(47)`, `Broker(49)` and `Broker(90)` mean that a newer producer has the same `transactional_id`,
+/// that the transaction was open for longer than `transaction_timeout_ms`, or that Kafka forgot the ID because
+/// nobody used it for some days. Then this producer cannot work any more. Close it. Fails with `InvalidInput` if the producer has no `transactional_id`.
 pub fn Producer.commit(mut p: Producer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -73,8 +75,6 @@ pub fn Producer.commit(mut p: Producer)
     if !p.transaction.open { return }
     p.ask_coordinator(.End(true), deadline_after(p.cluster.config.timeout_ms.to_u64())) catch { e => {
         p.transaction.problem = .Some(e)
-        // Also a cancelled task or a broken answer leaves this open. Only a clear answer of Kafka does not.
-        p.transaction.unknown = !(e is .Broker(_)) || can_ask_again(e)
         fail e
     } }
     p.transaction.ended()
@@ -83,8 +83,8 @@ pub fn Producer.commit(mut p: Producer)
 /// Ends the transaction: consumers with `ReadCommitted` never get the records since the last `commit` or
 /// `abort`. After this, you can send the records again, in a new transaction.
 ///
-/// It has the same time limit as `commit`. After an error, you can call it again. But after `Broker(90)` or
-/// `Broker(47)`, this producer cannot work any more, see `commit`. If you cannot know if Kafka did the last
+/// It has the same time limit as `commit`. After an error, you can call it again. But after `Broker(47)`,
+/// `Broker(49)` or `Broker(90)`, this producer cannot work any more, see `commit`. If you cannot know if Kafka did the last
 /// `commit`, `abort` fails with the error of this `commit`.
 pub fn Producer.abort(mut p: Producer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
@@ -110,8 +110,8 @@ priv fn Producer.end_with_abort(mut p: Producer, until: u64)
     fails { Error }
 {
     p.ask_coordinator(.End(false), until) catch { e => {
-        // We could not add the first partition, so there is no transaction.
-        if e != .Broker(INVALID_TXN_STATE) { fail e }
+        // If we could not add the first partition, there is no transaction.
+        if e != .Broker(INVALID_TXN_STATE) || !p.transaction.partitions.is_empty() { fail e }
     } }
     p.transaction.open = false
 }
@@ -161,7 +161,11 @@ fn Producer.add_partitions(mut p: Producer, batches: [Batch], until: u64)
     if new.is_empty() { return }
     // Also after an error, Kafka can have the transaction.
     p.transaction.open = true
-    p.ask_coordinator(.Add(new.clone()), until)?
+    p.ask_coordinator(.Add(new.clone()), until) catch { e => {
+        // Our metadata can be old, for example if a topic was created again with fewer partitions.
+        for x in new { p.forget(x.topic.name) }
+        fail e
+    } }
     p.transaction.partitions.append_move(move new)
 }
 
@@ -174,6 +178,7 @@ priv fn Producer.ask_coordinator(mut p: Producer, question: TransactionRequest, 
         // A coordinator that does not answer leaves time to find the new one.
         let done: Result<(), Error> = try { .Ok(p.ask_once(question, end_of_try(until))?) } catch { e => .Err(e) }
         let .Err(e) = done else { return }
+        if question is .End(true) && can_have_commit(e) { p.transaction.unknown = true }
         p.prepare_next_question(e, until)?
     }
 }
@@ -187,6 +192,11 @@ priv fn Producer.prepare_next_question(mut p: Producer, e: Error, until: u64) ne
     }
     p.transaction.coordinator = .None
     std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
+}
+
+/// Only a clear answer says that Kafka did not commit. A cancelled task or a broken answer is not one.
+priv fn can_have_commit(e: Error) -> bool {
+    !(e is .Broker(_)) || can_ask_again(e) || e == .Broker(UNKNOWN_SERVER_ERROR)
 }
 
 /// The coordinator moves or starts, or there is no answer.

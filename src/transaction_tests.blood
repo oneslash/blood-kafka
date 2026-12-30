@@ -268,6 +268,7 @@ test "after an error of one partition, only abort helps" {
         one.answer(stored([(0, 0, 100), (1, MESSAGE_TOO_LARGE, -1)]))
         assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Ok(100)), (1, [1], .Err(.Broker(MESSAGE_TOO_LARGE)))])
         assert send_error(mut p, ["c"]) == .Some(.Broker(MESSAGE_TOO_LARGE))
+        assert send_error(mut p, []) == .Some(.Broker(MESSAGE_TOO_LARGE))
         assert commit_of_producer(mut p) == .Some(.Broker(MESSAGE_TOO_LARGE))
         // Kafka got no other request.
         assert one.requests()?.len() == 2
@@ -300,6 +301,8 @@ test "a partition that Kafka does not add gets no records" {
         one.answer(epoch_is(1))
         assert abort_of_producer(mut p) is .None
         assert one.requests()? == [adds(0, [0]), ends(0, false), inits(FIRST)]
+        // The metadata can be the reason.
+        assert p.topics[0].valid_until == 0
         // `close` has nothing to end.
         assert !p.transaction.open
     }
@@ -402,6 +405,118 @@ test "a commit that Kafka refuses needs an abort" {
         one.answer(ended_with(90))
         assert abort_of_producer(mut p) == .Some(.Broker(90))
         assert one.requests()?.len() == 4
+    }
+}
+
+test "a commit that Kafka can have stays unknown after a clear error" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The errors of one or two calls of `commit`. Kafka can do the commit in each of the first ones.
+        for calls in [
+            [[NOT_COORDINATOR, 53i16].to_vec()].to_vec(), [[UNKNOWN_SERVER_ERROR].to_vec()].to_vec(),
+            [[UNKNOWN_SERVER_ERROR].to_vec(), [90i16].to_vec()].to_vec(),
+        ] {
+            let p = transactional()
+            defer p.close()
+            p.transaction.coordinator = .Some(address_of(1))
+            let one = fake_broker(mut p.cluster, 1)?
+            defer one.close()
+            one.answer(added([(0, 0)]))
+            one.answer(stored([(0, 0, 100)]))
+            assert send(mut p, values(["a"])) is .Ok(_)
+            let last: i16 = 0
+            for codes in calls {
+                for i in 0..codes.len() {
+                    if i > 0 { one.answer(coordinator_is(1)) }
+                    one.answer(ended_with(codes[i]))
+                    last = codes[i]
+                }
+                assert commit_of_producer(mut p) == .Some(.Broker(last))
+            }
+            let _ = one.requests()?
+            assert abort_of_producer(mut p) == .Some(.Broker(last)) && send_error(mut p, ["b"]) == .Some(.Broker(last))
+            assert one.requests()?.is_empty()
+            one.answer(ended_with(0))
+            assert commit_of_producer(mut p) is .None
+        }
+    }
+}
+
+test "a cancelled commit is unknown" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = transactional()
+        defer p.close()
+        p.transaction.open = true
+        p.transaction.coordinator = .Some(address_of(1))
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        provide { std.tasks.PoolTasks } {
+            scope {
+                std.tasks.scope_token().cancel()
+                assert commit_of_producer(mut p) == .Some(.Closed)
+            }
+        }
+        assert p.transaction.unknown && abort_of_producer(mut p) == .Some(.Closed)
+    }
+}
+
+test "abort fails if Kafka does not have a transaction that it had" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = transactional()
+        defer p.close()
+        p.transaction.coordinator = .Some(address_of(1))
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        one.answer(added([(0, 0)]))
+        one.answer(stored([(0, 0, 100)]))
+        assert send(mut p, values(["a"])) is .Ok(_)
+        one.answer(ended_with(INVALID_TXN_STATE))
+        assert abort_of_producer(mut p) == .Some(.Broker(INVALID_TXN_STATE))
+    }
+}
+
+test "abort can be called again after an error" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // Code 29 is a clear error, and 7 is a temporary one, here without time for a new try.
+        for (code, timeout_ms) in [(29i16, 1000u32), (REQUEST_TIMED_OUT, 50)] {
+            let p = transactional()
+            defer p.close()
+            p.transaction.open = true
+            p.transaction.coordinator = .Some(address_of(1))
+            let one = fake_broker(mut p.cluster, 1)?
+            defer one.close()
+            p.cluster.config.timeout_ms = timeout_ms
+            one.answer(ended_with(code))
+            assert abort_of_producer(mut p) == .Some(.Broker(code))
+            assert p.transaction.open && !p.transaction.unknown
+            one.answer(ended_with(0))
+            one.answer(epoch_is(1))
+            assert abort_of_producer(mut p) is .None
+            assert one.requests()? == [ends(0, false), ends(0, false), inits(FIRST)]
+        }
+    }
+}
+
+test "abort has one time limit, and asks again for the epoch" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = transactional()
+        defer p.close()
+        p.transaction.open = true
+        p.transaction.coordinator = .Some(address_of(1))
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        one.answer(ended_with(0))
+        // Kafka has the second request, but does not answer.
+        let before = std.sys.Clock.now()
+        assert abort_of_producer(mut p) is .Some(_)
+        assert ms_since(before) <= 1000
+        assert one.requests()? == [ends(0, false), inits(FIRST)]
+
+        let again = fake_broker(mut p.cluster, 1)?
+        defer again.close()
+        p.transaction.coordinator = .Some(address_of(1))
+        again.answer(epoch_is(1))
+        assert abort_of_producer(mut p) is .None
+        assert again.requests()? == [inits(FIRST)]
     }
 }
 

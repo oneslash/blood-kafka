@@ -186,8 +186,8 @@ pub fn Producer.send(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResu
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    if records.is_empty() { return [] }
     p.transaction.check()?
+    if records.is_empty() { return [] }
     p.send_all(records) catch { e => {
         p.transaction.failed(e)
         fail e
@@ -345,7 +345,7 @@ fn Producer.use_metadata(mut p: Producer, t: TopicMetadata) needs { std.sys.Cloc
 }
 
 /// The next `send` gets new metadata for this topic.
-priv fn Producer.forget(mut p: Producer, name: str) {
+fn Producer.forget(mut p: Producer, name: str) {
     if p.topic_index(name) is .Some(i) { p.topics[i].valid_until = 0 }
 }
 
