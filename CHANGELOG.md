@@ -1,0 +1,71 @@
+# Changelog
+
+All important changes for users of this library. The format comes from [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+Before version 1.0, a new minor version (0.x) can change the public API.
+
+## [Unreleased]
+
+## [0.3.1] - 2026-12-30
+
+Needs Blood 0.0.28.
+
+### Added
+
+- You can install the library with `blood pkg add`. A clone is not necessary any more. See "Install" in the README. ([#24](https://github.com/oneslash/blood-kafka/pull/24))
+
+### Changed
+
+- The library needs Blood 0.0.28. Version 0.3.0 does not compile with it. ([#24](https://github.com/oneslash/blood-kafka/pull/24))
+- `Record` can be copied, like `Header`. ([#24](https://github.com/oneslash/blood-kafka/pull/24))
+
+## [0.3.0] - 2026-12-24
+
+Needs Blood 0.0.22.
+
+### Added
+
+- **Idempotent producer:** after a temporary problem, `send` sends the records again until its time limit, and Kafka does not store them two times. This needs `acks: .All`, which is the default. ([#21](https://github.com/oneslash/blood-kafka/pull/21), [#22](https://github.com/oneslash/blood-kafka/pull/22))
+- `ConsumerConfig.max_records_bytes` sets the memory limit for decompressed records. The default is still 64 MiB. ([#20](https://github.com/oneslash/blood-kafka/pull/20))
+
+### Changed
+
+- `open`, `send` and `commit` end after at most `connection.timeout_ms`. `poll` can also wait `limits.max_wait_ms`. Before, some calls took two or three times longer. Only a DNS lookup can take longer than the limit. ([#17](https://github.com/oneslash/blood-kafka/pull/17), [#19](https://github.com/oneslash/blood-kafka/pull/19))
+- With the default settings, a broker has about 15 seconds for one answer, not 30, so that there is time for a new try. On a very slow network, use a higher `timeout_ms`. ([#19](https://github.com/oneslash/blood-kafka/pull/19), [#21](https://github.com/oneslash/blood-kafka/pull/21))
+- If no broker answers, `send` tries again until its time limit. Before, it could fail at once. ([#21](https://github.com/oneslash/blood-kafka/pull/21))
+
+### Fixed
+
+- `commit` does not save an old offset for a topic that was deleted and created again. This needs a broker with OffsetCommit v10, for example Kafka 4.4.0. ([#18](https://github.com/oneslash/blood-kafka/pull/18))
+
+## [0.2.1] - 2026-12-24
+
+Needs Blood 0.0.22.
+
+### Fixed
+
+- `hosts` accepts IPv6 addresses like `[::1]:9092`. Before, they failed with `HostNotFound`. ([#15](https://github.com/oneslash/blood-kafka/pull/15))
+
+## [0.2.0] - 2026-12-24
+
+Needs Blood 0.0.22.
+
+### Added
+
+- The consumer finds new partitions of a topic while it runs, and reads them from their first record. This is only for topics without a `partitions` list. ([#12](https://github.com/oneslash/blood-kafka/pull/12))
+
+### Fixed
+
+- `commit` saves all offsets again every hour, also if they did not change. Before, Kafka could delete the offset of a partition without new records, by default after 7 days. Call `commit` also if there are no new records. ([#13](https://github.com/oneslash/blood-kafka/pull/13))
+
+## [0.1.0] - 2026-12-24
+
+The first version. Needs Blood 0.0.22.
+
+### Added
+
+- **Producer:** sends records to the leaders of their partitions. A key goes to the same partition as with the Java client. ([#9](https://github.com/oneslash/blood-kafka/pull/9))
+- **Consumer:** reads topics from all brokers and saves the offsets of a group in Kafka. ([#5](https://github.com/oneslash/blood-kafka/pull/5), [#6](https://github.com/oneslash/blood-kafka/pull/6), [#8](https://github.com/oneslash/blood-kafka/pull/8))
+- **Connection:** one connection to one broker, with the requests `metadata`, `produce` and `fetch`. ([#1](https://github.com/oneslash/blood-kafka/pull/1), [#2](https://github.com/oneslash/blood-kafka/pull/2))
+- **Compression:** gzip, snappy, lz4 and zstd. ([#4](https://github.com/oneslash/blood-kafka/pull/4))
+- **Security:** TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512. ([#7](https://github.com/oneslash/blood-kafka/pull/7), [#10](https://github.com/oneslash/blood-kafka/pull/10))

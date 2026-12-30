@@ -1,0 +1,27 @@
+name: Release
+
+# Publishes a GitHub release for each new tag, with the text from CHANGELOG.md.
+on:
+  push:
+    tags: ["v*"]
+  # For a tag that has no release, for example after a problem in this workflow.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing tag, for example v0.3.1
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: .github/release-notes.sh "${TAG#v}" > "$RUNNER_TEMP/notes.md"
+      - run: gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"

@@ -14,6 +14,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      # Each version needs a text in CHANGELOG.md, because release.yml publishes it.
+      - run: |
+          .github/release-notes.sh "$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)"
       # Installs the version from `toolchain` in workspace.blood.
       - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
       # Downloads the packages in package.lock. The other commands do not do this.

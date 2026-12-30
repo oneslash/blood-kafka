@@ -41,6 +41,8 @@ blood pkg add https://github.com/oneslash/blood-kafka --name=kafka --tag=v0.3.1 
 `Fs` is for the certificates of the operating system, and `Random` is for TLS and SCRAM. Blood needs
 both, also if you do not use them.
 
+The [changelog](CHANGELOG.md) has the changes of each version, and the Blood version that it needs.
+
 ## Send records
 
 ```blood
