@@ -128,7 +128,7 @@ pub fn main()
   tasks call it at the same time.
 - `flush` waits until there is a result for all records before it, and fails if a `push` failed since
   the last `flush`.
-- Records with the same key keep their order if one task sends them.
+- Records with the same key or the same `partition` keep their order if one task sends them.
 - The queue follows the same rules as `Producer.send` after a problem. A partition with a problem does
   not stop the others. But if a broker does not answer, all records wait for it, for about half of
   `connection.timeout_ms` in each try. In the worst case, a result takes three times this time.
@@ -178,8 +178,9 @@ pub fn main()
 - Call `commit` also if there are no new records. Kafka deletes a saved offset after some time, by
   default after 7 days, and `commit` prevents this.
 - An error of `poll` does not lose records. You can wait a short time and call it again.
-- `open` and `commit` end after at most `connection.timeout_ms`, by default 30 seconds. `poll` can also
-  wait `limits.max_wait_ms` for new records, by default 0.5 seconds. Only a DNS lookup can take longer.
+- `open`, `commit` and `seek_all` end after at most `connection.timeout_ms`, by default 30 seconds.
+  `poll` can also wait `limits.max_wait_ms` for new records, by default 0.5 seconds. Only a DNS lookup
+  can take longer.
 - `ConsumerTopic { name: "events", partitions: [0, 1] }` reads only these partitions. Without
   `partitions`, the consumer reads all of them. It finds new partitions after at most 5 minutes, and
   reads them from their first record, also with `.Latest`. With `.Time`, it uses the time for them too.

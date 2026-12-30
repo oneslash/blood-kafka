@@ -28,6 +28,7 @@ pub struct ProducerRecord {
     /// The partition for this record. With `.None`, the key selects it.
     pub partition: Option<i32> = .None,
     /// In milliseconds since the Unix epoch. `.None` is the time when the client makes the batch.
+    /// A negative time is `InvalidInput`.
     pub timestamp: Option<i64> = .None,
     /// From `encode_headers`.
     priv headers: Vec<u8>,

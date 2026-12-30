@@ -38,7 +38,7 @@ priv struct QueueItem {
 /// One task calls `run`, and all other tasks call `push` or `send`. At the end, call `finish`, wait for
 /// the end of `run`, and then call `close`.
 ///
-/// Records with the same key keep their order if one task sends them.
+/// Records with the same key or the same `partition` keep their order if one task sends them.
 pub struct SendQueue {
     /// Empty while `run` uses it.
     priv producer: std.sync.Channel<Producer>,

@@ -473,6 +473,23 @@ test "open keeps the newer metadata" {
     }
 }
 
+test "a time is also for a partition that is newer than the consumer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Time(5000), [0])
+        defer c.close()
+        c.member.heartbeat_at = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(assigned(2, [0, 2]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+        one.answer(offsets_answer(OFFSET_FETCH, [(2, 0, -1)]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(2, 0, 9)]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(2, 0, 3)]))
+        one.answer(fetched([(0, 0, []), (2, 0, records_from(3, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(2, 3, 1)])
+    }
+}
+
 test "the next try finds the coordinator again, also if there was no time in this one" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = sharing(.Earliest, [0])

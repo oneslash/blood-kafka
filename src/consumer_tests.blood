@@ -1436,6 +1436,16 @@ test "open starts from a time" {
         assert asked.len() == 3
         assert asked[1] == (LIST_OFFSETS, list_of([(0, -1), (1, -1)]))
         assert asked[2] == (LIST_OFFSETS, list_of([(0, 5000), (1, 5000)]))
+
+        // Both requests have the isolation.
+        c.isolation = .ReadUncommitted
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 80), (1, 0, 50)]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 40), (1, 0, 30)]))
+        c.seek_all(.Time(1000))?
+        assert one.requests()? == [
+            (LIST_OFFSETS, list_with([(0, -1), (1, -1)], .ReadUncommitted)),
+            (LIST_OFFSETS, list_with([(0, 1000), (1, 1000)], .ReadUncommitted)),
+        ]
     }
 }
 
@@ -1539,6 +1549,15 @@ test "after an error, seek_all leaves the old positions" {
         assert seek_all_error(mut c, .Earliest) == .Some(.Broker(29))
         assert next_offsets(c) == (NO_OFFSET, NO_OFFSET)
 
+        // Only one partition of the new topic has an error.
+        c.seek("t", 0, 10)?
+        c.seek("t", 1, 20)?
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, NOT_LEADER, -1), (1, 0, 4)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 50), (1, 29, -1)]))
+        assert seek_all_error(mut c, .Latest) == .Some(.Broker(29))
+        assert next_offsets(c) == (NO_OFFSET, NO_OFFSET)
+
         // No broker answers. The limit is 1 second.
         let before = std.sys.Clock.now()
         assert seek_all_error(mut c, .Earliest) is .Some(_)
@@ -1586,5 +1605,62 @@ test "the consumer knows how far it is behind" {
             assert poll_summary(mut c) == .Err(.NoOffset)
             assert c.partitions()[0].end is .None
         }
+    }
+}
+
+test "seek_all is not for partitions that the consumer does not have yet" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (start, second_error) in [(Start.Latest, 0i16), (.Fail, 29)] {
+            let c = consumer(start, .Some("g"))
+            defer c.close()
+            c.positions[1].leader = 1
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, NOT_LEADER, -1), (1, 0, 40)]))
+            // Partition 2 is new.
+            one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, second_error, 30)]))
+            assert seek_all_error(mut c, .Latest) == (if second_error == 0 { Option.None } else { .Some(.Broker(29)) })
+            assert next_offsets(c) == (if second_error == 0 { (30i64, 40i64) } else { (10, 20) })
+            assert c.positions.len() == 2
+            let _ = one.requests()?
+
+            // `commit` and `poll` find it with the next metadata, and it starts at its saved offset.
+            one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+            one.answer(coordinator_is(1))
+            one.answer(offsets_answer(OFFSET_FETCH, [(2, 0, 77)]))
+            one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 0, 0)]))
+            assert commit_error(mut c) is .None
+            assert c.positions[2].offset == 77
+        }
+    }
+}
+
+test "a cancelled task does not wait in seek_all" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Fail, .None)
+        c.cluster.config.timeout_ms = 10_000
+        c.positions[1].leader = 1
+        let one = fake_broker(mut c.cluster, 1) catch { e => { c.close(); fail e } }
+        defer one.close()
+        let errors: Vec<Option<Error>> = []
+        provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+            let before = std.sys.Clock.now()
+            scope {
+                let token = std.tasks.scope_token()
+                scope {
+                    let waiting = fork {
+                        let _ = token.wait_timeout(20_000_000)
+                        token.cancel()
+                    }
+                    // The broker does not answer. The second one is after the cancel.
+                    for _ in 0..2 { errors.push(seek_all_error(mut c, .Latest)) }
+                    waiting.join_ok()
+                }
+            }
+            assert ms_since(before) < 5000
+        }
+        assert errors == [.Some(.Closed), .Some(.Closed)] && next_offsets(c) == (10, 20)
+        c.close()
     }
 }

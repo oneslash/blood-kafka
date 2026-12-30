@@ -29,7 +29,7 @@ pub enum Start {
     /// Only new records.
     Latest,
     /// The first record with this time or a later one, in milliseconds since the Unix epoch. Only new
-    /// records if there is none.
+    /// records if there is none. A negative time is `InvalidInput`.
     Time(i64),
     /// `poll` fails with `NoOffset`. Then use `seek`.
     Fail,
@@ -405,8 +405,8 @@ pub fn Consumer.seek(mut c: Consumer, topic: str, partition: i32, offset: i64) f
 /// Moves all partitions that this consumer reads now, also if the group has saved offsets for them. With
 /// `Start.Time`, you can read old records again. The next `commit` saves the new positions.
 ///
-/// It does not change `ConsumerConfig.start`, and with `share_partitions` it does not move the partitions
-/// of the other consumers.
+/// It does not change `ConsumerConfig.start`. This is still for the partitions that `poll` finds later. With
+/// `share_partitions`, it does not move the partitions of the other consumers.
 ///
 /// It takes at most `connection.timeout_ms`, and only a DNS lookup can take longer. In this time, it
 /// tries again after a temporary problem. After an error, the old positions are still there. Fails with
@@ -423,9 +423,12 @@ pub fn Consumer.seek_all(mut c: Consumer, start: Start)
     c.problem = .None
     c.find_all_offsets(start, deadline_after(c.cluster.config.timeout_ms.to_u64())) catch { e => {
         for p in mut c.positions {
-            // The offset is wrong for a topic that was created again.
             let key = GroupPartition { topic_id: p.topic.id, partition: p.partition }
-            if old.find_index({ o => o.0 == key }) is .Some(i) { p.offset = old[i].1 }
+            p.offset = match old.find_index({ o => o.0 == key }) {
+                .Some(i) => old[i].1,
+                // The topic was created again, so the old offset is wrong, and the new one is not from `c.start`.
+                .None => NO_OFFSET,
+            }
         }
         fail e
     } }
@@ -494,7 +497,7 @@ priv fn Consumer.find_all_offsets(mut c: Consumer, start: Start, until: u64)
         if !is_partition_moving(e.error) || !can_wait(until) { fail e.error }
         std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
         // If no broker answers, the next try uses the old leaders. It needs time too.
-        c.refresh(share(until, 2)) ?? ()
+        c.find_leaders(share(until, 2)) ?? ()
     }
 }
 
@@ -556,6 +559,15 @@ priv fn importance(e: Error) -> u64 { if !can_retry(e) { 2 } else if !is_partiti
 priv fn Consumer.add(mut c: Consumer, move positions: Vec<Position>) {
     for i in 0..positions.len() { c.order.push(c.positions.len() + i) }
     c.positions.append_move(move positions)
+}
+
+/// Gets new metadata, but does not add new partitions. `start` can be from `seek_all`, and is not for them.
+priv fn Consumer.find_leaders(mut c: Consumer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let m = c.load_metadata(until)?
+    c.use_metadata(m)
 }
 
 /// Gets new metadata, and adds the new partitions.
