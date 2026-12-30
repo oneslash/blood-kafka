@@ -38,7 +38,7 @@ priv struct QueueItem {
 /// One task calls `run`, and all other tasks call `push` or `send`. At the end, call `finish`, wait for
 /// the end of `run`, and then call `close`.
 ///
-/// Records with the same key keep their order if one task sends them.
+/// Records with the same key or the same `partition` keep their order if one task sends them.
 pub struct SendQueue {
     /// Empty while `run` uses it.
     priv producer: std.sync.Channel<Producer>,
@@ -296,6 +296,14 @@ priv fn TopicLanes.has_waiting(t: TopicLanes) -> bool {
     !t.new.is_empty() || t.lanes.find_index({ l => !l.waiting.is_empty() }) is .Some(_)
 }
 
+/// If `topic` has all partitions that the new records ask for.
+priv fn TopicLanes.partitions_exist(t: TopicLanes, topic: TopicMetadata) -> bool {
+    for n in 0..t.new.len() {
+        if t.new.get(n) is .Some(w) && !has_partition_of(topic, w.record) { return false }
+    }
+    true
+}
+
 priv fn Sending.has_waiting(s: Sending) -> bool { s.topics.find_index({ t => t.has_waiting() }) is .Some(_) }
 
 /// Starts a round with the new records. If there is nothing to do, it waits for one. Returns false at the
@@ -482,7 +490,8 @@ priv fn Sending.load(
         if !s.topics[t].has_waiting() { continue }
         // `refresh` gets the metadata for a topic with a batch, because it changes the batch too.
         if s.topics[t].lanes.find_index({ l => l.has_batch }) is .Some(_) { continue }
-        if p.topic_index(s.topics[t].name) is .Some(i) && now < p.topics[i].valid_until { continue }
+        if p.topic_index(s.topics[t].name) is .Some(i) && now < p.topics[i].valid_until
+            && s.topics[t].partitions_exist(p.topics[i].metadata) { continue }
         missing.push(t)
         names.push(s.topics[t].name.clone())
     }
@@ -543,7 +552,7 @@ priv fn Sending.select_partitions(
         let l: u64 = 0
         try {
             l = p.partition_of(w.record)?.1.partition.to_u64()
-            if w.record.key is .None && some_work {
+            if w.record.key is .None && w.record.partition is .None && some_work {
                 for _ in 0..s.topics[t].lanes.len() {
                     if l < s.topics[t].lanes.len() && !s.topics[t].lanes[l].has_batch { break }
                     l = p.partition_of(w.record)?.1.partition.to_u64()
@@ -591,7 +600,8 @@ priv fn Sending.start_batch(
         // One large record can be a batch.
         if bytes > 0 && bytes + more > MAX_BATCH_BYTES { break }
         let .Some(w) = s.topics[t].lanes[l].waiting.pop_front() else { break }
-        builder.push_encoded(now_ms, borrowed(w.record.key), borrowed(w.record.value), w.record.headers) catch { e => {
+        let time = w.record.timestamp ?? now_ms
+        builder.push_encoded(time, borrowed(w.record.key), borrowed(w.record.value), w.record.headers) catch { e => {
             s.end(q, move w, .Err(e), failed)
             continue
         } }

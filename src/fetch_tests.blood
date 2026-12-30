@@ -12,7 +12,7 @@ priv fn assert_real_record(f: FetchResponse) fails { Error } {
     assert f.error_code == 0
     assert f.topics.len() == 1 && f.topics[0].partitions.len() == 1
     let p = f.topics[0].partitions[0]
-    assert p.partition == 0 && p.error_code == 0 && p.high_watermark == 1
+    assert p.partition == 0 && p.error_code == 0 && p.high_watermark == 1 && p.last_stable_offset == 1
 
     let set = f.record_set(0, 0)
     let rs = RecordSet.decode(set, 0)?

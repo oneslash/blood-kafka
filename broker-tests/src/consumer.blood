@@ -25,6 +25,8 @@ priv fn test_consumer(mut c: kafka.Connection)
     passed("commit does not save an old offset for a topic that was created again")
     transactions()?
     passed("the consumer skips an aborted transaction, and waits for an open one")
+    start_from_a_time()?
+    passed("the consumer starts from a time, and the offsets are the same as in Java")
     ipv6()?
     passed("the producer and the consumer use IPv6")
 }
@@ -73,6 +75,8 @@ priv fn transactions()
     let committed = read_transactions(.Earliest, .ReadCommitted)?
     defer committed.close()
     for _ in 0..2 { assert committed.poll()?.is_empty() }
+    // The end is before the open transaction.
+    assert committed.partitions()[0].end == .Some(0)
     // The record after the open transaction is new for this consumer too.
     let latest = read_transactions(.Latest, .ReadCommitted)?
     defer latest.close()
@@ -80,6 +84,7 @@ priv fn transactions()
     defer all.close()
     let seen = all.poll()?
     assert text(seen[0].records.record(0).value) == "aborted"
+    assert all.partitions()[0].end is .Some(end) && end > 1
 
     // Kafka aborts the open transaction, because this producer has the same ID.
     java_transaction("committed", 3, "wait $$!")?
@@ -286,6 +291,59 @@ priv fn topic_is_created_again()
     let c = open("again", "again", .Earliest, kafka.FetchLimits {})?
     defer c.close()
     assert read(mut c, 1100)? == numbers(2001, 3100)
+}
+
+priv fn record_at(partition: i32, value: str, timestamp: i64) -> kafka.ProducerRecord {
+    let r = kafka.ProducerRecord.new("times", .None, .Some(value), [])
+    r.partition = .Some(partition)
+    r.timestamp = .Some(timestamp)
+    r
+}
+
+/// The next offset, the end and the lag of partitions 0 and 1.
+priv fn state(c: kafka.Consumer) -> [(Option<i64>, Option<i64>, Option<u64>); 2] {
+    let all: [(Option<i64>, Option<i64>, Option<u64>); 2] = [(.None, .None, .None); 2]
+    for p in c.partitions() { all[p.partition.to_u64()] = (p.offset, p.end, p.lag()) }
+    all
+}
+
+priv fn start_from_a_time()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let hour_ago = std.sys.Clock.wall().ns / 1_000_000 - 3_600_000
+    let p = open_producer()?
+    defer p.close()
+    // Two batches for partition 0. Partition 1 has only an old record.
+    let first = p.send([record_at(0, "1", hour_ago), record_at(0, "2", hour_ago + 1000), record_at(1, "3", hour_ago)])?
+    assert first.len() == 2
+    for r in first { assert r.offset == .Ok(0) && r.records.len() == (if r.partition == 0 { 2 } else { 1 }) }
+    let _ = p.send([record_at(0, "4", hour_ago + 2000)])?
+
+    let java = in_container("${TOOLS}/kafka-get-offsets.sh ${SERVER} --topic times --time ${hour_ago + 500}")?
+    assert java.contains("times:0:1\n")
+    // There is no such record in partition 1, so it starts at the end.
+    let c = open("times", "times", .Time(hour_ago + 500), kafka.FetchLimits {})?
+    defer c.close()
+    assert state(c) == [(.Some(1), .None, .None), (.Some(1), .None, .None)]
+    assert read(mut c, 2)? == ["2", "4"]
+    assert state(c) == [(.Some(3), .Some(3), .Some(0)), (.Some(1), .Some(1), .Some(0))]
+    c.commit()?
+
+    // The group has saved offsets now, and the consumer goes back.
+    c.seek_all(.Time(hour_ago))?
+    assert state(c) == [(.Some(0), .Some(3), .Some(3)), (.Some(0), .Some(1), .Some(1))]
+    assert read(mut c, 4)? == ["1", "2", "3", "4"]
+    c.seek_all(.Time(hour_ago + 1500))?
+    assert read(mut c, 1)? == ["4"]
+    c.seek_all(.Earliest)?
+    c.commit()?
+    let next = open("times", "times", .Fail, kafka.FetchLimits {})?
+    defer next.close()
+    assert read(mut next, 4)?.len() == 4
+    next.seek_all(.Latest)?
+    let _ = p.send([record_at(1, "5", hour_ago)])?
+    assert read(mut next, 1)? == ["5"]
 }
 
 /// The metadata has the IPv6 address of the other broker.

@@ -56,6 +56,9 @@ pub struct FetchPartition {
     pub partition: i32,
     pub error_code: i16,
     pub high_watermark: i64,
+    /// The first offset of the oldest open transaction, or `high_watermark` if there is none. Can be -1 with
+    /// `ReadUncommitted`.
+    pub last_stable_offset: i64,
     /// Position in the frame. `.None` is null.
     priv records: Option<Span>,
     /// Range in `FetchResponse.aborted`.
@@ -119,7 +122,7 @@ priv fn read_fetch_partition(mut r: std.bytes.Reader, mut aborted: Vec<Aborted>)
     let partition = read_i32(mut r)?
     let error_code = read_i16(mut r)?
     let high_watermark = read_i64(mut r)?
-    let _last_stable_offset = read_i64(mut r)?
+    let last_stable_offset = read_i64(mut r)?
     let _log_start_offset = read_i64(mut r)?
     let first_aborted = aborted.len()
     // Null is the same as empty here.
@@ -132,7 +135,7 @@ priv fn read_fetch_partition(mut r: std.bytes.Reader, mut aborted: Vec<Aborted>)
     if read_compact_len(mut r)? is .Some(n) { records = .Some(read_span(mut r, n)?) }
     skip_tags(mut r)?
     let range = Span { from: first_aborted, to: aborted.len() }
-    FetchPartition { partition, error_code, high_watermark, records, aborted: range }
+    FetchPartition { partition, error_code, high_watermark, last_stable_offset, records, aborted: range }
 }
 
 /// Request body, v12 to v18.

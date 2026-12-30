@@ -127,6 +127,11 @@ priv fn fetched(partitions: [(i32, i16, Vec<u8>)]) -> Vec<u8> { fetched_with(par
 
 /// Only the last partition has the aborted transactions.
 priv fn fetched_with(partitions: [(i32, i16, Vec<u8>)], aborted: [Aborted]) -> Vec<u8> {
+    fetched_until(partitions, 0, 0, aborted)
+}
+
+/// All partitions have the same `high_watermark` and `last_stable_offset`.
+priv fn fetched_until(partitions: [(i32, i16, Vec<u8>)], high: i64, stable: i64, aborted: [Aborted]) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
     w.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00") // tags, throttle, error, session
     write_len(mut w, 1)
@@ -136,7 +141,7 @@ priv fn fetched_with(partitions: [(i32, i16, Vec<u8>)], aborted: [Aborted]) -> V
         let (partition, error_code, set) = partitions[n]
         write_i32(mut w, partition)
         write_i16(mut w, error_code)
-        for _ in 0..3 { write_i64(mut w, 0) }
+        for offset in [high, stable, 0] { write_i64(mut w, offset) }
         let in_this = if n + 1 == partitions.len() { aborted } else { aborted[0..0] }
         write_len(mut w, in_this.len())
         for a in in_this {
@@ -1338,6 +1343,11 @@ test "wrong input" {
 
         assert open_error(["localhost:9092"], []) == .Some(.InvalidInput)
         assert open_error([], ["t"]) == .Some(.InvalidInput)
+        let topics: Vec<ConsumerTopic> = [ConsumerTopic { name: "t" }]
+        let before_1970 = ConsumerConfig { hosts: ["unknown.test:9092"], topics: move topics, start: .Time(-1) }
+        assert open_error_with(move before_1970) == .Some(.InvalidInput)
+        for start in [Start.Fail, .Time(-1)] { assert seek_all_error(mut c, start) == .Some(.InvalidInput) }
+        assert next_offsets(c) == (10, 20)
         for host in ["localhost", "localhost:", ":9092", "[]:9092", "localhost:0", "localhost:65536", "localhost:x"] {
             assert open_error([host.clone()], ["t"]) == .Some(.InvalidInput)
         }
@@ -1368,9 +1378,24 @@ priv fn open_error(move hosts: Vec<str>, names: [str]) -> Option<Error>
 {
     let topics: Vec<ConsumerTopic> = []
     for name in names { topics.push(ConsumerTopic { name: name.clone() }) }
+    open_error_with(ConsumerConfig { hosts: move hosts, topics: move topics, start: .Fail })
+}
+
+priv fn open_error_with(move config: ConsumerConfig) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
     try {
-        let c = Consumer.open(ConsumerConfig { hosts: move hosts, topics: move topics, start: .Fail })?
+        let c = Consumer.open(move config)?
         c.close()
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn seek_all_error(mut c: Consumer, start: Start) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        c.seek_all(start)?
         .None
     } catch { e => .Some(e) }
 }
@@ -1391,4 +1416,251 @@ test "the partitions of a topic" {
     assert chosen([ConsumerTopic { name: "t", partitions: [2] }]) == .Err(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
     assert chosen([ConsumerTopic { name: "t", partitions: [0] }, ConsumerTopic { name: "t", partitions: [1] }]) == .Err(.InvalidInput)
     assert chosen([ConsumerTopic { name: "u" }]) == .Err(.Malformed)
+}
+
+test "open starts from a time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Time(5000), .None)
+        defer c.close()
+        c.positions = []
+        c.order = []
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        // Partition 1 has no record with this time, so it starts at its end.
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 80), (1, 0, 50)]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 40), (1, 0, -1)]))
+        c.prepare()?
+        assert next_offsets(c) == (40, 50)
+        let asked = one.requests()?
+        assert asked.len() == 3
+        assert asked[1] == (LIST_OFFSETS, list_of([(0, -1), (1, -1)]))
+        assert asked[2] == (LIST_OFFSETS, list_of([(0, 5000), (1, 5000)]))
+
+        // Both requests have the isolation.
+        c.isolation = .ReadUncommitted
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 80), (1, 0, 50)]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 40), (1, 0, 30)]))
+        c.seek_all(.Time(1000))?
+        assert one.requests()? == [
+            (LIST_OFFSETS, list_with([(0, -1), (1, -1)], .ReadUncommitted)),
+            (LIST_OFFSETS, list_with([(0, 1000), (1, 1000)], .ReadUncommitted)),
+        ]
+    }
+}
+
+test "each of the two answers for a time can have an error" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The answers for partition 0: for the end, and for the time.
+        for (end, at_time) in [((NOT_LEADER, -1i64), (0i16, -1i64)), ((0, 80), (NOT_LEADER, -1))] {
+            let c = consumer(.Time(5000), .None)
+            defer c.close()
+            c.positions = []
+            c.order = []
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, end.0, end.1), (1, 0, 50)]))
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, at_time.0, at_time.1), (1, 0, 7)]))
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 60)]))
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, -1)]))
+            c.prepare()?
+            assert next_offsets(c) == (60, 7)
+        }
+    }
+}
+
+test "poll uses the time for a new partition, and if Kafka does not have the offset any more" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Time(5000), .None)
+        defer c.close()
+        c.positions[1].leader = 1
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, []), (1, 0, [])]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 100), (2, 0, 9)]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, -1), (2, 0, 3)]))
+        one.answer(fetched([(0, 0, []), (1, 0, []), (2, 0, records_from(3, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(2, 3, 1)])
+        assert next_offsets(c) == (100, 20)
+        assert one.requests()?[3] == (LIST_OFFSETS, list_of([(0, 5000), (2, 5000)]))
+    }
+}
+
+test "seek_all moves all partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Fail, .Some("g"))
+        defer c.close()
+        c.positions[0].saved = 10
+        c.positions[1].saved = 20
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        for (start, time, offsets) in [(Start.Earliest, -2i64, (3i64, 4i64)), (.Latest, -1, (30, 40))] {
+            // This problem is about the old position.
+            c.report(.BadCrc, .Some(0))
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, offsets.0)]))
+            two.answer(offsets_answer(LIST_OFFSETS, [(1, 0, offsets.1)]))
+            c.seek_all(start)?
+            assert next_offsets(c) == offsets && c.problem is .None
+            assert one.requests()? == [(LIST_OFFSETS, list_of([(0, time)]))]
+            assert two.requests()? == [(LIST_OFFSETS, list_of([(1, time)]))]
+        }
+
+        // Partition 1 moves to broker 1 while we ask.
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 30)]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 5)]))
+        two.answer(offsets_answer(LIST_OFFSETS, [(1, NOT_LEADER, -1)]))
+        two.answer(offsets_answer(LIST_OFFSETS, [(1, NOT_LEADER, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(1, 0, 40)]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(1, 0, 6)]))
+        c.seek_all(.Time(5000))?
+        assert next_offsets(c) == (5, 6)
+
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(coordinator_is(1))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 0, 0)]))
+        let _ = one.requests()?
+        assert commit_error(mut c) is .None
+        assert one.requests()?[2] == (OFFSET_COMMIT, commit_of([(0, 5), (1, 6)]))
+    }
+}
+
+test "after an error, seek_all leaves the old positions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Earliest, .None)
+        defer c.close()
+        c.positions[1].leader = 1
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // 29 is TOPIC_AUTHORIZATION_FAILED.
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 3), (1, 29, -1)]))
+        assert seek_all_error(mut c, .Earliest) == .Some(.Broker(29))
+        assert next_offsets(c) == (10, 20)
+
+        // The old offsets are wrong for a topic that was created again.
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, NOT_LEADER, -1), (1, 0, 4)]))
+        one.answer(metadata_with(b"fedcba9876543210", [1, 1]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 29, -1), (1, 29, -1)]))
+        assert seek_all_error(mut c, .Earliest) == .Some(.Broker(29))
+        assert next_offsets(c) == (NO_OFFSET, NO_OFFSET)
+
+        // Only one partition of the new topic has an error.
+        c.seek("t", 0, 10)?
+        c.seek("t", 1, 20)?
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, NOT_LEADER, -1), (1, 0, 4)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 50), (1, 29, -1)]))
+        assert seek_all_error(mut c, .Latest) == .Some(.Broker(29))
+        assert next_offsets(c) == (NO_OFFSET, NO_OFFSET)
+
+        // No broker answers. The limit is 1 second.
+        let before = std.sys.Clock.now()
+        assert seek_all_error(mut c, .Earliest) is .Some(_)
+        assert ms_since(before) <= 1000
+    }
+}
+
+test "the consumer knows how far it is behind" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (isolation, end) in [(Isolation.ReadCommitted, 15i64), (.ReadUncommitted, 18)] {
+            let c = consumer(.Fail, .None)
+            defer c.close()
+            c.isolation = isolation
+            c.positions[1].leader = 1
+            c.positions[1].offset = NO_OFFSET
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let before = c.partitions()
+            assert before == [
+                ConsumerPartition { topic: "t", partition: 0, offset: .Some(10), end: .None },
+                ConsumerPartition { topic: "t", partition: 1, offset: .None, end: .None },
+            ]
+            assert before[0].lag() is .None
+
+            c.seek("t", 1, 40)?
+            one.answer(fetched_until([(0, 0, records_from(10, 2)?), (1, 0, [])], 18, 15, []))
+            assert poll_summary(mut c) == .Ok([(0, 10, 2)])
+            let after = c.partitions()
+            assert after[0] == ConsumerPartition { topic: "t", partition: 0, offset: .Some(12), end: .Some(end) }
+            assert after[0].lag() == .Some((end - 12).to_u64())
+            // This position is after the end.
+            assert after[1].end == .Some(end) && after[1].lag() == .Some(0)
+
+            // An answer with an error has no end.
+            let refused = fetched_until([(1, 29, []), (0, 29, [])], -1, -1, [])
+            one.answer(refused)
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(refused)
+            assert poll_summary(mut c) == .Err(.Broker(29))
+            assert c.partitions()[1].end == .Some(end)
+
+            // The topic is created again.
+            one.answer(fetched([(0, UNKNOWN_TOPIC_ID, []), (1, UNKNOWN_TOPIC_ID, [])]))
+            one.answer(metadata_with(b"fedcba9876543210", [1, 1]))
+            assert poll_summary(mut c) == .Err(.NoOffset)
+            assert c.partitions()[0].end is .None
+        }
+    }
+}
+
+test "seek_all is not for partitions that the consumer does not have yet" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (start, second_error) in [(Start.Latest, 0i16), (.Fail, 29)] {
+            let c = consumer(start, .Some("g"))
+            defer c.close()
+            c.positions[1].leader = 1
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, NOT_LEADER, -1), (1, 0, 40)]))
+            // Partition 2 is new.
+            one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, second_error, 30)]))
+            assert seek_all_error(mut c, .Latest) == (if second_error == 0 { Option.None } else { .Some(.Broker(29)) })
+            assert next_offsets(c) == (if second_error == 0 { (30i64, 40i64) } else { (10, 20) })
+            assert c.positions.len() == 2
+            let _ = one.requests()?
+
+            // `commit` and `poll` find it with the next metadata, and it starts at its saved offset.
+            one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+            one.answer(coordinator_is(1))
+            one.answer(offsets_answer(OFFSET_FETCH, [(2, 0, 77)]))
+            one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 0, 0)]))
+            assert commit_error(mut c) is .None
+            assert c.positions[2].offset == 77
+        }
+    }
+}
+
+test "a cancelled task does not wait in seek_all" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Fail, .None)
+        c.cluster.config.timeout_ms = 10_000
+        c.positions[1].leader = 1
+        let one = fake_broker(mut c.cluster, 1) catch { e => { c.close(); fail e } }
+        defer one.close()
+        let errors: Vec<Option<Error>> = []
+        provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+            let before = std.sys.Clock.now()
+            scope {
+                let token = std.tasks.scope_token()
+                scope {
+                    let waiting = fork {
+                        let _ = token.wait_timeout(20_000_000)
+                        token.cancel()
+                    }
+                    // The broker does not answer. The second one is after the cancel.
+                    for _ in 0..2 { errors.push(seek_all_error(mut c, .Latest)) }
+                    waiting.join_ok()
+                }
+            }
+            assert ms_since(before) < 5000
+        }
+        assert errors == [.Some(.Closed), .Some(.Closed)] && next_offsets(c) == (10, 20)
+        c.close()
+    }
 }
