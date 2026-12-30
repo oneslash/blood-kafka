@@ -28,9 +28,13 @@ test "the producer counts each record one time" {
 
         // Kafka refuses one of two batches.
         one.answer(produced(TOPIC_ID, [(1, MESSAGE_TOO_LARGE, -1), (0, 0, 102)]))
+        let _ = one.requests()?
         assert send(mut p, values(["d", "e", "f"])) is .Ok(_)
         let after = p.stats()
-        assert after.records + after.failed_records == 6 && after.failed_records > 0 && after.batches == 3 && after.retries == 2
+        for (partition, set) in sets_in(one.requests()?[0], -1, TOPIC_ID)? { if partition == 0 { bytes += set.len() } }
+        assert after.batches == 3 && after.retries == 2 && after.bytes == bytes
+        // The partitions take turns.
+        assert (after.records, after.failed_records) == (4, 2)
 
         // Nothing is sent. The partition does not exist.
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
@@ -86,19 +90,19 @@ test "the queue counts records with and without a batch" {
         p.stats.failed_records = 7
         let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1_000_000 })?
         defer q.close()
-        assert q.stats() == SendQueueStats { used_bytes: 0, producer: ProducerStats { records: 5, failed_records: 7 } }
+        assert q.stats() == SendQueueStats { used_bytes: 0, max_bytes: 1_000_000, producer: ProducerStats { records: 5, failed_records: 7 } }
         q.push(ProducerRecord.new("x", .None, .Some("wrong"), []))?
         push_all(q, values(["a", "b"]))?
         // The values, and one byte for the empty headers of each record.
         assert q.stats().used_bytes == 3 * RECORD_BYTES + 7 + 3
-        // The numbers have the results of a batch before a task gets them.
+        // The numbers have a result before a task gets it.
         q.finish()
         let seen: Vec<(u64, u64)> = []
         q.run { move _, _ => {
             let now = q.stats().producer
             seen.push((now.records, now.failed_records))
         } }
-        assert seen.len() == 2 && seen[1] == (6, 9)
+        assert seen == [(5, 8), (6, 9)]
         let s = q.stats()
         assert s.used_bytes == 0
         assert s.producer.records == 6 && s.producer.failed_records == 9 && s.producer.batches == 1
@@ -106,7 +110,7 @@ test "the queue counts records with and without a batch" {
     }
 }
 
-test "the next round knows the records without a batch" {
+test "each round knows the records without a batch" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = producer([1, 1])
         let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
@@ -121,26 +125,34 @@ test "the next round knows the records without a batch" {
             seen.push(q.stats().producer.failed_records)
             if seen.len() == 1 { q.push(move record) ?? () } else { q.finish() }
         } }
-        assert seen == [0, 1] && q.stats().producer.failed_records == 2
+        assert seen == [1, 2] && q.stats().producer.failed_records == 2
     }
 }
 
 test "the queue counts the records that it drops at its end" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = producer([1, 1])
+        // The first try does not end in this test.
+        p.cluster.config.timeout_ms = 60_000
         let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
         defer one.close()
         let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         push_all(q, values(["a", "b", "c"]))?
-        let ended = false
+        let seen: std.sync.Mutex<Vec<(u64, u64)>> = std.sync.Mutex.new([])
         provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
-            try {
-                with_timeout(std.time.millis(20)) { q.run { move _, _ => {} } }
-            } catch { std.tasks.Timeout { .. } => ended = true }
+            scope {
+                let running = fork { q.run { move _, _ => {
+                    let now = q.stats().producer
+                    seen.with { mut all => all.push((now.failed_records, now.network.requests)) }
+                } } }
+                // The broker has a request, and does not answer.
+                while (std.sys.Net.readable(one.fd) ?? 1u64) == 0 { let _ = std.tasks.scope_token().wait_timeout(1_000_000) }
+                running.cancel()
+            }
         }
-        assert ended && q.stats().producer.failed_records == 3
-        assert q.stats().producer.network.requests == 1
+        assert seen.into_inner() == [(1, 1), (2, 1), (3, 1)]
+        assert q.stats().used_bytes == 0 && q.stats().producer.failed_records == 3
     }
 }
 
@@ -206,5 +218,30 @@ test "the consumer counts problems with the group" {
         one.answer(fetched([(1, 0, records_from(31, 1)?)]))
         assert poll_summary(mut c) == .Ok([(1, 31, 1)])
         assert c.stats().problems == 2
+    }
+}
+
+test "the consumer counts the bytes of each batch one time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let first = records_from(10, 2)?
+        let second = records_from(12, 2)?
+        for cut in [true, false] {
+            let c = consumer(.Fail, .None)
+            defer c.close()
+            c.positions[1].leader = 1
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let both = first.clone()
+            // Kafka cuts the second batch, or there is no space for it.
+            let part = if cut { second.len() - 1 } else { second.len() }
+            for i in 0..part { both.push(second[i]) }
+            if !cut { c.max_records_bytes = 3 * std.mem.size_of<RecordPos>() }
+            one.answer(fetched([(0, 0, move both), (1, 0, [])]))
+            assert poll_summary(mut c) == .Ok([(0, 10, 2)])
+            assert c.stats().bytes == first.len()
+            one.answer(fetched([(0, 0, second.clone()), (1, 0, [])]))
+            assert poll_summary(mut c) == .Ok([(0, 12, 2)])
+            assert c.stats().bytes == first.len() + second.len()
+        }
     }
 }

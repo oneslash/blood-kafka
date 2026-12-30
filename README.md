@@ -339,7 +339,7 @@ pub fn main()
 ## Monitoring
 
 `producer.stats()`, `queue.stats()` and `consumer.stats()` return counters. They start at 0 with `open` and only
-grow, so you can give them to your monitoring from time to time. They do not ask Kafka.
+grow, except `used_bytes`, so you can give them to your monitoring from time to time. They do not ask Kafka.
 
 ```blood
 let s = producer.stats()

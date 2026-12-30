@@ -117,9 +117,13 @@ pub fn SendQueue.flush(q: SendQueue) fails { Error } { let _ = q.ask(.None)? }
 
 /// What the queue and its producer did. Each task can call it at any time. The numbers of the producer can be a
 /// moment old, but after a `flush`, they have the results of all records before it.
+///
+/// They do not have the records that the queue did not take, for example after `finish`, or if a task did not wait
+/// until there was free space. Then `push` or `send` fails with `Closed`.
 pub fn SendQueue.stats(q: SendQueue) -> SendQueueStats {
     SendQueueStats {
         used_bytes: q.max_bytes - q.free.available_permits(),
+        max_bytes: q.max_bytes,
         producer: q.stats.with { mut all => all.clone() },
     }
 }
@@ -301,7 +305,7 @@ pub fn SendQueue.run(q: SendQueue, failed: |move ProducerRecord, Error| -> () fr
         p.refresh(mut s.batches, share(until, 2)) ?? ()
         s.end_batches(q, mut p, failed)
     }
-    let stats = p.stats()
+    q.set_stats(p.stats(), s.dropped)
     p.close()
 
     // Only a cancelled task still has records here.
@@ -309,7 +313,6 @@ pub fn SendQueue.run(q: SendQueue, failed: |move ProducerRecord, Error| -> () fr
     while q.items.try_recv() is .Ok(item) { s.add(move item, 0) }
     while s.records.try_pop() is .Some(all) { for w in move all { s.drop(q, move w, .Closed, failed) } }
     for t in 0..s.topics.len() { s.end_topic(q, t, .Closed, failed) }
-    q.set_stats(move stats, s.dropped)
     s.answer_flushes()
     let Sending {
         next: _, topics: _, batches: _, records: _, replies, free_replies: _, flushes, push_error: _, progress: _,
@@ -419,6 +422,8 @@ priv fn Sending.drop(
     failed: |move ProducerRecord, Error| -> () from { failed },
 ) {
     s.dropped += 1
+    // Before the task gets its result. The next `set_stats` has this record too.
+    q.stats.with { mut all => all.failed_records += 1 }
     s.end(q, move w, .Err(e), failed)
 }
 

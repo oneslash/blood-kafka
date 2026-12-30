@@ -952,7 +952,7 @@ priv fn Consumer.use_response(mut c: Consumer, f: FetchResponse, mut records: Ve
             if rs.len() > 0 {
                 c.positions[i].used = true
                 c.stats.records += rs.len()
-                c.stats.bytes += set.len()
+                c.stats.bytes += rs.bytes
                 let topic = c.positions[i].topic.name.clone()
                 records.push(PartitionRecords { topic, partition: p.partition, records: move rs })
             }
