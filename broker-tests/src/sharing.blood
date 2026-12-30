@@ -149,12 +149,15 @@ priv fn one_freezes(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Ve
     let _ = take_all(mut a, mut copies)?
     for n in copies[first..] { assert n == 1 }
 
-    let refused: Option<kafka.Error> = try {
-        b.commit()?
-        .None
-    } catch { e => .Some(e) }
-    assert refused == .Some(.Broker(UNKNOWN_MEMBER_ID))
-    // It joins again.
+    // The second `commit` must not say that the position is saved.
+    for _ in 0..2 {
+        let refused: Option<kafka.Error> = try {
+            b.commit()?
+            .None
+        } catch { e => .Some(e) }
+        assert refused == .Some(.Broker(UNKNOWN_MEMBER_ID))
+    }
+    // The next `poll` joins again.
     until_both_work(mut p, mut a, mut b, mut copies)?
     for n in copies { assert n == 1 }
 }

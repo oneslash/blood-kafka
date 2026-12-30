@@ -95,6 +95,8 @@ priv fn consumer(start: Start, move group: Option<str>) -> Consumer {
         member: Member { id: "" },
         first_partitions: [],
         group_fails_at: NO_LIMIT,
+        group_try_at: 0,
+        removed: .None,
         limits: FetchLimits {},
         max_records_bytes: DEFAULT_MAX_BYTES,
         isolation: .ReadCommitted,

@@ -148,10 +148,11 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
   records again.
 - Kafka removes a consumer that is silent for some time, by default 45 seconds. `poll` and `commit` tell
   Kafka that the consumer works. If you need longer for the records of one `poll`, call
-  `consumer.keep_alive()?` during this work, for example after each record.
-- If `commit` or `keep_alive` fails with `Broker(25)`, `Broker(69)` or `Broker(110)`, Kafka removed the
-  consumer from the group. Other consumers get the records since the last `commit` again. Call `poll` to
-  join the group again.
+  `consumer.keep_alive()?` during this work, for example after each record. But if Kafka wants to move
+  partitions, it waits only 5 minutes for the next `poll`, and then it removes the consumer.
+- If `commit` or `keep_alive` fails with `Broker(25)`, `Broker(69)` or `Broker(110)`, the consumer lost
+  its place in the group. Other consumers get the records since the last `commit` again. Both functions
+  fail until you call `poll`, which joins the group again.
 - `close` leaves the group, and the other consumers get the partitions soon. After a crash, this takes
   as long as Kafka waits for a silent consumer.
 - Consumers with and without `share_partitions` cannot use the same group at the same time. Java
