@@ -29,6 +29,8 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS: 4
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # Some checks write records with a fixed time. By default, Kafka deletes records older than 7 days.
+      KAFKA_LOG_RETENTION_MS: -1
       # Kafka 4: a consumer that shares partitions sends a heartbeat every second, and Kafka removes it
       # after 8 seconds without one. The defaults are 5 and 45.
       KAFKA_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS: 1000
