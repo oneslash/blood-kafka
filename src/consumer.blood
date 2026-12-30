@@ -10,6 +10,11 @@ priv const OFFSET_NOT_AVAILABLE: i16 = 78
 /// Kafka increased the epoch of the member. A heartbeat gets the new one.
 priv const STALE_MEMBER_EPOCH: i16 = 113
 
+/// An open transaction has a newer offset for this partition of the group.
+priv const UNSTABLE_OFFSET_COMMIT: i16 = 88
+/// The group changed. In a transaction, Kafka also uses it instead of `STALE_MEMBER_EPOCH`.
+priv const ILLEGAL_GENERATION: i16 = 22
+
 /// Two times that have a special meaning for Kafka.
 priv const FIRST_OFFSET: i64 = -2
 priv const NEXT_OFFSET: i64 = -1
@@ -61,6 +66,8 @@ pub struct ConsumerConfig {
     /// The most memory for the decompressed records of one `PartitionRecords`. If one batch needs more,
     /// `poll` fails with `TooLarge`. One `poll` can return each partition two times.
     pub max_records_bytes: u64 = DEFAULT_MAX_BYTES,
+    /// With `ReadCommitted`, the consumer also waits for the saved offsets of the group that are in an open
+    /// transaction. If this takes too long, `open` or `poll` fails with `Broker(88)`.
     pub isolation: Isolation = .ReadCommitted,
     pub connection: Config = Config {},
 }
@@ -121,6 +128,8 @@ priv struct Position {
     /// The offset that Kafka has for the group. `NO_OFFSET` if there is none, or if `commit` must
     /// save it again.
     saved: i64,
+    /// `seek_to_last_commit` goes back to this offset. It is from the last commit, or from a later `seek`.
+    back: i64 = NO_OFFSET,
     /// The end of the partition in the last answer, or `NO_OFFSET`.
     end: i64 = NO_OFFSET,
 }
@@ -152,6 +161,8 @@ pub linear struct Consumer {
     priv group_try_at: u64,
     /// `commit` or `keep_alive` found that Kafka removed this consumer. They fail with this until the next `poll`.
     priv removed: Option<Error>,
+    /// Another consumer got a partition after `poll` moved its position, and before the next commit.
+    priv lost_progress: bool = false,
     priv limits: FetchLimits,
     priv max_records_bytes: u64,
     priv isolation: Isolation,
@@ -256,7 +267,7 @@ fn Consumer.close_until(move c: Consumer, until: u64)
     }
     let Consumer {
         save_all_at: _, max_records_bytes: _, isolation: _, share: _, member: _, first_partitions: _, group_fails_at: _,
-        group_try_at: _, removed: _,
+        group_try_at: _, removed: _, lost_progress: _,
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
         retry: _, valid_until: _,
     } = move c
@@ -351,10 +362,7 @@ pub fn Consumer.commit(mut c: Consumer)
 {
     let .Some(group) = c.group.clone() else { fail .InvalidInput }
     if c.removed is .Some(e) { fail e }
-    if std.sys.Clock.now() >= c.save_all_at {
-        for p in mut c.positions { p.saved = NO_OFFSET }
-        c.save_all_at = deadline_after(SAVE_ALL_MS)
-    }
+    c.save_all_sometimes()
     let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
     while true {
         // A coordinator that does not answer leaves time to find the new one.
@@ -367,6 +375,83 @@ pub fn Consumer.commit(mut c: Consumer)
         let .Err(e) = done else { return }
         c.prepare_next_try(e, until)?
     }
+}
+
+/// Kafka deletes old offsets, so save them again from time to time.
+priv fn Consumer.save_all_sometimes(mut c: Consumer) needs { std.sys.Clock } {
+    if std.sys.Clock.now() < c.save_all_at { return }
+    for p in mut c.positions { p.saved = NO_OFFSET }
+    c.save_all_at = deadline_after(SAVE_ALL_MS)
+}
+
+/// The group, if this consumer can be in a transaction. Without `ReadCommitted`, it could start at an offset
+/// that is older than the one in an open transaction.
+fn Consumer.group_for_transaction(c: Consumer) -> Option<str> {
+    if c.isolation == .ReadCommitted { c.group.clone() } else { .None }
+}
+
+/// The offsets that a transaction must save.
+fn Consumer.offsets_for_transaction(mut c: Consumer, until: u64) -> Vec<PartitionOffset>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if c.removed is .Some(e) { fail e }
+    c.save_all_sometimes()
+    if !c.not_saved().is_empty() {
+        while true {
+            // For a topic that was created again, see `commit_once`.
+            let done: Result<(), Error> = try { .Ok(c.refresh(end_of_try(until))?) } catch { e => .Err(e) }
+            let .Err(e) = done else { break }
+            c.prepare_next_try(e, until)?
+        }
+    }
+    // The transaction can have results of records that another consumer reads again.
+    if c.lost_progress { fail .Broker(ILLEGAL_GENERATION) }
+    c.not_saved()
+}
+
+/// Saves these offsets if the transaction commits.
+fn Consumer.commit_in_transaction(mut c: Consumer, id: str, current: Sequence, offsets: [PartitionOffset], until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let group = c.group.clone() ?? ""
+    while true {
+        let try_until = end_of_try(until)
+        let done: Result<(), Error> = try {
+            // Only `poll` joins the group.
+            if c.member.epoch > JOIN { c.heartbeat(try_until)? }
+            let i = c.coordinator_peer(group, try_until)?
+            let member = c.member_of_group()
+            let results = c.cluster.peers[i].conn.transaction_offset_commit(id, current, group, member, offsets)?
+            if results.len() != offsets.len() { fail Error.Malformed }
+            for r in results { if r.error_code != 0 { fail Error.Broker(r.error_code) } }
+            .Ok(())
+        } catch { e => .Err(e) }
+        let .Err(e) = done else { return }
+        c.prepare_next_try(if c.share && e == .Broker(ILLEGAL_GENERATION) { .Broker(STALE_MEMBER_EPOCH) } else { e }, until)?
+    }
+}
+
+/// The transaction with these offsets is in Kafka.
+fn Consumer.use_committed(mut c: Consumer, offsets: [PartitionOffset]) {
+    for o in offsets {
+        let .Some(i) = c.positions.find_index { p => p.partition == o.partition && p.topic == o.topic } else { continue }
+        c.positions[i].saved = o.offset
+        c.positions[i].back = o.offset
+    }
+}
+
+/// Moves all partitions back to the last `commit` or `Producer.commit_with_offsets`, so that `poll` returns
+/// the records after it again. Use it after `Producer.abort`, or if your work with some records failed.
+///
+/// If there was no commit yet, it goes back to the offset where this consumer started. After a `seek` or
+/// `seek_all`, it goes back to this new position. It does not ask Kafka.
+pub fn Consumer.seek_to_last_commit(mut c: Consumer) {
+    for p in mut c.positions { p.offset = p.back }
+    c.lost_progress = false
+    // It can be about the old position. If not, `poll` finds it again.
+    c.problem = .None
 }
 
 /// With `share_partitions`, tells Kafka that this consumer still works. Call it if you need long for the
@@ -398,6 +483,7 @@ pub fn Consumer.seek(mut c: Consumer, topic: str, partition: i32, offset: i64) f
     if offset < 0 { fail .InvalidInput }
     let .Some(i) = position_of(c.positions, topic, partition) else { fail .InvalidInput }
     c.positions[i].offset = offset
+    c.positions[i].back = offset
     // It can be about the old position. If not, `poll` finds it again.
     c.problem = .None
 }
@@ -416,8 +502,8 @@ pub fn Consumer.seek_all(mut c: Consumer, start: Start)
     fails { Error }
 {
     if start == .Fail || (start is .Time(ms) && ms < 0) { fail .InvalidInput }
-    let old: Vec<(GroupPartition, i64)> = []
-    for p in c.positions { old.push((key_of(p), p.offset)) }
+    let old: Vec<(GroupPartition, i64, i64)> = []
+    for p in c.positions { old.push((key_of(p), p.offset, p.back)) }
     for p in mut c.positions { p.offset = NO_OFFSET }
     // It can be about an old position. If not, `poll` finds it again.
     c.problem = .None
@@ -427,11 +513,13 @@ pub fn Consumer.seek_all(mut c: Consumer, start: Start)
     c.find_all_offsets(start, until) catch { e => {
         for p in mut c.positions {
             let key = GroupPartition { topic_id: p.topic.id, partition: p.partition }
-            p.offset = match old.find_index({ o => o.0 == key }) {
-                .Some(i) => old[i].1,
-                // The topic was created again, so the old offset is wrong, and the new one is not from `c.start`.
-                .None => NO_OFFSET,
+            // If the topic was created again, the old offset is wrong, and the new one is not from `c.start`.
+            let (offset, back) = match old.find_index({ o => o.0 == key }) {
+                .Some(i) => (old[i].1, old[i].2),
+                .None => (NO_OFFSET, NO_OFFSET),
             }
+            p.offset = offset
+            p.back = back
         }
         fail e
     } }
@@ -560,7 +648,10 @@ fn Consumer.report(mut c: Consumer, error: Error, position: Option<u64>) {
 priv fn importance(e: Error) -> u64 { if !can_retry(e) { 2 } else if !is_partition_moving(e) { 1 } else { 0 } }
 
 priv fn Consumer.add(mut c: Consumer, move positions: Vec<Position>) {
-    for i in 0..positions.len() { c.order.push(c.positions.len() + i) }
+    for i in 0..positions.len() {
+        c.order.push(c.positions.len() + i)
+        positions[i].back = positions[i].offset
+    }
     c.positions.append_move(move positions)
 }
 
@@ -640,6 +731,7 @@ priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) {
                 c.positions[i].topic.id = t.topic.id
                 c.positions[i].offset = NO_OFFSET
                 c.positions[i].saved = NO_OFFSET
+                c.positions[i].back = NO_OFFSET
                 c.positions[i].end = NO_OFFSET
             }
             c.positions[i].leader = leader_of(t, c.positions[i].partition)?
@@ -706,6 +798,7 @@ priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64, until:
             c.report(.Malformed, .Some(r.position))
         } else {
             c.positions[r.position].offset = r.offset
+            c.positions[r.position].back = r.offset
         }
     }
 }
@@ -845,7 +938,7 @@ priv fn Consumer.load_saved_offsets(mut c: Consumer, mut positions: Vec<Position
     }
     let i = c.coordinator_peer(group, until)?
     let member = c.member_of_group()
-    let results = c.cluster.peers[i].conn.offset_fetch(group, member, wanted)?
+    let results = c.cluster.peers[i].conn.offset_fetch(group, member, wanted, c.isolation == .ReadCommitted)?
     for r in checked(positions, wanted, move results)? {
         if r.error_code != 0 { fail .Broker(r.error_code) }
         if r.offset < 0 { continue }
@@ -871,6 +964,7 @@ priv fn Consumer.commit_once(mut c: Consumer, group: str, until: u64)
     for r in checked(c.positions, wanted, move results)? {
         if r.error_code == 0 {
             c.positions[r.position].saved = c.positions[r.position].offset
+            c.positions[r.position].back = c.positions[r.position].offset
         } else {
             error = .Some(.Broker(r.error_code))
         }
@@ -916,7 +1010,11 @@ priv fn Consumer.prepare_next_try(mut c: Consumer, e: Error, until: u64)
 
 /// The next request finds the coordinator again, or gets the new epoch first.
 priv fn Consumer.forget_group_state(mut c: Consumer, e: Error) {
-    if e == .Broker(STALE_MEMBER_EPOCH) { c.member.heartbeat_at = 0 } else { c.coordinator = .None }
+    match e {
+        .Broker(STALE_MEMBER_EPOCH) => c.member.heartbeat_at = 0,
+        .Broker(UNSTABLE_OFFSET_COMMIT) => {}
+        _ => c.coordinator = .None,
+    }
 }
 
 /// A broker needs some time to create the partitions of a new topic, or to become the leader.
@@ -929,11 +1027,13 @@ priv fn is_partition_moving(e: Error) -> bool {
     }
 }
 
-/// Kafka needs some seconds for the first group of a cluster, or if the coordinator stops.
+/// Kafka needs some seconds for the first group of a cluster, or if the coordinator stops. An open
+/// transaction with offsets of the group ends soon too.
 priv fn is_group_moving(e: Error) -> bool {
     match e {
-        .Broker(code) => code == COORDINATOR_LOAD_IN_PROGRESS || code == COORDINATOR_NOT_AVAILABLE
-            || code == NOT_COORDINATOR || code == STALE_MEMBER_EPOCH,
+        .Broker(COORDINATOR_LOAD_IN_PROGRESS | COORDINATOR_NOT_AVAILABLE | NOT_COORDINATOR) => true,
+        .Broker(STALE_MEMBER_EPOCH | UNSTABLE_OFFSET_COMMIT | REQUEST_TIMED_OUT) => true,
+        .Broker(_) => false,
         _ => can_retry(e),
     }
 }
@@ -1083,6 +1183,7 @@ priv fn Consumer.drop_old_topics(mut c: Consumer, m: Metadata) {
 /// Removes the positions of the partitions that the member does not own any more.
 priv fn Consumer.drop_positions(mut c: Consumer) {
     let owned = c.member.owned.clone()
+    for p in c.positions { if !owned.contains(key_of(p)) && p.offset != p.back { c.lost_progress = true } }
     c.positions.retain { p => owned.contains(key_of(p)) }
     c.order = []
     for i in 0..c.positions.len() { c.order.push(i) }

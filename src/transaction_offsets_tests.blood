@@ -1,0 +1,451 @@
+/// `Producer.commit_with_offsets`. The producer and the consumer have their own simulated brokers. Broker 1 is
+/// the coordinator of both, and leads all partitions.
+namespace kafka
+
+priv const GROUP_AUTHORIZATION_FAILED: i16 = 30
+
+/// Starts at offset 10 and 20, which are saved.
+priv fn source() -> Consumer {
+    let c = consumer(.Fail, .Some("g"))
+    c.positions[1].leader = 1
+    for p in mut c.positions {
+        p.saved = p.offset
+        p.back = p.offset
+    }
+    c.coordinator = .Some(address_of(1))
+    c
+}
+
+/// The producer has its coordinator.
+priv fn sink() -> Producer {
+    let p = transactional()
+    p.transaction.coordinator = .Some(address_of(1))
+    p
+}
+
+priv fn adds_group(epoch: i16) -> (i16, Vec<u8>) {
+    let w = std.bytes.Bytes.new()
+    write_add_offsets(mut w, "tx", Sequence { producer_id: 7000, epoch, number: 0 }, "g")
+    (ADD_OFFSETS_TO_TXN, w.into_vec())
+}
+
+priv fn saves(epoch: i16, member: Option<Member>, partitions: [(i32, i64)]) -> (i16, Vec<u8>) {
+    let w = std.bytes.Bytes.new()
+    let current = Sequence { producer_id: 7000, epoch, number: 0 }
+    write_transaction_offset_commit(mut w, "tx", current, "g", member, offsets_of(partitions))
+    (TXN_OFFSET_COMMIT, w.into_vec())
+}
+
+priv fn commit_both(mut p: Producer, mut c: Consumer) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        p.commit_with_offsets(mut c)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+/// The saved offset, and the offset of the last commit, of each partition.
+priv fn saved_offsets(c: Consumer) -> Vec<(i64, i64)> {
+    let all: Vec<(i64, i64)> = []
+    for p in c.positions { all.push((p.saved, p.back)) }
+    all
+}
+
+test "the requests for offsets in a transaction" {
+    let at = Sequence { producer_id: 7000, epoch: 3, number: 9 }
+    let w = std.bytes.Bytes.new()
+    write_add_offsets(mut w, "tx", at, "g")
+    assert w.view_of() == b"\x03tx\x00\x00\x00\x00\x00\x00\x1b\x58\x00\x03\x02g\x00"
+
+    let start = b"\x03tx\x02g\x00\x00\x00\x00\x00\x00\x1b\x58\x00\x03"
+    let end = b"\x00\x02\x02t\x02\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x05\xff\xff\xff\xff\x00\x00\x00\x00"
+    for (m, middle) in [
+        (Option<Member>.None, b"\xff\xff\xff\xff\x01".to_vec()), (.Some(member(4, [], [])), b"\x00\x00\x00\x04\x09member-a".to_vec()),
+    ] {
+        let expected = std.bytes.Bytes.new()
+        expected.push_bytes(start)
+        expected.push_bytes(middle)
+        expected.push_bytes(end)
+        let got = std.bytes.Bytes.new()
+        write_transaction_offset_commit(mut got, "tx", at, "g", m, offsets_of([(1, 5)]))
+        assert got.view_of() == expected.view_of()
+    }
+
+    for (stable, byte) in [(true, 1u8), (false, 0u8)] {
+        let f = std.bytes.Bytes.new()
+        write_offset_fetch(mut f, "g", .None, offsets_of([(0, 0)]), stable)
+        let body = f.view_of()
+        assert body[body.len() - 2..] == [byte, 0]
+    }
+}
+
+test "commit_with_offsets saves the position in the transaction" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = sink()
+        defer p.close()
+        let to = fake_broker(mut p.cluster, 1)?
+        defer to.close()
+        let c = source()
+        defer c.close()
+        c.coordinator = .None
+        let from = fake_broker(mut c.cluster, 1)?
+        defer from.close()
+        // Nothing is new.
+        assert commit_both(mut p, mut c) is .None
+        assert to.requests()?.is_empty() && from.requests()?.is_empty()
+
+        c.positions[0].offset = 15
+        to.answer(added([(0, 0)]))
+        to.answer(stored([(0, 0, 100)]))
+        assert send(mut p, values(["a"])) is .Ok(_)
+        to.answer(ended_with(0))
+        to.answer(ended_with(0))
+        from.answer(metadata_with(TOPIC_ID, [1, 1]))
+        from.answer(coordinator_is(1))
+        from.answer(added([(0, 0)]))
+        assert commit_both(mut p, mut c) is .None
+        let asked = to.requests()?
+        assert asked.len() == 4 && asked[2] == adds_group(0) && asked[3] == ends(0, true)
+        let asked_from = from.requests()?
+        assert asked_from.len() == 3 && asked_from[0] == metadata_request() && asked_from[1].0 == FIND_COORDINATOR
+        assert asked_from[2] == saves(0, .None, [(0, 15)])
+        assert saved_offsets(c) == [(15, 15), (20, 20)]
+        assert commit_both(mut p, mut c) is .None && commit_error(mut c) is .None
+        assert to.requests()?.is_empty() && from.requests()?.is_empty()
+
+        // Without records, but it is time to save all offsets again.
+        c.save_all_at = 0
+        to.answer(ended_with(0))
+        to.answer(ended_with(0))
+        from.answer(metadata_with(TOPIC_ID, [1, 1]))
+        from.answer(added([(0, 0), (1, 0)]))
+        assert commit_both(mut p, mut c) is .None
+        assert to.requests()? == [adds_group(0), ends(0, true)]
+        assert from.requests()?[1] == saves(0, .None, [(0, 15), (1, 20)])
+    }
+}
+
+test "after an error, abort and seek_to_last_commit go back to the same records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The error is from the coordinator of the group, or from the one of the transaction.
+        for in_group in [true, false] {
+            let p = sink()
+            defer p.close()
+            let to = fake_broker(mut p.cluster, 1)?
+            defer to.close()
+            let c = source()
+            defer c.close()
+            let from = fake_broker(mut c.cluster, 1)?
+            defer from.close()
+            c.positions[0].offset = 15
+            c.positions[1].offset = 25
+            from.answer(metadata_with(TOPIC_ID, [1, 1]))
+            to.answer(ended_with(if in_group { 0 } else { GROUP_AUTHORIZATION_FAILED }))
+            if in_group { from.answer(added([(0, 0), (1, GROUP_AUTHORIZATION_FAILED)])) }
+            let e = Option.Some(Error.Broker(GROUP_AUTHORIZATION_FAILED))
+            assert commit_both(mut p, mut c) == e
+            // Kafka gets no commit.
+            assert commit_both(mut p, mut c) == e && commit_of_producer(mut p) == e && send_error(mut p, ["a"]) == e
+            assert to.requests()? == [adds_group(0)]
+            assert saved_offsets(c) == [(10, 10), (20, 20)]
+
+            // Without the group, Kafka has no transaction.
+            to.answer(ended_with(if in_group { 0 } else { INVALID_TXN_STATE }))
+            to.answer(epoch_is(1))
+            assert abort_of_producer(mut p) is .None
+            c.seek_to_last_commit()
+            assert next_offsets(c) == (10, 20)
+            let _ = to.requests()?
+            let _ = from.requests()?
+
+            c.positions[0].offset = 15
+            from.answer(metadata_with(TOPIC_ID, [1, 1]))
+            to.answer(ended_with(0))
+            from.answer(added([(0, 0)]))
+            to.answer(ended_with(0))
+            assert commit_both(mut p, mut c) is .None
+            assert to.requests()? == [adds_group(1), ends(1, true)]
+            assert from.requests()?[1] == saves(1, .None, [(0, 15)])
+        }
+    }
+}
+
+test "abort fails if Kafka does not have the offsets that it had" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = sink()
+        defer p.close()
+        let to = fake_broker(mut p.cluster, 1)?
+        defer to.close()
+        p.transaction.open = true
+        p.transaction.offsets = offsets_of([(0, 15)])
+        to.answer(ended_with(INVALID_TXN_STATE))
+        assert abort_of_producer(mut p) == .Some(.Broker(INVALID_TXN_STATE))
+    }
+}
+
+test "the coordinator of the group moves" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = sink()
+        defer p.close()
+        let to = fake_broker(mut p.cluster, 1)?
+        defer to.close()
+        let c = source()
+        defer c.close()
+        let from = fake_broker(mut c.cluster, 1)?
+        defer from.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        c.positions[0].offset = 15
+        from.answer(metadata_with(TOPIC_ID, [1, 1]))
+        from.answer(added([(0, NOT_COORDINATOR)]))
+        from.answer(coordinator_is(2))
+        two.answer(added([(0, REQUEST_TIMED_OUT)]))
+        from.answer(coordinator_is(2))
+        two.answer(added([(0, 0)]))
+        for _ in 0..2 { to.answer(ended_with(0)) }
+        assert commit_both(mut p, mut c) is .None
+        assert two.requests()? == [saves(0, .None, [(0, 15)]), saves(0, .None, [(0, 15)])]
+
+        // An answer for another number of partitions has no sense.
+        c.positions[0].offset = 16
+        from.answer(metadata_with(TOPIC_ID, [1, 1]))
+        two.answer(added([]))
+        to.answer(ended_with(0))
+        assert commit_both(mut p, mut c) == .Some(.Malformed)
+    }
+}
+
+test "after an unknown result, the same offsets are saved" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = sink()
+        defer p.close()
+        let to = fake_broker(mut p.cluster, 1)?
+        defer to.close()
+        let c = source()
+        defer c.close()
+        let from = fake_broker(mut c.cluster, 1)?
+        defer from.close()
+        c.positions[0].offset = 15
+        from.answer(metadata_with(TOPIC_ID, [1, 1]))
+        to.answer(ended_with(0))
+        from.answer(added([(0, 0)]))
+        to.answer(ended_with(UNKNOWN_SERVER_ERROR))
+        assert commit_both(mut p, mut c) == .Some(.Broker(UNKNOWN_SERVER_ERROR))
+        assert saved_offsets(c) == [(10, 10), (20, 20)]
+        // Without the consumer, it would not know that the offsets are saved.
+        assert commit_of_producer(mut p) == .Some(.InvalidInput)
+        let _ = to.requests()?
+        let _ = from.requests()?
+
+        // This position is newer than the one in the transaction.
+        c.positions[0].offset = 17
+        to.answer(ended_with(0))
+        assert commit_both(mut p, mut c) is .None
+        assert to.requests()? == [ends(0, true)] && from.requests()?.is_empty()
+        assert saved_offsets(c) == [(15, 15), (20, 20)] && next_offsets(c) == (17, 20)
+        assert p.transaction.offsets.is_empty() && commit_of_producer(mut p) is .None
+    }
+}
+
+test "commit_with_offsets needs a group, ReadCommitted and a transactional ID" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = sink()
+        defer p.close()
+        let c = source()
+        defer c.close()
+        c.positions[0].offset = 15
+        c.isolation = .ReadUncommitted
+        assert commit_both(mut p, mut c) == .Some(.InvalidInput)
+        c.isolation = .ReadCommitted
+        c.group = .None
+        assert commit_both(mut p, mut c) == .Some(.InvalidInput)
+        // The transaction still works.
+        assert p.transaction.problem is .None
+        c.group = .Some("g")
+        let normal = producer([1, 1])
+        defer normal.close()
+        assert commit_both(mut normal, mut c) == .Some(.InvalidInput)
+    }
+}
+
+test "a member sends its epoch, and gets a new one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = sink()
+        defer p.close()
+        let to = fake_broker(mut p.cluster, 1)?
+        defer to.close()
+        let c = sharing(.Latest, [0, 1])
+        defer c.close()
+        let from = fake_broker(mut c.cluster, 1)?
+        defer from.close()
+        c.positions[0].offset = 15
+        c.positions[1].saved = 10
+        // It is time for a heartbeat too.
+        c.member.heartbeat_at = 0
+        c.save_all_at = std.u64.MAX
+        from.answer(metadata_with(TOPIC_ID, [1, 1]))
+        from.answer(assigned(3, [0, 1]))
+        from.answer(added([(0, ILLEGAL_GENERATION)]))
+        from.answer(assigned(4, [0, 1]))
+        from.answer(added([(0, 0)]))
+        for _ in 0..2 { to.answer(ended_with(0)) }
+        assert commit_both(mut p, mut c) is .None
+        let asked = from.requests()?
+        assert asked.len() == 5
+        assert asked[1] == heartbeat_of(2, [0, 1]) && asked[2] == saves(0, .Some(member(3, [], [])), [(0, 15)])
+        assert asked[3] == heartbeat_of(3, [0, 1]) && asked[4] == saves(0, .Some(member(4, [], [])), [(0, 15)])
+    }
+}
+
+test "a consumer that lost its place cannot commit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = sink()
+        defer p.close()
+        let to = fake_broker(mut p.cluster, 1)?
+        defer to.close()
+        let c = sharing(.Latest, [0, 1])
+        defer c.close()
+        let from = fake_broker(mut c.cluster, 1)?
+        defer from.close()
+        c.save_all_at = std.u64.MAX
+        for i in mut c.positions { i.back = 10 }
+        c.positions[0].offset = 15
+        from.answer(metadata_with(TOPIC_ID, [1, 1]))
+        to.answer(ended_with(0))
+        from.answer(added([(0, 25), (1, 25)]))
+        assert commit_both(mut p, mut c) == .Some(.Broker(25))
+        to.answer(ended_with(0))
+        to.answer(epoch_is(1))
+        assert abort_of_producer(mut p) is .None
+        let _ = to.requests()?
+        // Only `poll` joins again.
+        assert commit_both(mut p, mut c) == .Some(.Broker(25))
+        assert to.requests()?.is_empty()
+    }
+}
+
+test "records of a partition that is gone cannot be in a commit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for used in [true, false] {
+            let p = sink()
+            defer p.close()
+            let to = fake_broker(mut p.cluster, 1)?
+            defer to.close()
+            let c = sharing(.Latest, [0, 1])
+            defer c.close()
+            let from = fake_broker(mut c.cluster, 1)?
+            defer from.close()
+            c.save_all_at = std.u64.MAX
+            for i in mut c.positions {
+                i.back = 10
+                i.saved = 10
+            }
+            if used { c.positions[1].offset = 15 }
+            // The next `poll` gives partition 1 back.
+            c.member.assigned = [part(0)]
+            c.member.heartbeat_at = 0
+            from.answer(assigned(3, [0]))
+            from.answer(assigned(3, [0]))
+            from.answer(fetched([(0, 0, records_from(10, 1)?)]))
+            assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+            assert positions_of(c) == [(0, 11)]
+            let _ = from.requests()?
+
+            from.answer(metadata_with(TOPIC_ID, [1, 1]))
+            if !used {
+                from.answer(added([(0, 0)]))
+                for _ in 0..2 { to.answer(ended_with(0)) }
+                assert commit_both(mut p, mut c) is .None
+                continue
+            }
+            assert commit_both(mut p, mut c) == .Some(.Broker(ILLEGAL_GENERATION))
+            assert to.requests()?.is_empty()
+            to.answer(epoch_is(1))
+            assert abort_of_producer(mut p) is .None
+            // `poll` returns the record again.
+            c.seek_to_last_commit()
+            assert positions_of(c) == [(0, 10)] && commit_both(mut p, mut c) is .None
+        }
+    }
+}
+
+test "seek_to_last_commit knows each new position" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Earliest, .Some("g"))
+        defer c.close()
+        c.positions = []
+        c.order = []
+        c.save_all_at = std.u64.MAX
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // Partition 0 has a saved offset. Partition 1 has none, so it uses `start`.
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(coordinator_is(1))
+        one.answer(offsets_answer(OFFSET_FETCH, [(0, 0, 10), (1, 0, -1)]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(1, 0, 3)]))
+        c.prepare()?
+        assert next_offsets(c) == (10, 3)
+        one.answer(fetched([(0, 0, records_from(10, 2)?), (1, 0, records_from(3, 2)?)]))
+        assert poll_summary(mut c) is .Ok(_) && next_offsets(c) == (12, 5)
+        // This problem is about the old position.
+        c.report(.BadCrc, .Some(0))
+        c.seek_to_last_commit()
+        assert next_offsets(c) == (10, 3) && c.problem is .None
+        one.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, records_from(3, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1), (1, 3, 1)])
+
+        // After a commit. Kafka did not save partition 1.
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 29, 0)]))
+        assert commit_error(mut c) == .Some(.Broker(29))
+        c.seek_to_last_commit()
+        assert next_offsets(c) == (11, 3)
+
+        c.seek("t", 1, 50)?
+        c.positions[1].offset = 60
+        c.seek_to_last_commit()
+        assert next_offsets(c) == (11, 50)
+
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 1), (1, 29, -1)]))
+        c.positions[1].offset = 60
+        assert seek_all_error(mut c, .Earliest) == .Some(.Broker(29))
+        assert next_offsets(c) == (11, 60)
+        c.seek_to_last_commit()
+        assert next_offsets(c) == (11, 50)
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 1), (1, 0, 2)]))
+        c.seek_all(.Earliest)?
+        c.positions[0].offset = 60
+        c.seek_to_last_commit()
+        assert next_offsets(c) == (1, 2)
+
+        // The topic is created again.
+        c.valid_until = 0
+        one.answer(fetched([]))
+        one.answer(metadata_with(b"fedcba9876543210", [1, 1]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 29, -1), (1, 29, -1)]))
+        assert poll_summary(mut c) is .Err(_)
+        c.seek_to_last_commit()
+        assert next_offsets(c) == (NO_OFFSET, NO_OFFSET)
+    }
+}
+
+test "the consumer waits for an open transaction with offsets" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Fail, .Some("g"))
+        defer c.close()
+        c.positions = []
+        c.order = []
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(coordinator_is(1))
+        one.answer(offsets_answer(OFFSET_FETCH, [(0, UNSTABLE_OFFSET_COMMIT, -1), (1, 0, 20)]))
+        one.answer(offsets_answer(OFFSET_FETCH, [(0, 0, 15), (1, 0, 20)]))
+        c.prepare()?
+        assert next_offsets(c) == (15, 20)
+        // It asks the same coordinator again.
+        let asked = one.requests()?
+        assert asked.len() == 4 && asked[2] == (OFFSET_FETCH, saved_of([0, 1])) && asked[3] == asked[2]
+    }
+}

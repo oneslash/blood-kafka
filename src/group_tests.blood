@@ -157,7 +157,7 @@ test "after an old epoch, a member leaves before it joins" {
 test "OffsetFetch v9 and OffsetCommit v9 of a member" {
     let m: Option<Member> = .Some(member(3, [], []))
     let w = std.bytes.Bytes.new()
-    write_offset_fetch(mut w, "billing", m, orders([(0, 0), (1, 0)]))
+    write_offset_fetch(mut w, "billing", m, orders([(0, 0), (1, 0)]), false)
     assert w.view_of() == b"\x02\x08billing\x09member-a\x00\x00\x00\x03\x02\x07orders\x03\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
     let c = std.bytes.Bytes.new()
     write_offset_commit(mut c, 9, "billing", m, orders([(0, 5)]))
@@ -195,7 +195,7 @@ priv fn errors_with(max: (i16, i16, i16)) -> Vec<Option<Error>>
         .None
     } catch { e => .Some(e) })
     errors.push(try {
-        let _ = c.peers[0].conn.offset_fetch("g", m, [])?
+        let _ = c.peers[0].conn.offset_fetch("g", m, [], false)?
         .None
     } catch { e => .Some(e) })
     errors.push(try {
@@ -229,7 +229,7 @@ test "the requests of a member" {
         assert h.epoch == 3 && h.assigned == .Some([part(0), part(1)])
         c.peers[0].conn.leave_group("g", m)?
         let some: Option<Member> = .Some(m.clone())
-        assert summary(c.peers[0].conn.offset_fetch("g", some, orders([(0, 0), (1, 0)]))?) == [(0, 0, 7), (1, 0, -1)]
+        assert summary(c.peers[0].conn.offset_fetch("g", some, orders([(0, 0), (1, 0)]), false)?) == [(0, 0, 7), (1, 0, -1)]
         assert summary(c.peers[0].conn.offset_commit("g", some, orders([(0, 5)]))?) == [(0, 0, -1)]
 
         let heartbeat = std.bytes.Bytes.new()
@@ -237,7 +237,7 @@ test "the requests of a member" {
         let leave = std.bytes.Bytes.new()
         write_heartbeat(mut leave, "g", "member-a", LEAVE, [], [])
         let fetch = std.bytes.Bytes.new()
-        write_offset_fetch(mut fetch, "g", some, orders([(0, 0), (1, 0)]))
+        write_offset_fetch(mut fetch, "g", some, orders([(0, 0), (1, 0)]), false)
         let commit = std.bytes.Bytes.new()
         write_offset_commit(mut commit, 10, "g", some, orders([(0, 5)]))
         assert b.requests_with_version()? == [

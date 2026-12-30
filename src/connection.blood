@@ -165,6 +165,37 @@ fn Connection.add_partitions(mut c: Connection, transactional_id: str, current: 
     decode_add_partitions(c.round_trip(move w, 0)?, partitions.len())?
 }
 
+/// Adds the offsets of a group to a transaction. This broker must be the coordinator of the transaction.
+fn Connection.add_offsets(mut c: Connection, transactional_id: str, current: Sequence, group: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, ADD_OFFSETS_TO_TXN, 3, 3)?
+    let w = c.request(ADD_OFFSETS_TO_TXN, version)
+    write_add_offsets(mut w, transactional_id, current, group)
+    decode_end_transaction(c.round_trip(move w, 0)?)?
+}
+
+/// Saves offsets of the group if the transaction commits. This broker must be the coordinator of the group.
+/// `member` is the same as in `offset_fetch`.
+fn Connection.transaction_offset_commit(
+    mut c: Connection,
+    transactional_id: str,
+    current: Sequence,
+    group: str,
+    member: Option<Member>,
+    partitions: [PartitionOffset],
+) -> Vec<OffsetResult>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, TXN_OFFSET_COMMIT, 3, 3)?
+    let w = c.request(TXN_OFFSET_COMMIT, version)
+    write_transaction_offset_commit(mut w, transactional_id, current, group, member, partitions)
+    // The answer is the same as of OffsetCommit with topic names.
+    decode_offset_commit(FIRST_MEMBER_VERSION, c.round_trip(move w, 0)?)?
+}
+
 /// Commits or aborts a transaction. This broker must be its coordinator.
 fn Connection.end_transaction(mut c: Connection, transactional_id: str, current: Sequence, commit: bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
@@ -260,12 +291,13 @@ fn Connection.leave_group(mut c: Connection, group: str, member: Member)
 }
 
 /// Gets the saved offsets of the group. This broker must be its coordinator. Use `.None` if Kafka does
-/// not share the partitions of the group.
+/// not share the partitions of the group. See `write_offset_fetch` for `stable`.
 fn Connection.offset_fetch(
     mut c: Connection,
     group: str,
     member: Option<Member>,
     partitions: [PartitionOffset],
+    stable: bool,
 ) -> Vec<OffsetResult>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
@@ -273,7 +305,7 @@ fn Connection.offset_fetch(
     let version = if member is .Some(_) { FIRST_MEMBER_VERSION } else { 8 }
     let _ = common_version(c.apis, OFFSET_FETCH, version, version)?
     let w = c.request(OFFSET_FETCH, version)
-    write_offset_fetch(mut w, group, member, partitions)
+    write_offset_fetch(mut w, group, member, partitions, stable)
     decode_offset_fetch(c.round_trip(move w, 0)?)?
 }
 

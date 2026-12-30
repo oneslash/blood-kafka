@@ -8,7 +8,7 @@ priv fn rolling_restart(can_share: bool)
     }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
-    create_topics("1:2,2:1", "restarts restarts-queue restarts-transactions")?
+    create_topics("1:2,2:1", "restarts restarts-queue restarts-transactions restarts-copy")?
     let c = open("restarts", "restarts", .Earliest, kafka.FetchLimits {})?
     defer c.close()
     // Two consumers in one group. The restarts also move the coordinator of the group.
@@ -22,6 +22,9 @@ priv fn rolling_restart(can_share: bool)
     // The restarts also move the coordinator of the transactions.
     let t = open_transactional("restarts", 60_000)?
     defer t.close()
+    // Copies the numbers exactly one time.
+    let w = open_worker("restarts-copy", "restarts", "restarts-copy", false)?
+    defer w.close()
 
     let q = kafka.SendQueue.new(open_producer()?, kafka.SendQueueConfig { max_bytes: 1_000_000 })?
     defer q.close()
@@ -60,6 +63,7 @@ priv fn rolling_restart(can_share: bool)
                 write(mut t, "restarts-transactions", ["${first}", "${first + 1}"])?
                 t.abort()?
             }
+            copy_numbers(mut w)?
             let _ = count_numbers(mut c, mut copies)?
             c.commit()?
             from_x += use_numbers(mut x, mut from_group)?
@@ -73,6 +77,13 @@ priv fn rolling_restart(can_share: bool)
     let r = open_reader("restarts-transactions")?
     defer r.close()
     assert read(mut r, copies.len())? == numbers(0, copies.len() - 1)
+    while !all_saved("restarts-copy", 2)? {
+        assert std.sys.Clock.now() < end
+        copy_numbers(mut w)?
+    }
+    let copied = open_reader("restarts-copy")?
+    defer copied.close()
+    assert read(mut copied, copies.len())? == numbers(0, copies.len() - 1)
 
     while copies.contains(0) || from_group.contains(0) {
         assert std.sys.Clock.now() < end
@@ -91,6 +102,18 @@ priv fn rolling_restart(can_share: bool)
         let _ = use_numbers(mut x, mut from_group)?
         let _ = use_numbers(mut y, mut from_group)?
     }
+}
+
+/// During a restart, `poll` can fail with some errors, but the transaction must work.
+priv fn copy_numbers(mut w: Worker)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    try { let _ = w.work("restarts-copy")? } catch {
+        kafka.PollError { error, partition: _ } => if !(error is .Broker(_) | .Closed | .Io(_)) { fail error }
+        e => fail e
+    }
+    w.commit()?
 }
 
 /// Topic "restarts-queue" has the numbers from 0 to `count` one time. The last digit is the key.

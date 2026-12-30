@@ -1,0 +1,196 @@
+/// Workers read numbers from one topic and write them to another one. At the end, the second topic has each
+/// number exactly one time, also if a worker aborts, stops or freezes.
+namespace broker_tests
+
+priv const ILLEGAL_GENERATION: i16 = 22
+
+/// Its records come from `consumer`, and the results go to `producer`.
+linear struct Worker {
+    producer: kafka.Producer,
+    consumer: kafka.Consumer,
+}
+
+priv fn test_exactly_once(can_share: bool)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    one_worker()?
+    passed("a worker aborts, stops and starts again, and the results are in Kafka exactly one time")
+    if !can_share { return }
+    two_workers()?
+    passed("two workers share the partitions, one freezes, and the results are in Kafka exactly one time")
+}
+
+/// Opens the producer first. This ends the transaction of an old worker, and the consumer waits for the end.
+priv fn open_worker(id: str, from: str, group: str, share: bool) -> Worker
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let producer = open_transactional(id, 60_000)?
+    let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:19093", "localhost:19092"],
+        topics: [kafka.ConsumerTopic { name: from.clone() }],
+        start: .Earliest,
+        group: .Some(group.clone()),
+        share_partitions: share,
+        limits: kafka.FetchLimits { max_wait_ms: 100 },
+    }) catch { e => {
+        producer.close()
+        fail e
+    } }
+    Worker { producer: move producer, consumer: move consumer }
+}
+
+fn Worker.close(move w: Worker) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let Worker { producer, consumer } = move w
+    producer.close()
+    consumer.close()
+}
+
+/// Reads some records and sends them, but does not commit. Returns the number of records.
+fn Worker.work(mut w: Worker, to: str) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let values: Vec<str> = []
+    for p in w.consumer.poll()? {
+        for i in 0..p.records.len() { values.push(text(p.records.record(i).value)) }
+    }
+    if !values.is_empty() { write(mut w.producer, to, values)? }
+    values.len()
+}
+
+fn Worker.commit(mut w: Worker)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    w.producer.commit_with_offsets(mut w.consumer)?
+}
+
+fn Worker.abort(mut w: Worker)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    w.producer.abort()?
+    w.consumer.seek_to_last_commit()
+}
+
+/// The code if `commit` fails with an error from Kafka.
+fn Worker.refused(mut w: Worker) -> Option<i16>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    try {
+        w.commit()?
+        .None
+    } catch { e => if e is .Broker(code) { .Some(code) } else { fail e } }
+}
+
+priv fn one_worker()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let p = open_producer()?
+    defer p.close()
+    let out = open_reader("once-out")?
+    defer out.close()
+    let old = open_worker("once", "once-in", "once", false)?
+    defer old.close()
+    let (sent, done): (u64, u64) = (0, 0)
+    for round in 0..12u64 {
+        let _ = send_numbers(mut p, "once-in", sent, sent + 9)?
+        sent += 10
+        let count = old.work("once-out")?
+        // Each third transaction ends with an abort, and the next one has the same records again.
+        if round % 3 == 2 {
+            old.abort()?
+        } else {
+            old.commit()?
+            done += count
+        }
+    }
+    while done < sent {
+        done += old.work("once-out")?
+        old.commit()?
+    }
+
+    // The old worker stops with an open transaction. The new one starts at the last commit.
+    let _ = send_numbers(mut p, "once-in", sent, sent + 9)?
+    sent += 10
+    while old.work("once-out")? == 0 {}
+    let new = open_worker("once", "once-in", "once", false)?
+    defer new.close()
+    while done < sent {
+        done += new.work("once-out")?
+        new.commit()?
+    }
+    assert done == sent
+    // Now the old one wakes up.
+    assert old.refused()? is .Some(INVALID_PRODUCER_EPOCH | PRODUCER_FENCED)
+
+    assert read(mut out, sent)? == numbers(0, sent - 1)
+    let saved = java_describes("once")?
+    assert saved.len() == 2
+    for (offset, end) in saved { assert offset == end && offset != "0" }
+}
+
+/// `b` freezes for longer than 8 seconds, with records in an open transaction.
+priv fn two_workers()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let p = open_producer()?
+    defer p.close()
+    let a = open_worker("once-a", "once-shared-in", "once-shared", true)?
+    defer a.close()
+    let b = open_worker("once-b", "once-shared-in", "once-shared", true)?
+    defer b.close()
+    let (sent, from_a, from_b): (u64, u64, u64) = (0, 0, 0)
+    let end = std.sys.Clock.now() + 60 * SECOND
+    // Until both have partitions. In this time, Kafka moves some of them from one to the other.
+    while from_a == 0 || from_b == 0 {
+        assert std.sys.Clock.now() < end
+        let _ = send_numbers(mut p, "once-shared-in", sent, sent + 19)?
+        sent += 20
+        from_a += a.work("once-shared-out")?
+        a.commit()?
+        from_b += b.work("once-shared-out")?
+        b.commit()?
+    }
+
+    let _ = send_numbers(mut p, "once-shared-in", sent, sent + 59)?
+    sent += 60
+    while b.work("once-shared-out")? == 0 { b.commit()? }
+    // `a` gets the partitions of `b`, and the records after the last commit of `b`.
+    while from_a + from_b < sent {
+        assert std.sys.Clock.now() < end
+        from_a += a.work("once-shared-out")?
+        a.commit()?
+    }
+    assert b.refused()? is .Some(UNKNOWN_MEMBER_ID | ILLEGAL_GENERATION)
+    b.abort()?
+
+    // `b` joins again, and works.
+    from_b = 0
+    let before = from_a
+    while from_b == 0 {
+        assert std.sys.Clock.now() < end
+        let _ = send_numbers(mut p, "once-shared-in", sent, sent + 19)?
+        sent += 20
+        from_a += a.work("once-shared-out")?
+        a.commit()?
+        from_b += b.work("once-shared-out")?
+        b.commit()?
+    }
+    // The reader stops with an error if a number comes two times.
+    let out = open_reader("once-shared-out")?
+    defer out.close()
+    for _ in 0..20 {
+        from_a += a.work("once-shared-out")?
+        a.commit()?
+        from_b += b.work("once-shared-out")?
+        b.commit()?
+    }
+    assert from_a > before
+    assert read(mut out, sent)? == numbers(0, sent - 1)
+}

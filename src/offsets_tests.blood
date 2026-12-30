@@ -65,7 +65,7 @@ test "OffsetFetch v8" {
     assert decoded(OFFSET_FETCH, refused) == .Err(.Broker(16))
 
     let w = std.bytes.Bytes.new()
-    write_offset_fetch(mut w, "billing", .None, orders([(0, 0), (1, 0)]))
+    write_offset_fetch(mut w, "billing", .None, orders([(0, 0), (1, 0)]), false)
     assert w.view_of() == b"\x02\x08billing\x02\x07orders\x03\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
 }
 
