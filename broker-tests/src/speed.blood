@@ -1,0 +1,122 @@
+/// Measures how fast the producer and the consumer are. Run it with `broker-tests/run.sh speed`.
+///
+/// One slow result means nothing, because the brokers share the computer with this program.
+namespace broker_tests
+
+priv struct Case {
+    name: str,
+    records: u64,
+    /// The bytes of one value.
+    size: u64,
+    /// The number of records for each `send`.
+    per_send: u64,
+    partitions: u64 = 6,
+    compression: kafka.Compression = .None,
+    keys: bool = false,
+    secure: bool = false,
+}
+
+pub fn broker_tests.speed.main()
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process,
+        std.sys.Stdio,
+    }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let cases: Vec<Case> = [
+        // The first one also warms up the brokers.
+        Case { name: "warm-up", records: 500_000, size: 100, per_send: 10_000 },
+        Case { name: "100 bytes", records: 1_000_000, size: 100, per_send: 10_000 },
+        Case { name: "keys", records: 1_000_000, size: 100, per_send: 10_000, keys: true },
+        Case { name: "200 partitions", records: 1_000_000, size: 100, per_send: 10_000, partitions: 200 },
+        Case { name: "1 KB", records: 400_000, size: 1_000, per_send: 5_000 },
+        Case { name: "100 KB", records: 4_000, size: 100_000, per_send: 48 },
+        Case { name: "gzip", records: 1_000_000, size: 100, per_send: 10_000, compression: .Gzip },
+        Case { name: "snappy", records: 1_000_000, size: 100, per_send: 10_000, compression: .Snappy },
+        Case { name: "lz4", records: 1_000_000, size: 100, per_send: 10_000, compression: .Lz4 },
+        Case { name: "zstd", records: 1_000_000, size: 100, per_send: 10_000, compression: .Zstd },
+        Case { name: "TLS", records: 1_000_000, size: 100, per_send: 10_000, secure: true },
+        Case { name: "100 for each send", records: 50_000, size: 100, per_send: 100 },
+        Case { name: "1 for each send", records: 1_000, size: 100, per_send: 1 },
+    ]
+    for n in 0..cases.len() {
+        let c = cases[n]
+        let topic = "speed-${n}"
+        let brokers: str = "1:2"
+        for i in 1..c.partitions { brokers.push(if i % 2 == 0 { ",1:2" } else { ",2:1" }) }
+        create_topics(brokers, topic)?
+
+        let start = std.sys.Clock.now()
+        send_case(topic, c)?
+        let sent = std.sys.Clock.now()
+        read_case(topic, c)?
+        let end = std.sys.Clock.now()
+        std.sys.Stdio.eprintln("${c.name}: send ${c.rate(sent - start)}, poll ${c.rate(end - sent)}")
+    }
+}
+
+priv fn Case.rate(c: Case, ns: u64) -> str {
+    "${c.records * 1_000_000 / (ns / 1_000)} records/s (${c.records * c.size * 1_000 / ns} MB/s)"
+}
+
+priv fn Case.hosts(c: Case) -> Vec<str> {
+    if c.secure { ["localhost:19094", "localhost:19095"] } else { ["localhost:19092", "localhost:19093"] }
+}
+
+priv fn Case.connection(c: Case) -> kafka.Config needs { std.sys.Fs } fails { kafka.Error, std.sys.IoError } {
+    if !c.secure { return kafka.Config {} }
+    secure(kafka.Tls.from_pem(std.sys.Fs.read("certificates/ca.pem")?)?, .Plain, "alice", "alice-secret")
+}
+
+priv fn send_case(topic: str, c: Case)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { kafka.Error, std.sys.IoError }
+{
+    let p = kafka.Producer.open(kafka.ProducerConfig {
+        hosts: c.hosts(), compression: c.compression, connection: c.connection()?,
+    })?
+    defer p.close()
+    // Half of the letters change, so the compression has some work.
+    let bytes: Vec<u8> = []
+    let x: u64 = 88_172_645
+    for i in 0..c.size + 1_000 {
+        x = x * 48_271 % 2_147_483_647
+        bytes.push(if i % 2 == 0 { 97 } else { (97 + x % 26).to_u8() })
+    }
+    let n: u64 = 0
+    while n < c.records {
+        let records: Vec<kafka.ProducerRecord> = []
+        // The last `send` can have fewer.
+        for i in n..std.num.min(n + c.per_send, c.records) {
+            let value: [u8] = bytes[i % 1_000..i % 1_000 + c.size]
+            if c.keys {
+                records.push(kafka.ProducerRecord.new(topic, .Some("key-${i}"), .Some(value), []))
+            } else {
+                records.push(kafka.ProducerRecord.new(topic, .None, .Some(value), []))
+            }
+        }
+        n += records.len()
+        for r in p.send(records)? { let _ = r.offset? }
+    }
+}
+
+priv fn read_case(topic: str, k: Case)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError }
+{
+    let c = kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: k.hosts(),
+        topics: [kafka.ConsumerTopic { name: topic.clone() }],
+        start: .Earliest,
+        connection: k.connection()?,
+    })?
+    defer c.close()
+    let (count, bytes): (u64, u64) = (0, 0)
+    while count < k.records {
+        for p in c.poll()? {
+            for i in 0..p.records.len() { bytes += (p.records.record(i).value ?? b"").len() }
+            count += p.records.len()
+        }
+    }
+    assert count == k.records && bytes == k.records * k.size
+}

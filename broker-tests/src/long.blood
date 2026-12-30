@@ -1,0 +1,158 @@
+/// A producer and three consumers work for a long time, while the brokers restart and die all the time.
+/// Run it with `broker-tests/run.sh long 30`, for 30 minutes.
+///
+/// Number `n` has the key `n % KEYS`, so all numbers of a key are in one partition, in order. This finds
+/// lost records, copies and a wrong order without a list of all numbers.
+namespace broker_tests
+
+priv const KEYS: u64 = 60
+priv const PER_SEND: u64 = 300
+
+priv struct Reader {
+    name: str,
+    /// The next number of each key.
+    next: Vec<u64>,
+    copies: u64 = 0,
+    errors: u64 = 0,
+}
+
+pub fn broker_tests.long.main()
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process,
+        std.sys.Stdio, std.sys.Env,
+    }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let args = std.os.args()
+    let minutes = if args.len() > 0 { std.text.parse_u64(args[0]) ?? 10 } else { 10 }
+    create_topics("1:2,2:1,1:2,2:1,1:2,2:1", "long")?
+    let p = kafka.Producer.open(kafka.ProducerConfig {
+        hosts: ["localhost:19093", "localhost:19092"], compression: .Lz4,
+    })?
+    defer p.close()
+    // Each of them has its own group, or shares it.
+    let alone = open("long", "alone", .Earliest, kafka.FetchLimits { max_wait_ms: 10 })?
+    defer alone.close()
+    let x = open_long_member()?
+    defer x.close()
+    let y = open_long_member()?
+    defer y.close()
+    let (one, group) = (Reader.new("alone"), Reader.new("group"))
+
+    in_background("./chaos.sh > certificates/chaos.log 2>&1")?
+    let start = std.sys.Clock.now()
+    let end = start + minutes * 60 * SECOND
+    let (sent, report_at, first_memory): (u64, u64, u64) = (0, start + 60 * SECOND, 0)
+    let slowest: u64 = 0
+    while !exists("certificates/stopped") {
+        assert !exists("certificates/failed")
+        let now = std.sys.Clock.now()
+        if now >= end { std.sys.Fs.write("certificates/stop", b"")? }
+        // The last round of the chaos must end.
+        assert now < end + 600 * SECOND
+
+        let records: Vec<kafka.ProducerRecord> = []
+        for n in sent..sent + PER_SEND {
+            records.push(kafka.ProducerRecord.new("long", .Some("${n % KEYS}"), .Some("${n}"), []))
+        }
+        for r in p.send(records)? { let _ = r.offset? }
+        sent += PER_SEND
+        slowest = std.num.max(slowest, std.sys.Clock.now() - now)
+
+        one.read(mut alone)?
+        group.read(mut x)?
+        group.read(mut y)?
+        std.sys.Clock.sleep(std.time.millis(10))
+
+        if now >= report_at {
+            let memory = memory_kb()?
+            let done = "${(now - start) / 60 / SECOND} min: ${sent} records, ${memory} KB, slowest send ${slowest / 1_000_000} ms"
+            std.sys.Stdio.eprintln("${done}, errors ${one.errors} and ${group.errors}, copies ${group.copies}")
+            if first_memory == 0 { first_memory = memory }
+            report_at += 60 * SECOND
+        }
+    }
+
+    let last = std.sys.Clock.now() + 60 * SECOND
+    while !one.has_all(sent) || !group.has_all(sent) {
+        assert std.sys.Clock.now() < last
+        one.read(mut alone)?
+        group.read(mut x)?
+        group.read(mut y)?
+    }
+    assert one.copies == 0
+    // It needs about 4 MB.
+    assert first_memory > 0 && memory_kb()? < first_memory + 10_000
+    passed("${sent} records, nobody lost a record, and the memory did not grow")
+}
+
+priv fn open_long_member() -> kafka.Consumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:19093", "localhost:19092"],
+        topics: [kafka.ConsumerTopic { name: "long" }],
+        start: .Earliest,
+        group: .Some("long"),
+        share_partitions: true,
+        limits: kafka.FetchLimits { max_wait_ms: 10 },
+    })?
+}
+
+priv fn Reader.new(name: str) -> Reader {
+    let next: Vec<u64> = []
+    for key in 0..KEYS { next.push(key) }
+    Reader { name: name.clone(), next }
+}
+
+/// Calls `poll` and `commit` one time. While a broker is down, both can fail.
+priv fn Reader.read(mut r: Reader, mut c: kafka.Consumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    try {
+        for p in c.poll()? {
+            for i in 0..p.records.len() {
+                let n = std.text.parse_u64(text(p.records.record(i).value)) ?? 0
+                let key = n % KEYS
+                // A larger number means that a record is lost.
+                assert n <= r.next[key]
+                if n < r.next[key] { r.copies += 1 } else { r.next[key] += KEYS }
+            }
+        }
+    } catch { e => {
+        if !is_temporary(e.error) { fail e }
+        r.errors += 1
+    } }
+    try { c.commit()? } catch { e => {
+        if !is_temporary(e) { fail e }
+        r.errors += 1
+    } }
+}
+
+priv fn is_temporary(e: kafka.Error) -> bool { e is .Broker(_) | .Closed | .Io(_) | .TimedOut }
+
+priv fn Reader.has_all(r: Reader, sent: u64) -> bool { r.next.find_index({ n => n < sent }) is .None }
+
+priv fn in_background(script: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "${script} &")
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.read(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// The memory of this program.
+priv fn memory_kb() -> u64 needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "ps -o rss= -p $$PPID")
+    std.text.parse_u64(std.text.trim(std.sys.Process.run(cmd)?.stdout)) ?? 0
+}
