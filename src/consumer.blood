@@ -440,10 +440,9 @@ priv fn position_of(positions: [Position], topic: str, partition: i32) -> Option
 /// Keeps a problem for `poll`. `position` is an index in `positions`, or `.None` if the problem is
 /// not in one partition.
 fn Consumer.report(mut c: Consumer, error: Error, position: Option<u64>) {
-    let retry = can_retry(error)
-    if retry { c.retry = true }
-    // There is only one place. A problem that only the caller can solve is more important.
-    if c.problem is .Some(old) && (retry || !can_retry(old.error)) { return }
+    if can_retry(error) { c.retry = true }
+    // There is only one place.
+    if c.problem is .Some(old) && importance(error) <= importance(old.error) { return }
     let partition: Option<PartitionPosition> = .None
     if position is .Some(i) {
         let p = c.positions[i]
@@ -451,6 +450,10 @@ fn Consumer.report(mut c: Consumer, error: Error, position: Option<u64>) {
     }
     c.problem = .Some(PollError { error, partition: move partition })
 }
+
+/// A problem that only the caller can solve is the most important one. The next is a lasting answer from
+/// Kafka, for example that the user has no permission.
+priv fn importance(e: Error) -> u64 { if !can_retry(e) { 2 } else if !is_partition_moving(e) { 1 } else { 0 } }
 
 priv fn Consumer.add(mut c: Consumer, move positions: Vec<Position>) {
     for i in 0..positions.len() { c.order.push(c.positions.len() + i) }
@@ -807,7 +810,7 @@ priv fn Consumer.forget_group_state(mut c: Consumer, e: Error) {
 priv fn is_partition_moving(e: Error) -> bool {
     match e {
         .Broker(UNKNOWN_TOPIC_OR_PARTITION | LEADER_NOT_AVAILABLE | NOT_LEADER | UNKNOWN_TOPIC_ID) => true,
-        .Broker(KAFKA_STORAGE_ERROR | OFFSET_NOT_AVAILABLE) => true,
+        .Broker(REQUEST_TIMED_OUT | KAFKA_STORAGE_ERROR | OFFSET_NOT_AVAILABLE) => true,
         .Broker(_) => false,
         _ => can_retry(e),
     }

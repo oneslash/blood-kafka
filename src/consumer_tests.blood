@@ -868,6 +868,7 @@ test "open waits for a leader to find the first offsets" {
             (UNKNOWN_TOPIC_OR_PARTITION, 5u64, 500u64),
             (LEADER_NOT_AVAILABLE, 1, 100),
             (NOT_LEADER, 5, 500),
+            (REQUEST_TIMED_OUT, 1, 100),
             (KAFKA_STORAGE_ERROR, 1, 100),
             (78i16, 1, 100), // OFFSET_NOT_AVAILABLE
             (UNKNOWN_TOPIC_ID, 1, 100),
@@ -900,6 +901,33 @@ test "open waits for a leader to find the first offsets" {
             } else {
                 assert error is .None && next_offsets(c) == (40, 50)
             }
+        }
+    }
+}
+
+test "open fails with the most important error" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // 29 is TOPIC_AUTHORIZATION_FAILED. An answer without an error code and without an offset is wrong.
+        for (first, second, expected) in [
+            (NOT_LEADER, 29i16, Error.Broker(29)),
+            (29, NOT_LEADER, .Broker(29)),
+            (29, 0, .Malformed),
+            (0, 29, .Malformed),
+        ] {
+            let c = consumer(.Latest, .None)
+            defer c.close()
+            c.positions = []
+            c.order = []
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, first, -1), (1, second, -1)]))
+            let before = std.sys.Clock.now()
+            let error: Option<Error> = try {
+                c.prepare()?
+                .None
+            } catch { e => .Some(e) }
+            assert error == .Some(expected) && ms_since(before) == 0
         }
     }
 }
