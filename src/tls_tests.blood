@@ -254,7 +254,7 @@ test "after the time limit, only an answer that is there already is read" {
 
         // `Producer.send` reads this answer after it waited for another broker.
         let limits = FetchLimits { max_wait_ms: 0 }
-        let first = c.send_fetch([], limits)?
+        let first = c.send_fetch([], limits, .ReadCommitted)?
         // No error and no topics.
         send_record(mut broker, server, response(1, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]))
         std.sim.Env.advance(std.time.millis(1500))
@@ -268,7 +268,7 @@ test "after the time limit, only an answer that is there already is read" {
         c.until = NO_LIMIT
 
         // A broker that sends without end.
-        let second = c.send_fetch([], limits)?
+        let second = c.send_fetch([], limits, .ReadCommitted)?
         let long = response(2, Vec.filled<u8>(60_000, 0))
         for i in 0..4u64 { send_record(mut broker, server, long[i * 15_002..(i + 1) * 15_002]) }
         std.sim.Env.advance(std.time.millis(1500))

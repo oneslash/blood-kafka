@@ -142,23 +142,29 @@ fn Connection.init_producer_id(mut c: Connection) -> Sequence
 
 /// Reads record batches. This broker must be the leader of all the partitions.
 ///
-/// Each partition has its own error code.
+/// Each partition has its own error code. The records of open and aborted transactions are in the
+/// answer too (`ReadUncommitted`).
 pub fn Connection.fetch(mut c: Connection, topics: [FetchTopicRequest], limits: FetchLimits) -> FetchResponse
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let sent = c.send_fetch(topics, limits)?
+    let sent = c.send_fetch(topics, limits, .ReadUncommitted)?
     c.receive_fetch(sent)?
 }
 
 /// The first half of `fetch`. Call `receive_fetch` before any other request.
-fn Connection.send_fetch(mut c: Connection, topics: [FetchTopicRequest], limits: FetchLimits) -> Sent
+fn Connection.send_fetch(
+    mut c: Connection,
+    topics: [FetchTopicRequest],
+    limits: FetchLimits,
+    isolation: Isolation,
+) -> Sent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
     let version = common_version(c.apis, FETCH, 12, 18)?
     let w = c.request(FETCH, version)
-    write_fetch(mut w, version, topics, limits)
+    write_fetch(mut w, version, topics, limits, isolation)
     c.send_request(move w, limits.max_wait_ms)?
 }
 
@@ -173,13 +179,13 @@ fn Connection.receive_fetch(mut c: Connection, sent: Sent) -> FetchResponse
 }
 
 /// Finds offsets by time. See `write_list_offsets`. This broker must be the leader.
-fn Connection.list_offsets(mut c: Connection, partitions: [PartitionOffset]) -> Vec<OffsetResult>
+fn Connection.list_offsets(mut c: Connection, partitions: [PartitionOffset], isolation: Isolation) -> Vec<OffsetResult>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
     let version = common_version(c.apis, LIST_OFFSETS, 6, 6)?
     let w = c.request(LIST_OFFSETS, version)
-    write_list_offsets(mut w, partitions)
+    write_list_offsets(mut w, partitions, isolation)
     decode_list_offsets(c.round_trip(move w, 0)?)?
 }
 

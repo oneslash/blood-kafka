@@ -6,6 +6,14 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 ## [Unreleased]
 
+### Added
+
+- `ConsumerConfig.isolation` says if the consumer gets the records of open and aborted transactions.
+
+### Fixed
+
+- The consumer does not return the records of aborted transactions any more. While a transaction is open, it waits with all later records of the partition, also with `Start.Latest`. For the old behaviour, use `isolation: .ReadUncommitted`. `Connection.fetch` still returns all records.
+
 ## [0.3.1] - 2026-12-30
 
 Needs Blood 0.0.28.

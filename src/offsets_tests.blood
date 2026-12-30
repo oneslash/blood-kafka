@@ -47,8 +47,11 @@ test "ListOffsets v6" {
     assert_exact(LIST_OFFSETS, frame)
 
     let w = std.bytes.Bytes.new()
-    write_list_offsets(mut w, orders([(0, -1), (2, -2)]))
+    write_list_offsets(mut w, orders([(0, -1), (2, -2)]), .ReadUncommitted)
     assert w.view_of() == b"\xff\xff\xff\xff\x00\x02\x07orders\x03\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x02\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xfe\x00\x00\x00"
+    let committed = std.bytes.Bytes.new()
+    write_list_offsets(mut committed, orders([(0, -1)]), .ReadCommitted)
+    assert committed.view_of()[4] == 1
 }
 
 test "OffsetFetch v8" {

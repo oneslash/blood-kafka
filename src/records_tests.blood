@@ -10,6 +10,7 @@ priv struct TestBatch {
     base_timestamp: i64 = 1000,
     max_timestamp: i64 = 2000,
     count: i32 = 1,
+    producer_id: i64 = -1,
 }
 
 /// Null key, value "a", no headers.
@@ -22,7 +23,8 @@ priv fn build(b: TestBatch, records: [u8]) -> Vec<u8> {
     body.push_u32_be(b.last_offset_delta.to_u32())
     body.push_u64_be(b.base_timestamp.to_u64())
     body.push_u64_be(b.max_timestamp.to_u64())
-    body.push_bytes(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff") // producer
+    body.push_u64_be(b.producer_id.to_u64())
+    body.push_bytes(b"\xff\xff\xff\xff\xff\xff") // producer epoch, first sequence number
     body.push_u32_be(b.count.to_u32())
     body.push_bytes(records)
 
@@ -141,6 +143,68 @@ test "control batches and compacted batches move the offset" {
     let gap = build(TestBatch { last_offset_delta: 9 }, RECORD_A)
     let rs3 = RecordSet.decode(gap, 0)?
     assert rs3.len() == 1 && rs3.next_offset == 10
+}
+
+/// One batch with one record at each offset: the producer ID and the attributes.
+priv fn from_producers(batches: [(i64, i16)]) -> Vec<u8> {
+    let set: Vec<u8> = []
+    for i in 0..batches.len() {
+        let (producer_id, attributes) = batches[i]
+        set.push_bytes(build(TestBatch { base_offset: i.to_i64(), producer_id, attributes }, RECORD_A))
+    }
+    set
+}
+
+priv fn offsets_without(set: [u8], requested: i64, aborted: [Aborted]) -> Vec<i64> fails { Error } {
+    let rs = RecordSet.decode_committed(set, requested, DEFAULT_MAX_BYTES, aborted)?
+    let all: Vec<i64> = []
+    for i in 0..rs.len() { all.push(rs.record(i).offset) }
+    all.push(rs.next_offset)
+    all
+}
+
+test "the records of aborted transactions are skipped" {
+    let (data, end) = (TRANSACTION_FLAG, TRANSACTION_FLAG | CONTROL_FLAG)
+    let set = from_producers([
+        (7, data), // 0: aborted
+        (8, data),
+        (7, 0), // 2: not in a transaction
+        (8, end),
+        (7, data), // 4: aborted
+        (7, end),
+        (7, data), // 6: the next transaction of the same producer
+        (7, end),
+        (7, data), // 8: aborted
+        (8, data), // 9: aborted
+        (7, end),
+        (8, data), // 11: aborted
+    ])
+    let aborted = [
+        Aborted { producer_id: 7, first_offset: 0 },
+        Aborted { producer_id: 8, first_offset: 9 },
+        Aborted { producer_id: 7, first_offset: 8 },
+    ]
+    // The last number is the next offset.
+    assert offsets_without(set, 0, aborted)? == [1, 2, 6, 12]
+    assert offsets_without(set, 0, [])? == [0, 1, 2, 4, 6, 8, 9, 11, 12]
+
+    // The fetch starts in the middle of an aborted transaction.
+    let second_half = from_producers([(7, data), (7, end), (7, data)])
+    assert offsets_without(second_half, 0, [Aborted { producer_id: 7, first_offset: -5 }])? == [2, 3]
+}
+
+test "an aborted batch is checked, but not decompressed" {
+    let set = from_producers([(7, TRANSACTION_FLAG)])
+    let aborted = [Aborted { producer_id: 7, first_offset: 0 }]
+    let rs = RecordSet.decode_committed(set, 0, 1, aborted)?
+    assert rs.len() == 0 && rs.next_offset == 1
+
+    set[set.len() - 1] ^= 1
+    let error: Option<Error> = try {
+        let _ = RecordSet.decode_committed(set, 0, 1, aborted)?
+        .None
+    } catch { e => .Some(e) }
+    assert error == .Some(.BadCrc)
 }
 
 test "an incomplete last batch is ignored" {

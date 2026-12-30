@@ -5,6 +5,7 @@ priv const MAGIC_V2: u8 = 2
 /// Size of the base offset and the batch length.
 priv const BATCH_PREFIX: u64 = 12
 priv const LOG_APPEND_TIME_FLAG: i16 = 0x08
+priv const TRANSACTION_FLAG: i16 = 0x10
 priv const CONTROL_FLAG: i16 = 0x20
 /// 64 MiB.
 pub const DEFAULT_MAX_BYTES: u64 = 67_108_864
@@ -77,6 +78,14 @@ pub fn RecordSet.decode(set: [u8], requested: i64) -> RecordSet fails { Error } 
 /// At the limit, it also stops after the last good batch, and it fails with `TooLarge` only if the
 /// first batch is larger than the limit.
 pub fn RecordSet.decode_with_limit(set: [u8], requested: i64, max_bytes: u64) -> RecordSet fails { Error } {
+    RecordSet.decode_committed(set, requested, max_bytes, [])?
+}
+
+/// Same as `decode_with_limit`, but without the records of the transactions in `aborted`.
+fn RecordSet.decode_committed(set: [u8], requested: i64, max_bytes: u64, aborted: [Aborted]) -> RecordSet
+    fails { Error }
+{
+    let open = aborted.to_vec()
     let out = RecordSet { data: [], records: [], headers: [], next_offset: requested }
     let r = std.bytes.Reader.new(set)
     while r.remaining() >= BATCH_PREFIX {
@@ -87,7 +96,7 @@ pub fn RecordSet.decode_with_limit(set: [u8], requested: i64, max_bytes: u64) ->
             if base_offset < 0 || length < 0 { fail Error.Malformed }
             let is_complete = length.to_u64() <= r.remaining()
             if is_complete {
-                read_batch(set, read_span(mut r, length.to_u64())?, base_offset, requested, max_bytes, mut out)?
+                read_batch(set, read_span(mut r, length.to_u64())?, base_offset, requested, max_bytes, mut open, mut out)?
             }
             is_complete
         } catch { e => if out.next_offset > requested { false } else { fail e } }
@@ -143,13 +152,15 @@ priv fn reader_at(set: [u8], span: Span) -> std.bytes.Reader from { set } fails 
     r
 }
 
-/// Reads the batch content after the batch length.
+/// Reads the batch content after the batch length. `aborted` has the aborted transactions that did not
+/// end before this batch.
 priv fn read_batch(
     set: [u8],
     batch: Span,
     base_offset: i64,
     requested: i64,
     max_bytes: u64,
+    mut aborted: Vec<Aborted>,
     mut out: RecordSet,
 ) fails { Error } {
     let r = reader_at(set, batch)?
@@ -163,15 +174,23 @@ priv fn read_batch(
     let last_offset_delta = read_i32(mut r)?.to_i64()
     let base_timestamp = read_i64(mut r)?
     let max_timestamp = read_i64(mut r)?
-    let _producer_id = read_i64(mut r)?
+    let producer_id = read_i64(mut r)?
     let _producer_epoch = read_i16(mut r)?
     let _base_sequence = read_i32(mut r)?
     let count = read_i32(mut r)?
     if last_offset_delta < 0 || count < 0 { fail .Malformed }
 
     // Control batches and compacted batches also move the offset.
-    let next_offset = std.num.max(out.next_offset, add(base_offset, last_offset_delta + 1)?)
+    let end = add(base_offset, last_offset_delta + 1)?
+    let next_offset = std.num.max(out.next_offset, end)
     if attributes & CONTROL_FLAG != 0 {
+        // This is the end of a transaction.
+        aborted.retain { a => a.producer_id != producer_id || a.first_offset >= end }
+        out.next_offset = next_offset
+        return
+    }
+    let is_aborted = aborted.find_index { a => a.producer_id == producer_id && a.first_offset < end } is .Some(_)
+    if is_aborted && attributes & TRANSACTION_FLAG != 0 {
         out.next_offset = next_offset
         return
     }

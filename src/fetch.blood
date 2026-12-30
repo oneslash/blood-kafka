@@ -26,6 +26,31 @@ pub struct FetchLimits {
     pub partition_max_bytes: i32 = 1_048_576,
 }
 
+/// What a consumer does with the records of transactions.
+@derive(Copy, Eq, Show)
+pub enum Isolation {
+    /// It gets the records of a transaction only after the commit, and never after an abort. While a
+    /// transaction is open, it waits with all later records of the partition.
+    ReadCommitted,
+    /// It gets all records at once, also those of open and aborted transactions.
+    ReadUncommitted,
+}
+
+/// The value in a request.
+priv fn isolation_level(isolation: Isolation) -> u8 {
+    match isolation {
+        .ReadUncommitted => 0,
+        .ReadCommitted => 1,
+    }
+}
+
+/// A transaction that its producer cancelled. It ends at the next control batch of this producer.
+@derive(Copy, Eq, Show)
+priv struct Aborted {
+    producer_id: i64,
+    first_offset: i64,
+}
+
 @derive(Copy)
 pub struct FetchPartition {
     pub partition: i32,
@@ -33,6 +58,8 @@ pub struct FetchPartition {
     pub high_watermark: i64,
     /// Position in the frame. `.None` is null.
     priv records: Option<Span>,
+    /// Range in `FetchResponse.aborted`.
+    priv aborted: Span,
 }
 
 pub struct FetchTopic {
@@ -45,6 +72,7 @@ pub struct FetchResponse {
     pub correlation_id: i32,
     pub error_code: i16,
     pub topics: Vec<FetchTopic>,
+    priv aborted: Vec<Aborted>,
     priv frame: Vec<u8>,
 }
 
@@ -59,18 +87,19 @@ pub fn FetchResponse.decode(version: i16, move frame: Vec<u8>) -> FetchResponse 
     let _session_id = read_i32(mut r)?
 
     let topics: Vec<FetchTopic> = []
+    let aborted: Vec<Aborted> = []
     for _ in 0..read_len(mut r)? {
         let key = read_topic_key(version, frame, mut r)?
         let partitions: Vec<FetchPartition> = []
         for _ in 0..read_len(mut r)? {
-            partitions.push(read_fetch_partition(mut r)?)
+            partitions.push(read_fetch_partition(mut r, mut aborted)?)
         }
         skip_tags(mut r)?
         topics.push(FetchTopic { key: move key, partitions: move partitions })
     }
     skip_tags(mut r)?
     if !r.is_empty() { fail .Malformed }
-    FetchResponse { correlation_id, error_code, topics: move topics, frame: move frame }
+    FetchResponse { correlation_id, error_code, topics: move topics, aborted: move aborted, frame: move frame }
 }
 
 /// The record batches of one partition, for `RecordSet.decode`. Empty if there are none.
@@ -80,32 +109,45 @@ pub fn FetchResponse.record_set(f: FetchResponse, topic: u64, partition: u64) ->
     f.frame[s.from..s.to]
 }
 
-priv fn read_fetch_partition(mut r: std.bytes.Reader) -> FetchPartition fails { Error } {
+/// The aborted transactions of one partition. Empty with `ReadUncommitted`.
+fn FetchResponse.aborted_in(f: FetchResponse, topic: u64, partition: u64) -> [Aborted] from { f } {
+    let s = f.topics[topic].partitions[partition].aborted
+    f.aborted[s.from..s.to]
+}
+
+priv fn read_fetch_partition(mut r: std.bytes.Reader, mut aborted: Vec<Aborted>) -> FetchPartition fails { Error } {
     let partition = read_i32(mut r)?
     let error_code = read_i16(mut r)?
     let high_watermark = read_i64(mut r)?
     let _last_stable_offset = read_i64(mut r)?
     let _log_start_offset = read_i64(mut r)?
-    // Aborted transactions. Null is the same as empty here.
+    let first_aborted = aborted.len()
+    // Null is the same as empty here.
     for _ in 0..(read_compact_len(mut r)? ?? 0) {
-        let _producer_id = read_i64(mut r)?
-        let _first_offset = read_i64(mut r)?
+        aborted.push(Aborted { producer_id: read_i64(mut r)?, first_offset: read_i64(mut r)? })
         skip_tags(mut r)?
     }
     let _preferred_read_replica = read_i32(mut r)?
     let records: Option<Span> = .None
     if read_compact_len(mut r)? is .Some(n) { records = .Some(read_span(mut r, n)?) }
     skip_tags(mut r)?
-    FetchPartition { partition, error_code, high_watermark, records }
+    let range = Span { from: first_aborted, to: aborted.len() }
+    FetchPartition { partition, error_code, high_watermark, records, aborted: range }
 }
 
 /// Request body, v12 to v18.
-priv fn write_fetch(mut w: std.bytes.Bytes, version: i16, topics: [FetchTopicRequest], limits: FetchLimits) {
+priv fn write_fetch(
+    mut w: std.bytes.Bytes,
+    version: i16,
+    topics: [FetchTopicRequest],
+    limits: FetchLimits,
+    isolation: Isolation,
+) {
     if version < 15 { write_i32(mut w, -1) } // replica ID: a client
     w.push_u32_be(limits.max_wait_ms)
     write_i32(mut w, limits.min_bytes)
     write_i32(mut w, limits.max_bytes)
-    w.push_byte(0) // isolation level: read uncommitted
+    w.push_byte(isolation_level(isolation))
     write_i32(mut w, 0) // session ID
     write_i32(mut w, -1) // session epoch: no session
     write_len(mut w, topics.len())
