@@ -8,7 +8,12 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 ### Added
 
+- **Consumer groups:** with `ConsumerConfig.share_partitions`, Kafka shares the partitions between the consumers of a group, and moves them if a consumer comes or goes. This needs Kafka 4.0 or newer. `Consumer.keep_alive` is for programs that need long for their records. See "Share the partitions of a group" in the README.
 - `ConsumerConfig.isolation` says if the consumer gets the records of open and aborted transactions.
+
+### Changed
+
+- `Consumer.close` needs `std.sys.Dns`, `std.sys.Clock` and `std.sys.Random` too, because it can leave a group.
 
 ### Fixed
 

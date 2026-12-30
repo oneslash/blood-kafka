@@ -1,0 +1,240 @@
+/// The checks for `share_partitions`. All consumers use the group "shared" and topic "shared", which has 6
+/// partitions on 2 brokers. Kafka removes a silent consumer after 8 seconds.
+namespace broker_tests
+
+priv const UNKNOWN_MEMBER_ID: i16 = 25
+
+priv fn test_sharing(can_share: bool)
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio,
+    }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    if !can_share {
+        let error: Option<kafka.Error> = try {
+            open_shared()?.close()
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.UnsupportedVersion)
+        passed("Kafka 3 cannot share partitions, and open fails")
+        return
+    }
+    let p = open_producer()?
+    defer p.close()
+    // How often the consumers got each number.
+    let copies: Vec<u64> = []
+    let a = open_shared()?
+    defer a.close()
+    one_leaves(mut p, mut a, mut copies)?
+    passed("two consumers share the partitions, and after one leaves, the other one has all of them")
+    one_freezes(mut p, mut a, mut copies)?
+    passed("a consumer freezes, and the other one gets its partitions and the records after the last commit")
+    long_work(mut p, mut a, mut copies)?
+    passed("a consumer works for a long time, and keep_alive keeps its partitions")
+    more_partitions(mut a, mut copies)?
+    passed("the topic gets two partitions, and the consumer reads them")
+    together_with_java(mut p, mut a, mut copies)?
+    passed("a Java consumer and our consumer share the partitions")
+}
+
+/// ConsumerGroupHeartbeat v1 came with Kafka 4.0.
+priv fn can_share_partitions() -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    !std.text.starts_with(in_container("${TOOLS}/kafka-topics.sh --version 2>/dev/null")?, "3.")
+}
+
+priv fn open_shared() -> kafka.Consumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:19093", "localhost:19092"],
+        topics: [kafka.ConsumerTopic { name: "shared" }],
+        start: .Earliest,
+        group: .Some("shared"),
+        share_partitions: true,
+        // One thread uses two consumers, so they must not wait long for each other.
+        limits: kafka.FetchLimits { max_wait_ms: 100 },
+    })?
+}
+
+/// Sends the next `count` numbers.
+priv fn send_next(mut p: kafka.Producer, mut copies: Vec<u64>, count: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let first = copies.len()
+    for _ in 0..count { copies.push(0) }
+    let _ = send_numbers(mut p, "shared", first, first + count - 1)?
+}
+
+/// Calls `poll` one time, and returns the number of records.
+priv fn take(mut c: kafka.Consumer, mut copies: Vec<u64>) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.PollError }
+{
+    let count: u64 = 0
+    for p in c.poll()? {
+        for i in 0..p.records.len() { copies[std.text.parse_u64(text(p.records.record(i).value)) ?? 0] += 1 }
+        count += p.records.len()
+    }
+    count
+}
+
+/// Calls `poll` and `commit` until this consumer or the others have all numbers. Returns the seconds.
+priv fn take_all(mut c: kafka.Consumer, mut copies: Vec<u64>) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let start = std.sys.Clock.now()
+    while copies.contains(0) {
+        assert std.sys.Clock.now() - start < 30 * SECOND
+        let _ = take(mut c, mut copies)?
+        c.commit()?
+    }
+    (std.sys.Clock.now() - start) / SECOND
+}
+
+/// Sends numbers until both consumers get some of the same 60 numbers. At the end, they have all numbers.
+priv fn until_both_work(mut p: kafka.Producer, mut a: kafka.Consumer, mut b: kafka.Consumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let end = std.sys.Clock.now() + 30 * SECOND
+    let (from_a, from_b): (u64, u64) = (0, 0)
+    while from_a == 0 || from_b == 0 || copies.contains(0) {
+        assert std.sys.Clock.now() < end
+        if !copies.contains(0) {
+            send_next(mut p, mut copies, 60)?
+            from_a = 0
+            from_b = 0
+        }
+        from_a += take(mut a, mut copies)?
+        a.commit()?
+        from_b += take(mut b, mut copies)?
+        b.commit()?
+    }
+}
+
+priv fn one_leaves(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    send_next(mut p, mut copies, 60)?
+    let _ = take_all(mut a, mut copies)?
+    {
+        let b = open_shared()?
+        defer b.close()
+        until_both_work(mut p, mut a, mut b, mut copies)?
+        send_next(mut p, mut copies, 60)?
+    }
+    // Kafka did not wait until the consumer was silent for 8 seconds.
+    assert take_all(mut a, mut copies)? < 6
+    // Both called `commit` after each `poll`, so nobody got a record two times.
+    for n in copies { assert n == 1 }
+}
+
+priv fn one_freezes(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let b = open_shared()?
+    defer b.close()
+    until_both_work(mut p, mut a, mut b, mut copies)?
+    let first = copies.len()
+    send_next(mut p, mut copies, 60)?
+    // It gets records, but it does not save its position.
+    let from_b = Vec.filled<u64>(copies.len(), 0)
+    while take(mut b, mut from_b)? == 0 {}
+    // The other one gets all numbers.
+    let _ = take_all(mut a, mut copies)?
+    for n in copies[first..] { assert n == 1 }
+
+    let refused: Option<kafka.Error> = try {
+        b.commit()?
+        .None
+    } catch { e => .Some(e) }
+    assert refused == .Some(.Broker(UNKNOWN_MEMBER_ID))
+    // It joins again.
+    until_both_work(mut p, mut a, mut b, mut copies)?
+    for n in copies { assert n == 1 }
+}
+
+priv fn long_work(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let b = open_shared()?
+    defer b.close()
+    until_both_work(mut p, mut a, mut b, mut copies)?
+    send_next(mut p, mut copies, 60)?
+    while take(mut b, mut copies)? == 0 {}
+    let end = std.sys.Clock.now() + 10 * SECOND
+    while std.sys.Clock.now() < end {
+        b.keep_alive()?
+        let _ = take(mut a, mut copies)?
+        a.commit()?
+    }
+    b.commit()?
+    while copies.contains(0) {
+        assert std.sys.Clock.now() < end + 20 * SECOND
+        let _ = take(mut b, mut copies)?
+        b.commit()?
+    }
+    for n in copies { assert n == 1 }
+}
+
+priv fn more_partitions(mut a: kafka.Consumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    // If Kafka is slow, the tool sends its request two times, and then it fails.
+    let alter = "${TOOLS}/kafka-topics.sh ${SERVER} --alter --topic shared --partitions 8"
+    let _ = in_container("${alter} || ${TOOLS}/kafka-topics.sh ${SERVER} --describe --topic shared | grep 'Partition: 7'")?
+    let first = copies.len()
+    for _ in 0..200 { copies.push(0) }
+    java_writes("shared", first, first + 199)?
+    let _ = take_all(mut a, mut copies)?
+    for n in copies { assert n == 1 }
+    let saved = java_describes("shared")?
+    assert saved.len() == 8
+    for (offset, end) in saved { assert offset == end && offset != "0" }
+}
+
+/// The Java consumer saves its position every 5 seconds, so a record can come two times.
+priv fn together_with_java(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let settings = "--topic shared --group shared --consumer-property group.protocol=consumer"
+    let consumer = "${TOOLS}/kafka-console-consumer.sh ${SERVER} ${settings}"
+    let _ = docker(["compose", "exec", "-d", "kafka", "sh", "-c", "echo $$$$ > /tmp/java.pid; exec ${consumer} > /tmp/java.out 2>/tmp/java.err"])?
+    let end = std.sys.Clock.now() + 60 * SECOND
+    // Until both get records of the same 60 numbers.
+    let (from_a, from_java): (u64, u64) = (0, 0)
+    while from_a == 0 || from_java == 0 {
+        assert std.sys.Clock.now() < end
+        let first = copies.len()
+        send_next(mut p, mut copies, 60)?
+        from_a = 0
+        from_java = 0
+        while copies.contains(0) {
+            assert std.sys.Clock.now() < end
+            from_a += take(mut a, mut copies)?
+            a.commit()?
+            let java = in_container("cat /tmp/java.out")?
+            for n in std.text.split_whitespace(java) {
+                let i = std.text.parse_u64(n) ?? 0
+                if i >= first && copies[i] == 0 {
+                    copies[i] = 1
+                    from_java += 1
+                }
+            }
+        }
+    }
+    // The Java consumer leaves, and then we get everything.
+    let _ = in_container("kill $$(cat /tmp/java.pid)")?
+    send_next(mut p, mut copies, 60)?
+    let first = copies.len() - 60
+    let _ = take_all(mut a, mut copies)?
+    for n in copies[first..] { assert n == 1 }
+}

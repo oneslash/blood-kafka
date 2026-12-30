@@ -29,6 +29,12 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS: 4
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # Kafka 4: a consumer that shares partitions sends a heartbeat every second, and Kafka removes it
+      # after 8 seconds without one. The defaults are 5 and 45.
+      KAFKA_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS: 1000
+      KAFKA_GROUP_CONSUMER_MIN_HEARTBEAT_INTERVAL_MS: 1000
+      KAFKA_GROUP_CONSUMER_SESSION_TIMEOUT_MS: 8000
+      KAFKA_GROUP_CONSUMER_MIN_SESSION_TIMEOUT_MS: 8000
       # The other broker becomes the leader 3 seconds after a broker is killed. The default is 9.
       KAFKA_BROKER_SESSION_TIMEOUT_MS: 3000
       KAFKA_BROKER_HEARTBEAT_INTERVAL_MS: 500

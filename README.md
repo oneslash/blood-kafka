@@ -12,14 +12,14 @@ without C libraries. It has a producer and a consumer.
 - **Producer**: sends to all brokers at the same time. A key goes to the same partition as with the
   Java client. After a problem, it sends the records again, and Kafka does not store them two times
   (idempotent producer).
-- **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. You choose the
-  partitions of each consumer.
+- **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. Kafka can share the
+  partitions between the consumers of a group (Kafka 4.0 or newer), or you choose them.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
-- **Kafka versions**: CI tests it with Kafka 3.8.1 and 4.4.0.
+- **Kafka versions**: CI tests it with Kafka 3.8.1, 4.0.0 and 4.4.0.
 
-Not supported: automatic sharing of partitions in a group, transactions in the producer, background
-sending, TLS 1.2, client certificates, OAuth and Kerberos.
+Not supported: transactions in the producer, background sending, the old group protocol of Kafka 3,
+TLS 1.2, client certificates, OAuth and Kerberos.
 
 ## Install
 
@@ -126,6 +126,36 @@ pub fn main()
   use `isolation: .ReadUncommitted`.
 - If one batch needs more than 64 MiB after decompression, `poll` fails with `TooLarge`. Then use a
   higher `max_records_bytes`.
+
+## Share the partitions of a group
+
+With `share_partitions: true`, Kafka shares all partitions of the topics between the consumers of the
+group. If a consumer comes or goes, Kafka moves some partitions. This needs Kafka 4.0 or newer, and
+`open` fails with `UnsupportedVersion` on older versions.
+
+```blood
+let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
+    hosts: ["localhost:9092"],
+    topics: [kafka.ConsumerTopic { name: "events" }],
+    start: .Earliest,
+    group: .Some("my-group"),
+    share_partitions: true,
+})?
+```
+
+- Call `commit` after each `poll`, as in the example above. The next `poll` can give partitions to other
+  consumers, and they start at the last `commit`. So no record is lost, but a consumer can get some
+  records again.
+- Kafka removes a consumer that is silent for some time, by default 45 seconds. `poll` and `commit` tell
+  Kafka that the consumer works. If you need longer for the records of one `poll`, call
+  `consumer.keep_alive()?` during this work, for example after each record.
+- If `commit` or `keep_alive` fails with `Broker(25)`, `Broker(69)` or `Broker(110)`, Kafka removed the
+  consumer from the group. Other consumers get the records since the last `commit` again. Call `poll` to
+  join the group again.
+- `close` leaves the group, and the other consumers get the partitions soon. After a crash, this takes
+  as long as Kafka waits for a silent consumer.
+- Consumers with and without `share_partitions` cannot use the same group at the same time. Java
+  consumers can be in the group if they use `group.protocol=consumer`.
 
 ## TLS and login
 

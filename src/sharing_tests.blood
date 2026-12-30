@@ -1,0 +1,509 @@
+/// A `Consumer` with `share_partitions`. Broker 1 is the coordinator of group "g", and the leader of all
+/// partitions of topic "t".
+namespace kafka
+
+priv const TOPIC_AUTHORIZATION_FAILED: i16 = 29
+
+/// Is in the group with epoch 2, and reads these partitions from offset 10.
+priv fn sharing(start: Start, owned: [i32]) -> Consumer needs { std.sys.Clock } {
+    let c = consumer(start, .Some("g"))
+    c.share = true
+    c.member = member(2, owned, owned)
+    c.member.heartbeat_at = deadline_after(5_000)
+    c.first_partitions = [part(0), part(1)]
+    c.coordinator = .Some(address_of(1))
+    c.positions = []
+    c.order = []
+    for p in owned {
+        c.order.push(c.positions.len())
+        c.positions.push(position(p, 1, 10))
+    }
+    c
+}
+
+/// Heartbeat v1: all partitions of the member.
+priv fn assigned(epoch: i32, partitions: [i32]) -> Vec<u8> {
+    let all: Vec<GroupPartition> = []
+    for p in partitions { all.push(part(p)) }
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00") // tags, throttle, error, no message, no member ID
+    write_i32(mut w, epoch)
+    write_i32(mut w, 5000)
+    w.push_byte(1)
+    write_group_partitions(mut w, all)
+    w.push_bytes(b"\x00\x00")
+    w.into_vec()
+}
+
+priv fn refused(code: i16) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00")
+    write_i16(mut w, code)
+    w.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\x00")
+    w.into_vec()
+}
+
+priv fn heartbeat_of(epoch: i32, owned: [i32]) -> (i16, Vec<u8>) {
+    let topics: Vec<str> = if epoch == LEAVE { [] } else { ["t"] }
+    heartbeat_with(epoch, topics, owned)
+}
+
+priv fn heartbeat_with(epoch: i32, topics: [str], owned: [i32]) -> (i16, Vec<u8>) {
+    let w = std.bytes.Bytes.new()
+    write_heartbeat(mut w, "g", "member-a", epoch, topics, member(epoch, owned, []).owned)
+    (CONSUMER_GROUP_HEARTBEAT, w.into_vec())
+}
+
+priv fn member_saved_of(epoch: i32, partitions: [i32]) -> (i16, Vec<u8>) {
+    let wanted: Vec<(i32, i64)> = []
+    for p in partitions { wanted.push((p, 0)) }
+    let w = std.bytes.Bytes.new()
+    write_offset_fetch(mut w, "g", .Some(member(epoch, [], [])), offsets_of(wanted))
+    (OFFSET_FETCH, w.into_vec())
+}
+
+priv fn member_commit_of(epoch: i32, partitions: [(i32, i64)]) -> (i16, Vec<u8>) {
+    let w = std.bytes.Bytes.new()
+    write_offset_commit(mut w, 10, "g", .Some(member(epoch, [], [])), offsets_of(partitions))
+    (OFFSET_COMMIT, w.into_vec())
+}
+
+priv fn metadata_request() -> (i16, Vec<u8>) {
+    let w = std.bytes.Bytes.new()
+    write_metadata(mut w, ["t"])
+    (METADATA, w.into_vec())
+}
+
+priv fn keep_alive_error(mut c: Consumer) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        c.keep_alive()?
+        .None
+    } catch { e => .Some(e) }
+}
+
+/// Partition and next offset.
+priv fn positions_of(c: Consumer) -> Vec<(i32, i64)> {
+    let all: Vec<(i32, i64)> = []
+    for p in c.positions {
+        assert c.member.owned.contains(key_of(p))
+        all.push((p.partition, p.offset))
+    }
+    assert c.member.owned.len() == all.len() && c.order.len() == all.len()
+    all
+}
+
+test "open joins the group, and starts at the saved offsets" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Latest, [])
+        defer c.close()
+        c.member = member(JOIN, [], [])
+        c.first_partitions = []
+        c.coordinator = .None
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+
+        one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+        one.answer(coordinator_is(1))
+        // A new cluster needs some time.
+        one.answer(refused(COORDINATOR_LOAD_IN_PROGRESS))
+        one.answer(coordinator_is(1))
+        one.answer(assigned(2, [0, 2]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+        one.answer(offsets_answer(OFFSET_FETCH, [(0, 0, 7), (2, 0, -1)]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(2, 0, 50)]))
+        c.prepare()?
+        assert positions_of(c) == [(0, 7), (2, 50)]
+        assert c.first_partitions == [part(0), part(1), part(2)]
+        let sent = one.requests()?
+        assert sent.len() == 8 && sent[2] == heartbeat_of(JOIN, []) && sent[4] == heartbeat_of(JOIN, [])
+        assert sent[6] == member_saved_of(2, [0, 2]) && sent[7] == (LIST_OFFSETS, list_of([(2, -1)]))
+
+        // The next poll does not need a heartbeat.
+        one.answer(fetched([(0, 0, records_from(7, 1)?), (2, 0, [])]))
+        assert poll_summary(mut c) == .Ok([(0, 7, 1)])
+        assert one.requests()? == [(FETCH, fetch_of([(0, 7), (2, 50)], 500))]
+    }
+}
+
+test "poll gives a partition back at once, and gets a new one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Latest, [0, 1])
+        defer c.close()
+        c.member.heartbeat_at = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+
+        one.answer(assigned(2, [1]))
+        one.answer(assigned(3, [1]))
+        one.answer(fetched([(1, 0, records_from(10, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(1, 10, 1)])
+        assert positions_of(c) == [(1, 11)]
+        // The second heartbeat tells Kafka that partition 0 is free.
+        assert one.requests()? == [
+            heartbeat_of(2, [0, 1]), heartbeat_of(2, [1]), (FETCH, fetch_of([(1, 10)], 500)),
+        ]
+
+        // The topic got partition 2 after `open`, so `Latest` does not skip its records. Partition 0 is old.
+        c.member.heartbeat_at = 0
+        one.answer(assigned(4, [0, 1, 2]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+        one.answer(offsets_answer(OFFSET_FETCH, [(0, 0, -1), (2, 0, -1)]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 90)]))
+        one.answer(fetched([(0, 0, []), (1, 0, []), (2, 0, records_from(0, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(2, 0, 1)])
+        assert positions_of(c) == [(1, 11), (0, 90), (2, 1)]
+        let sent = one.requests()?
+        assert sent[0] == heartbeat_of(3, [1]) && sent[1] == metadata_request() && sent[2] == member_saved_of(4, [0, 2])
+        assert sent[4] == (FETCH, fetch_of([(1, 11), (0, 90), (2, 0)], 500))
+    }
+}
+
+test "poll gives partitions back before it starts with new ones" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Fail, [0, 1])
+        defer c.close()
+        c.member.heartbeat_at = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(assigned(2, [1, 2]))
+        one.answer(assigned(3, [1, 2]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+        one.answer(offsets_answer(OFFSET_FETCH, [(2, 0, -1)]))
+        one.answer(fetched([(1, 0, [])]))
+        // With `Fail`, the caller must choose the offset, also for a partition that is newer than `open`.
+        assert poll_error(mut c) == in_partition(.NoOffset, 2, NO_OFFSET)
+        let sent = one.requests()?
+        assert sent[1] == heartbeat_of(2, [1]) && sent[2] == metadata_request()
+    }
+}
+
+test "commit and keep_alive do not move partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [0, 1])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+
+        // It is not time for a heartbeat.
+        c.keep_alive()?
+        assert one.requests()?.is_empty()
+
+        c.member.heartbeat_at = 0
+        one.answer(assigned(2, [1]))
+        c.keep_alive()?
+        c.keep_alive()?
+        assert positions_of(c) == [(0, 10), (1, 10)]
+        assert one.requests()? == [heartbeat_of(2, [0, 1])]
+
+        // The program can still save the records that it has.
+        c.member.heartbeat_at = 0
+        one.answer(assigned(2, [1]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 0, 0)]))
+        c.commit()?
+        assert one.requests()? == [heartbeat_of(2, [0, 1]), metadata_request(), member_commit_of(2, [(0, 10), (1, 10)])]
+
+        // Also if there is nothing to save.
+        c.member.heartbeat_at = 0
+        one.answer(assigned(2, [1]))
+        c.commit()?
+        assert one.requests()? == [heartbeat_of(2, [0, 1])]
+
+        // The next poll moves the partition, but it does not need a heartbeat to know this.
+        one.answer(assigned(3, [1]))
+        one.answer(fetched([(1, 0, records_from(10, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(1, 10, 1)])
+        assert one.requests()?[0] == heartbeat_of(2, [1])
+    }
+}
+
+test "without partitions, poll waits and sends heartbeats" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [])
+        defer c.close()
+        c.limits.max_wait_ms = 12_000
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let before = std.sys.Clock.now()
+        for _ in 0..2 { one.answer(assigned(2, [])) }
+        assert poll_summary(mut c) == .Ok([])
+        assert std.sys.Clock.now() - before == 12_000_000_000
+        assert one.requests()? == [heartbeat_of(2, []), heartbeat_of(2, [])]
+
+        // Partitions come during the wait.
+        one.answer(assigned(3, [0]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(OFFSET_FETCH, [(0, 0, 5)]))
+        one.answer(fetched([(0, 0, records_from(5, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 5, 1)])
+        assert std.sys.Clock.now() - before == 15_000_000_000
+    }
+}
+
+test "without partitions, poll does not ask a coordinator that moves all the time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [])
+        defer c.close()
+        c.member = member(JOIN, [], [])
+        c.coordinator = .None
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // Every 100 ms, for 500 ms.
+        for _ in 0..5 {
+            one.answer(coordinator_is(1))
+            one.answer(refused(COORDINATOR_LOAD_IN_PROGRESS))
+        }
+        let before = std.sys.Clock.now()
+        assert poll_summary(mut c) == .Ok([])
+        assert std.sys.Clock.now() - before == 500_000_000
+        assert one.requests()?.len() == 10
+    }
+}
+
+test "the brokers do not know a new partition yet" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [0])
+        defer c.close()
+        c.member.assigned.push(part(2))
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(fetched([(0, 0, records_from(10, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+        assert one.requests()? == [metadata_request(), (FETCH, fetch_of([(0, 10)], 500))]
+
+        // One broker does not know the topic at all. This is not a new topic, so nothing changes.
+        let unknown = metadata_with(NO_TOPIC_ID, [])
+        let at = (unknown.view_of().find_index { b => b == b"t"[0] }) ?? 0
+        unknown[at - 2] = UNKNOWN_TOPIC_OR_PARTITION.to_u8()
+        one.answer(unknown)
+        one.answer(unknown)
+        assert poll_summary(mut c) == .Err(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
+        assert positions_of(c) == [(0, 11)]
+    }
+}
+
+test "a closed connection is not used for the group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        one.close()
+        // It connects again, and then the name of the broker is unknown.
+        let e: Option<Error> = try {
+            let _ = c.member_peer(deadline_after(1_000))?
+            .None
+        } catch { e => .Some(e) }
+        assert e == .Some(.HostNotFound)
+    }
+}
+
+test "a fetch does not wait longer than the next heartbeat" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [0])
+        defer c.close()
+        c.limits.max_wait_ms = 12_000
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(fetched([(0, 0, records_from(10, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+        assert one.requests()? == [(FETCH, fetch_of([(0, 10)], 5000))]
+    }
+}
+
+test "poll joins again after Kafka removed the consumer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for code in [UNKNOWN_MEMBER_ID, GROUP_ID_NOT_FOUND, FENCED_MEMBER_EPOCH] {
+            let c = sharing(.Earliest, [0, 1])
+            defer c.close()
+            c.member.heartbeat_at = 0
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(refused(code))
+            if code == FENCED_MEMBER_EPOCH { one.answer(assigned(LEAVE, [])) }
+            one.answer(assigned(7, [1]))
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            // Another consumer read partition 1 up to offset 30.
+            one.answer(offsets_answer(OFFSET_FETCH, [(1, 0, 30)]))
+            one.answer(fetched([(1, 0, records_from(30, 1)?)]))
+            assert poll_summary(mut c) == .Ok([(1, 30, 1)])
+            assert positions_of(c) == [(1, 31)]
+
+            let sent = one.requests()?
+            let joined: u64 = if code == FENCED_MEMBER_EPOCH { 2 } else { 1 }
+            assert sent[0] == heartbeat_of(2, [0, 1]) && sent[joined] == heartbeat_of(JOIN, [])
+            if joined == 2 { assert sent[1] == heartbeat_with(LEAVE, ["t"], []) }
+            assert sent[joined + 2] == member_saved_of(7, [1])
+        }
+    }
+}
+
+test "commit and keep_alive fail after Kafka removed the consumer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [0, 1])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, UNKNOWN_MEMBER_ID, 0), (1, UNKNOWN_MEMBER_ID, 0)]))
+        assert commit_error(mut c) == .Some(.Broker(UNKNOWN_MEMBER_ID))
+        assert positions_of(c).is_empty() && c.member.epoch == JOIN
+
+        for by_commit in [true, false] {
+            let next = sharing(.Earliest, [0, 1])
+            defer next.close()
+            next.member.heartbeat_at = 0
+            next.report(.BadCrc, .Some(1))
+            let b = fake_broker(mut next.cluster, 1)?
+            defer b.close()
+            b.answer(refused(FENCED_MEMBER_EPOCH))
+            let e = if by_commit { commit_error(mut next) } else { keep_alive_error(mut next) }
+            assert e == .Some(.Broker(FENCED_MEMBER_EPOCH))
+            assert positions_of(next).is_empty() && next.member.epoch == LEAVE
+            // This was about a partition that is gone.
+            assert next.problem is .None
+            assert b.requests()?.len() == 1
+        }
+    }
+}
+
+test "commit gets the new epoch and tries again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 113, 0)]))
+        one.answer(assigned(3, [0]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0)]))
+        c.commit()?
+        let sent = one.requests()?
+        assert sent[1] == member_commit_of(2, [(0, 10)]) && sent[2] == heartbeat_of(2, [0]) && sent[4] == member_commit_of(3, [(0, 10)])
+    }
+}
+
+test "poll reads while the coordinator moves, and fails if this takes too long" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [0])
+        defer c.close()
+        c.member.heartbeat_at = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(refused(NOT_COORDINATOR))
+        one.answer(fetched([(0, 0, records_from(10, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+        // The limit is `timeout_ms`, which is one second here.
+        std.sys.Clock.sleep(std.time.millis(1_000))
+        one.answer(coordinator_is(1))
+        one.answer(refused(NOT_COORDINATOR))
+        one.answer(fetched([(0, 0, records_from(11, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 11, 1)])
+        assert poll_error(mut c) == .Some(PollError { error: .Broker(NOT_COORDINATOR), partition: .None })
+
+        // After an answer, the time starts again.
+        for answer in [assigned(2, [0]), refused(NOT_COORDINATOR)] {
+            c.member.heartbeat_at = 0
+            one.answer(coordinator_is(1))
+            one.answer(answer)
+            one.answer(fetched([(0, 0, [])]))
+            c.limits.max_wait_ms = 0
+            c.coordinator = .None
+            assert poll_summary(mut c) == .Ok([])
+        }
+    }
+}
+
+test "poll fails at once if Kafka refuses the group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [0])
+        defer c.close()
+        c.member.heartbeat_at = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(refused(TOPIC_AUTHORIZATION_FAILED))
+        one.answer(fetched([(0, 0, [])]))
+        assert poll_error(mut c) == .Some(PollError { error: .Broker(TOPIC_AUTHORIZATION_FAILED), partition: .None })
+    }
+}
+
+test "a partition from Kafka waits until its saved offset is known" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [])
+        defer c.close()
+        c.member.assigned = [part(0)]
+        c.limits.max_wait_ms = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(OFFSET_FETCH, [(0, STALE_MEMBER_EPOCH, 0)]))
+        assert poll_summary(mut c) == .Ok([])
+        assert positions_of(c).is_empty()
+
+        one.answer(assigned(3, [0]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(OFFSET_FETCH, [(0, 0, 8)]))
+        one.answer(fetched([(0, 0, [])]))
+        assert poll_summary(mut c) == .Ok([])
+        assert positions_of(c) == [(0, 8)]
+        assert one.requests()?[4] == member_saved_of(3, [0])
+    }
+}
+
+test "a topic is created again, and Kafka shares its new partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [0, 1])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // `commit` must not save the old offsets for the new topic.
+        one.answer(metadata_with(b"fedcba9876543210", [1, 1, 1]))
+        c.commit()?
+        assert positions_of(c).is_empty()
+        assert one.requests()? == [metadata_request()]
+    }
+}
+
+test "close leaves the group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for epoch in [2i32, JOIN, LEAVE] {
+            let one = {
+                let c = sharing(.Earliest, [])
+                defer c.close()
+                c.member.epoch = epoch
+                let b = fake_broker(mut c.cluster, 1)?
+                if epoch == 2 { b.answer(assigned(LEAVE, [])) }
+                b
+            }
+            defer one.close()
+            let want: Vec<(i16, Vec<u8>)> = if epoch == 2 { [heartbeat_of(LEAVE, [])] } else { [] }
+            assert one.requests()? == want
+        }
+    }
+}
+
+priv fn sharing_error(move group: Option<str>, move partitions: Vec<i32>) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let topics: Vec<ConsumerTopic> = [ConsumerTopic { name: "t", partitions: move partitions }]
+        let c = Consumer.open(ConsumerConfig {
+            hosts: ["unknown.test:9092"], topics: move topics, start: .Earliest, group: move group, share_partitions: true,
+        })?
+        c.close()
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "share_partitions needs a group and all partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        assert !ConsumerConfig { hosts: [], topics: [], start: .Latest }.share_partitions
+        assert sharing_error(.None, []) == .Some(.InvalidInput)
+        assert sharing_error(.Some(""), []) == .Some(.InvalidInput)
+        assert sharing_error(.Some("g"), [0]) == .Some(.InvalidInput)
+        assert sharing_error(.Some("g"), []) == .Some(.HostNotFound)
+    }
+}

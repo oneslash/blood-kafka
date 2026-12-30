@@ -33,8 +33,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.8.1 uses topic names and an older ApiVersions. 4.4.0 uses topic IDs.
-        kafka: ["3.8.1", "4.4.0"]
+        # 3.8.1 uses topic names and an older ApiVersions. 4.0.0 is the first version that shares
+        # partitions. 4.4.0 uses topic IDs in all requests.
+        kafka: ["3.8.1", "4.0.0", "4.4.0"]
     steps:
       - uses: actions/checkout@v7
       - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
