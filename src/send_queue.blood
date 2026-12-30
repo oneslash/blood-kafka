@@ -1,0 +1,476 @@
+/// Sends the records of many tasks together, in the background.
+namespace kafka
+
+/// Kafka refuses a batch of more than about 1 MB.
+priv const MAX_BATCH_BYTES: u64 = 900_000
+/// The limit for all batches of one round. Kafka closes the connection after a request of more than 100 MB.
+priv const MAX_ROUND_BYTES: u64 = 16_000_000
+/// About the memory for a record without its key, value and headers. It needs less space in a batch.
+priv const RECORD_BYTES: u64 = 64
+
+/// Where Kafka stored a record.
+@derive(Copy, Eq, Show)
+pub struct Stored {
+    pub partition: i32,
+    pub offset: i64,
+}
+
+priv struct QueueItem {
+    /// `.None` is a `flush`.
+    record: Option<ProducerRecord>,
+    /// The part of `max_bytes` for this record.
+    bytes: u64,
+    /// `.None` is a `push`.
+    reply: Option<std.sync.Sink<Result<Stored, Error>>>,
+}
+
+/// Takes records from many tasks. While Kafka stores some of them, the next records collect, and then go
+/// together in the next request. So it is also fast if each task sends only one record at a time.
+///
+/// One task calls `run`, and all other tasks call `push` or `send`. At the end, call `finish`, wait for
+/// the end of `run`, and then call `close`.
+///
+/// Records with the same key keep their order if one task sends them.
+pub struct SendQueue {
+    /// Empty while `run` uses it.
+    priv producer: std.sync.Channel<Producer>,
+    priv items: std.sync.Channel<QueueItem>,
+    priv max_bytes: u64,
+    /// The free part of `max_bytes`.
+    priv free: std.sync.Semaphore,
+    /// Always empty and open. Only a cancelled task sees it as closed.
+    priv never: std.sync.Channel<()>,
+}
+
+/// The queue uses at most about `max_bytes` for the records that Kafka does not have yet. The Java client
+/// uses 32 MB.
+pub fn SendQueue.new(move producer: Producer, max_bytes: u64) -> SendQueue needs { std.sys.Net, std.sys.Poll } {
+    let q = SendQueue {
+        producer: std.sync.Channel.new(1),
+        items: std.sync.Channel.unbounded(),
+        max_bytes,
+        free: std.sync.Semaphore.new(max_bytes),
+        never: std.sync.Channel.new(1),
+    }
+    match q.producer.try_send(move producer) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => item.close()
+        .Err(.Closed { item }) => item.close()
+    }
+    q
+}
+
+/// Closes the producer. Call it after the end of `run`. Records that are still in the queue are lost.
+pub fn SendQueue.close(move q: SendQueue) needs { std.sys.Net, std.sys.Poll } {
+    let SendQueue { producer, items, max_bytes: _, free: _, never } = move q
+    std.sync.Channel.close_drain(move items) { move item =>
+        let QueueItem { record: _, bytes: _, reply } = move item
+        answer_and_release(move reply, .Err(.Closed))
+    }
+    std.sync.Channel.close_drain(move producer) { move p => p.close() }
+    never.release()
+}
+
+/// Adds a record, and does not wait for Kafka. If Kafka does not store it, `run` calls its `failed`
+/// function, and the next `flush` fails.
+///
+/// It waits while the queue is full. Fails with `Closed` after `finish`, or if `run` ended.
+pub fn SendQueue.push(q: SendQueue, move record: ProducerRecord) fails { Error } { q.add(.Some(move record), .None)? }
+
+/// Adds a record, and waits until Kafka has it.
+///
+/// After an error like `Closed` or `TimedOut`, you cannot know if Kafka has the record.
+pub fn SendQueue.send(q: SendQueue, move record: ProducerRecord) -> Stored fails { Error } {
+    q.ask(.Some(move record))?
+}
+
+/// Waits until there is a result for all records that came before it, from all tasks. Fails with the first
+/// error of a `push` since the last `flush`.
+pub fn SendQueue.flush(q: SendQueue) fails { Error } { let _ = q.ask(.None)? }
+
+/// The queue takes no new records. `run` ends after it sent the rest.
+pub fn SendQueue.finish(q: SendQueue) { q.items.close() }
+
+priv fn SendQueue.ask(q: SendQueue, move record: Option<ProducerRecord>) -> Stored fails { Error } {
+    let replies: std.sync.Channel<Result<Stored, Error>> = std.sync.Channel.new(1)
+    defer replies.release()
+    q.add(move record, .Some(replies.sink()))?
+    let result = replies.recv() catch { std.sync.ChannelClosed { .. } => fail .Closed }
+    result?
+}
+
+fn SendQueue.add(
+    q: SendQueue,
+    move record: Option<ProducerRecord>,
+    move reply: Option<std.sync.Sink<Result<Stored, Error>>>,
+) fails { Error } {
+    let bytes = if record is .Some(r) { std.num.min(size_of(r), q.max_bytes) } else { 0 }
+    while !q.free.acquire_timeout(bytes, std.time.millis(TRY_AGAIN_MS.to_i64())) {
+        if q.items.is_closed() || q.is_cancelled() {
+            answer_and_release(move reply, .Err(.Closed))
+            fail .Closed
+        }
+    }
+    let item = QueueItem { record: move record, bytes, reply: move reply }
+    let refused = match q.items.send(move item) {
+        .Ok(_) => return
+        .Err(.Full { item }) => item
+        .Err(.Closed { item }) => item
+    }
+    let QueueItem { record: _, bytes: _, reply: back } = move refused
+    q.free.release(bytes)
+    answer_and_release(move back, .Err(.Closed))
+    fail .Closed
+}
+
+priv fn SendQueue.is_cancelled(q: SendQueue) -> bool { q.never.recv_timeout(1) is .Err(.Closed) }
+
+priv fn size_of(r: ProducerRecord) -> u64 {
+    let key = if r.key is .Some(k) { k.len() } else { 0 }
+    let value = if r.value is .Some(v) { v.len() } else { 0 }
+    key + value + r.headers.len() + RECORD_BYTES
+}
+
+priv fn answer_and_release(move reply: Option<std.sync.Sink<Result<Stored, Error>>>, result: Result<Stored, Error>) {
+    if move reply is .Some(sink) {
+        let _ = sink.try_send(result)
+        sink.release()
+    }
+}
+
+/// A record in `run`.
+priv struct Waiting {
+    /// Counts all items of the queue.
+    number: u64,
+    record: ProducerRecord,
+    bytes: u64,
+    has_reply: bool,
+    deadline: u64,
+}
+
+priv struct Reply {
+    number: u64,
+    sink: std.sync.Sink<Result<Stored, Error>>,
+}
+
+priv struct Flush {
+    reply: Reply,
+    /// The first error of a `push` between the `flush` before and this one.
+    error: Option<Error>,
+}
+
+/// The state of `run`.
+priv struct Sending {
+    /// The number of the next item.
+    next: u64,
+    /// These are not in a batch yet, in the order of the queue.
+    waiting: Vec<Waiting>,
+    /// The batches without a final result, at most one for each partition.
+    batches: Vec<Batch>,
+    /// The records of each batch.
+    records: Vec<Vec<Waiting>>,
+    /// For each `send` without an answer.
+    replies: Vec<Reply>,
+    /// For each `flush` without an answer, in the order of the queue.
+    flushes: Vec<Flush>,
+    /// The first error of a `push` after the last `flush`.
+    push_error: Option<Error>,
+    /// Why the records in `waiting` have to wait.
+    reason: Error,
+    /// The last round had a result for some records.
+    progress: bool,
+}
+
+/// Sends the records of the queue until `finish`. Call it in its own task, and only one time.
+///
+/// It calls `failed` for each record of `push` that Kafka did not store. After an error like `Closed` or
+/// `TimedOut`, Kafka can have the record. Do not call `push`, `send` or `flush` in this function,
+/// because they would wait for `run`.
+///
+/// After a temporary problem, it tries again for `connection.timeout_ms`, with the same rules as
+/// `Producer.send`. The last try can end later, after at most two times this time. The records of the
+/// other partitions do not wait for this. But if a broker does not answer, all records wait for it, for
+/// at most half of this time in each try.
+pub fn SendQueue.run(q: SendQueue, failed: |move ProducerRecord, Error| -> () from { failed })
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let .Ok(p) = q.producer.try_recv() else { return }
+    let s = Sending {
+        next: 0,
+        waiting: [],
+        batches: [],
+        records: [],
+        replies: Vec.new_linear(),
+        flushes: Vec.new_linear(),
+        push_error: .None,
+        reason: .TimedOut,
+        progress: false,
+    }
+    while s.take(q, p.timeout_ms()) {
+        s.fill(q, mut p, failed)
+        if !s.batches.is_empty() { p.send_once(mut s.batches, deadline_after(p.timeout_ms())) }
+        s.end_batches(q, mut p, failed)
+        s.end_old(q, failed)
+        s.answer_flushes()
+        if s.batches.is_empty() && (s.waiting.is_empty() || s.progress) { continue }
+        if q.is_cancelled() { break }
+        if !s.progress { std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64())) }
+        // If no broker answers, the next try uses the old leaders.
+        if !s.batches.is_empty() { p.refresh(mut s.batches, share(deadline_after(p.timeout_ms()), 2)) ?? () }
+    }
+    p.close()
+    // Only a cancelled task still has records here.
+    q.items.close()
+    while q.items.try_recv() is .Ok(item) { s.add(move item, 0) }
+    let left = std.mem.replace(mut s.waiting, [])
+    while s.records.try_pop() is .Some(all) { left.append_move(move all) }
+    for w in move left { s.end(q, move w, .Err(.Closed), failed) }
+    s.answer_flushes()
+    let Sending { next: _, waiting: _, batches: _, records: _, replies, flushes, push_error: _, reason: _, progress: _ } = move s
+    // Both are empty.
+    std.Vec.drain_with(move replies) { move r => r.answer(.Err(.Closed)) }
+    std.Vec.drain_with(move flushes) { move f => f.answer() }
+}
+
+priv fn Reply.answer(move r: Reply, result: Result<Stored, Error>) {
+    let Reply { number: _, sink } = move r
+    let _ = sink.try_send(result)
+    sink.release()
+}
+
+priv fn Flush.answer(move f: Flush) {
+    let Flush { reply, error } = move f
+    reply.answer(match error { .Some(e) => .Err(e), .None => .Ok(Stored { partition: -1, offset: -1 }) })
+}
+
+priv fn Producer.timeout_ms(p: Producer) -> u64 { p.cluster.config.timeout_ms.to_u64() }
+
+/// Gets the new records. If there is nothing to do, it waits for one. Returns false at the end.
+priv fn Sending.take(mut s: Sending, q: SendQueue, timeout_ms: u64) -> bool needs { std.sys.Clock } {
+    s.progress = false
+    if s.waiting.is_empty() && s.batches.is_empty() {
+        let item = q.items.recv() catch { std.sync.ChannelClosed { .. } => return false }
+        s.add(move item, deadline_after(timeout_ms))
+    }
+    let deadline = deadline_after(timeout_ms)
+    // `max_bytes` limits them.
+    while q.items.try_recv() is .Ok(item) { s.add(move item, deadline) }
+    true
+}
+
+priv fn Sending.add(mut s: Sending, move item: QueueItem, deadline: u64) {
+    let QueueItem { record, bytes, reply } = move item
+    let number = s.next
+    s.next += 1
+    let has_reply = reply is .Some(_)
+    let is_flush = record is .None
+    if move reply is .Some(sink) {
+        let r = Reply { number, sink: move sink }
+        if is_flush {
+            let error = s.push_error.take()
+            s.flushes.push_linear(Flush { reply: move r, error })
+        } else {
+            s.replies.push_linear(move r)
+        }
+    }
+    if move record is .Some(record) { s.waiting.push(Waiting { number, record: move record, bytes, has_reply, deadline }) }
+}
+
+/// The result of one record is final.
+priv fn Sending.end(
+    mut s: Sending,
+    q: SendQueue,
+    move w: Waiting,
+    result: Result<Stored, Error>,
+    failed: |move ProducerRecord, Error| -> () from { failed },
+) {
+    s.progress = true
+    q.free.release(w.bytes)
+    if w.has_reply {
+        let number = w.number
+        let .Some(i) = s.replies.find_index { r => r.number == number } else { return }
+        let r = s.replies.swap_remove(i) catch { std.NotFound {} => return }
+        r.answer(result)
+    } else if result is .Err(e) {
+        s.keep_error(w.number, e)
+        failed(move w.record, e)
+    }
+}
+
+/// The next `flush` after this record gets the error.
+priv fn Sending.keep_error(mut s: Sending, number: u64, e: Error) {
+    match s.flushes.find_index({ f => f.reply.number > number }) {
+        .Some(i) => { if s.flushes[i].error is .None { s.flushes[i].error = .Some(e) } }
+        .None => { if s.push_error is .None { s.push_error = .Some(e) } }
+    }
+}
+
+/// Answers each `flush` that has no record before it any more.
+priv fn Sending.answer_flushes(mut s: Sending) {
+    if s.flushes.is_empty_linear() { return }
+    let first = s.next
+    for w in s.waiting { first = std.num.min(first, w.number) }
+    for all in s.records { for w in all { first = std.num.min(first, w.number) } }
+    while s.flushes.find_index({ f => f.reply.number < first }) is .Some(i) {
+        let f = s.flushes.remove(i) catch { std.NotFound {} => return }
+        f.answer()
+    }
+}
+
+/// Ends the batches that have a final result, or no time for a new try.
+priv fn Sending.end_batches(
+    mut s: Sending,
+    q: SendQueue,
+    mut p: Producer,
+    failed: |move ProducerRecord, Error| -> () from { failed },
+) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    while s.ended_batch(now) is .Some(i) {
+        let b = s.batches.swap_remove(i) catch { std.NotFound {} => return }
+        let records = s.records.swap_remove(i) catch { std.NotFound {} => return }
+        p.end_batch(b)
+        let offset: i64 = 0
+        for w in move records {
+            let result: Result<Stored, Error> = match b.result {
+                .Ok(first) => .Ok(Stored { partition: b.partition, offset: first + offset }),
+                .Err(e) => .Err(e),
+            }
+            offset += 1
+            s.end(q, move w, result, failed)
+        }
+    }
+}
+
+priv fn Sending.ended_batch(s: Sending, now: u64) -> Option<u64> {
+    for i in 0..s.batches.len() { if s.batches[i].done || now >= s.records[i][0].deadline { return .Some(i) } }
+    .None
+}
+
+/// Ends the records that waited too long for a batch.
+priv fn Sending.end_old(
+    mut s: Sending,
+    q: SendQueue,
+    failed: |move ProducerRecord, Error| -> () from { failed },
+) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    // They have the order of the queue, so the first one is the oldest.
+    if s.waiting.is_empty() || now < s.waiting[0].deadline { return }
+    let waiting = std.mem.replace(mut s.waiting, [])
+    for w in move waiting {
+        if now < w.deadline { s.waiting.push(move w) } else { s.end(q, move w, .Err(s.reason), failed) }
+    }
+}
+
+/// Makes new batches from the waiting records. A partition gets a new batch after the end of the old one.
+priv fn Sending.fill(
+    mut s: Sending,
+    q: SendQueue,
+    mut p: Producer,
+    failed: |move ProducerRecord, Error| -> () from { failed },
+)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    if s.waiting.is_empty() { return }
+    let lost = p.load_for(s.waiting)
+    s.reason = .TimedOut
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    // The batches from before cannot get new records.
+    let old = s.batches.len()
+    let builders: Vec<BatchBuilder> = []
+    // The bytes of each new batch, and if it takes no more records.
+    let sizes: Vec<(u64, bool)> = []
+    let bytes: u64 = 0
+    let waiting = std.mem.replace(mut s.waiting, [])
+    for w in move waiting {
+        if lost.find_index({ l => l.0 == w.record.topic }) is .Some(i) {
+            let e = lost[i].1
+            if can_prepare_later(e) {
+                s.reason = e
+                s.waiting.push(move w)
+            } else {
+                s.end(q, move w, .Err(e), failed)
+            }
+            continue
+        }
+        let to = p.partition_of(w.record) catch { e => {
+            s.end(q, move w, .Err(e), failed)
+            continue
+        } }
+        let i = match s.batches.find_index({ b => b.partition == to.1.partition && b.topic.name == w.record.topic }) {
+            .Some(i) => i,
+            .None => {
+                if bytes >= MAX_ROUND_BYTES {
+                    s.waiting.push(move w)
+                    continue
+                }
+                s.batches.push(p.new_batch(to.0, to.1))
+                s.records.push([])
+                builders.push(BatchBuilder.new())
+                sizes.push((0, false))
+                s.batches.len() - 1
+            }
+        }
+        if i < old {
+            s.waiting.push(move w)
+            continue
+        }
+        let n = i - old
+        // One large record can be a batch. After the first record that does not fit, all others of this
+        // partition wait too, because they must keep their order.
+        if sizes[n].0 > 0 && sizes[n].0 + w.bytes > MAX_BATCH_BYTES || bytes >= MAX_ROUND_BYTES { sizes[n].1 = true }
+        if sizes[n].1 {
+            s.waiting.push(move w)
+            continue
+        }
+        builders[n].push_encoded(now_ms, borrowed(w.record.key), borrowed(w.record.value), w.record.headers) catch { e => {
+            s.end(q, move w, .Err(e), failed)
+            continue
+        } }
+        sizes[n].0 += w.bytes
+        bytes += w.bytes
+        s.batches[i].records.push(w.number)
+        s.records[i].push(move w)
+    }
+    for n in 0..builders.len() {
+        let i = old + n
+        let builder = std.mem.replace(mut builders[n], BatchBuilder.new())
+        try {
+            s.batches[i].data = with_sequence(builder.finish(p.compression)?, s.batches[i].sequence)
+        } catch { e => {
+            s.batches[i].result = .Err(e)
+            s.batches[i].done = true
+        } }
+    }
+}
+
+/// Gets the metadata of the topics and the producer ID, if we need them. Returns the topics without them.
+priv fn Producer.load_for(mut p: Producer, waiting: [Waiting]) -> Vec<(str, Error)>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let until = end_of_try(deadline_after(p.timeout_ms()))
+    let now = std.sys.Clock.now()
+    let names: Vec<str> = []
+    let missing: Vec<str> = []
+    for w in waiting {
+        if names.contains(w.record.topic) { continue }
+        names.push(w.record.topic.clone())
+        if p.topic_index(w.record.topic) is .Some(i) && now < p.topics[i].valid_until { continue }
+        missing.push(w.record.topic.clone())
+    }
+    let lost: Vec<(str, Error)> = []
+    try {
+        if !missing.is_empty() {
+            p.cluster.check_peers()
+            let m = p.cluster.metadata(missing, until)?
+            for name in missing {
+                try { p.use_metadata(topic_metadata(m, name)?) } catch { e => lost.push((name.clone(), e)) }
+            }
+        }
+        p.load_producer_id(until)?
+    } catch { e => {
+        // Without a broker or a producer ID, all of them wait.
+        lost = []
+        for name in names { lost.push((name.clone(), e)) }
+    } }
+    lost
+}

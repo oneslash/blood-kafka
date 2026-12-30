@@ -1,13 +1,14 @@
-/// Both brokers restart, one after the other, while a producer and some consumers work.
+/// Both brokers restart, one after the other, while a producer, a queue and some consumers work.
 namespace broker_tests
 
 priv fn rolling_restart(can_share: bool)
     needs {
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process,
+        std.tasks.Tasks,
     }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
-    create_topics("1:2,2:1", "restarts")?
+    create_topics("1:2,2:1", "restarts restarts-queue")?
     let c = open("restarts", "restarts", .Earliest, kafka.FetchLimits {})?
     defer c.close()
     // Two consumers in one group. The restarts also move the coordinator of the group.
@@ -17,6 +18,10 @@ priv fn rolling_restart(can_share: bool)
     defer y.close()
     let p = open_producer()?
     defer p.close()
+
+    let q = kafka.SendQueue.new(open_producer()?, 1_000_000)
+    defer q.close()
+    let lost = std.sync.Atomic.new(0u64)
 
     // In the background. The folder is new in each run.
     let restart = std.sys.command("sh")
@@ -29,20 +34,31 @@ priv fn rolling_restart(can_share: bool)
     let from_group: Vec<u64> = []
     let (from_x, from_y): (u64, u64) = (0, 0)
     let end = std.sys.Clock.now() + 120 * SECOND
-    while !restarted() {
-        assert std.sys.Clock.now() < end
-        let first = copies.len()
-        for _ in 0..4 {
-            copies.push(0)
-            from_group.push(0)
+    scope {
+        let running = fork { q.run { move _, _ => { let _ = lost.fetch_add(1, .SeqCst) } } }
+        defer {
+            q.finish()
+            running.join_ok()
         }
-        let _ = send_numbers(mut p, "restarts", first, first + 3)?
-        let _ = count_numbers(mut c, mut copies)?
-        c.commit()?
-        from_x += use_numbers(mut x, mut from_group)?
-        from_y += use_numbers(mut y, mut from_group)?
-        std.sys.Clock.sleep(std.time.millis(10))
+        while !restarted() {
+            assert std.sys.Clock.now() < end
+            let first = copies.len()
+            for n in first..first + 4 {
+                copies.push(0)
+                from_group.push(0)
+                q.push(kafka.ProducerRecord.new("restarts-queue", .Some("${n % 10}"), .Some("${n}"), []))?
+            }
+            let _ = send_numbers(mut p, "restarts", first, first + 3)?
+            let _ = count_numbers(mut c, mut copies)?
+            c.commit()?
+            from_x += use_numbers(mut x, mut from_group)?
+            from_y += use_numbers(mut y, mut from_group)?
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        q.flush()?
     }
+    assert lost.load(.SeqCst) == 0
+    queue_kept_order(copies.len())?
 
     while copies.contains(0) || from_group.contains(0) {
         assert std.sys.Clock.now() < end
@@ -61,6 +77,30 @@ priv fn rolling_restart(can_share: bool)
         let _ = use_numbers(mut x, mut from_group)?
         let _ = use_numbers(mut y, mut from_group)?
     }
+}
+
+/// Topic "restarts-queue" has the numbers from 0 to `count` one time. The last digit is the key.
+priv fn queue_kept_order(count: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let c = open("restarts-queue", "restarts-queue", .Earliest, kafka.FetchLimits {})?
+    defer c.close()
+    let next: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let found: u64 = 0
+    let end = std.sys.Clock.now() + 20 * SECOND
+    while found < count {
+        assert std.sys.Clock.now() < end
+        for p in c.poll()? {
+            for i in 0..p.records.len() {
+                let n = std.text.parse_u64(text(p.records.record(i).value)) ?? 0
+                assert next[n % 10] == n
+                next[n % 10] += 10
+            }
+            found += p.records.len()
+        }
+    }
+    for _ in 0..2 { assert c.poll()?.is_empty() }
 }
 
 /// The saved offsets are the ends of all partitions.

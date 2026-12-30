@@ -14,12 +14,25 @@ priv struct Case {
     compression: kafka.Compression = .None,
     keys: bool = false,
     secure: bool = false,
+    /// The number of tasks with one `SendQueue`. They use `send`, or `push` if there is only one. With 0,
+    /// there is no queue.
+    tasks: u64 = 0,
 }
 
 pub fn broker_tests.speed.main()
     needs {
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process,
         std.sys.Stdio,
+    }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    provide { std.tasks.PoolTasks } { all_cases()? }
+}
+
+priv fn all_cases()
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process,
+        std.sys.Stdio, std.tasks.Tasks,
     }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
@@ -38,6 +51,12 @@ pub fn broker_tests.speed.main()
         Case { name: "TLS", records: 1_000_000, size: 100, per_send: 10_000, secure: true },
         Case { name: "100 for each send", records: 50_000, size: 100, per_send: 100 },
         Case { name: "1 for each send", records: 1_000, size: 100, per_send: 1 },
+        Case { name: "queue, push", records: 1_000_000, size: 100, per_send: 1, tasks: 1 },
+        Case { name: "queue, push, keys", records: 1_000_000, size: 100, per_send: 1, tasks: 1, keys: true },
+        Case { name: "queue, push, 1 partition", records: 1_000_000, size: 100, per_send: 1, tasks: 1, partitions: 1 },
+        Case { name: "queue, push, 1 KB", records: 400_000, size: 1_000, per_send: 1, tasks: 1 },
+        Case { name: "queue, 8 tasks with send", records: 16_000, size: 100, per_send: 1, tasks: 8 },
+        Case { name: "queue, 32 tasks with send", records: 64_000, size: 100, per_send: 1, tasks: 32 },
     ]
     for n in 0..cases.len() {
         let c = cases[n]
@@ -69,13 +88,9 @@ priv fn Case.connection(c: Case) -> kafka.Config needs { std.sys.Fs } fails { ka
 }
 
 priv fn send_case(topic: str, c: Case)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks }
     fails { kafka.Error, std.sys.IoError }
 {
-    let p = kafka.Producer.open(kafka.ProducerConfig {
-        hosts: c.hosts(), compression: c.compression, connection: c.connection()?,
-    })?
-    defer p.close()
     // Half of the letters change, so the compression has some work. The records of one `send` are different.
     let bytes: Vec<u8> = []
     let x: u64 = 88_172_645
@@ -83,22 +98,52 @@ priv fn send_case(topic: str, c: Case)
         x = x * 48_271 % 2_147_483_647
         bytes.push(if i % 2 == 0 { 97 } else { (97 + x % 26).to_u8() })
     }
+    let p = kafka.Producer.open(kafka.ProducerConfig {
+        hosts: c.hosts(), compression: c.compression, connection: c.connection()?,
+    })?
+    if c.tasks > 0 {
+        use_queue(move p, topic, c, bytes)
+        return
+    }
+    defer p.close()
     let n: u64 = 0
     while n < c.records {
         let records: Vec<kafka.ProducerRecord> = []
         // The last `send` can have fewer.
-        for i in n..std.num.min(n + c.per_send, c.records) {
-            let at = i * c.size % 1_000_000
-            let value: [u8] = bytes[at..at + c.size]
-            if c.keys {
-                records.push(kafka.ProducerRecord.new(topic, .Some("key-${i}"), .Some(value), []))
-            } else {
-                records.push(kafka.ProducerRecord.new(topic, .None, .Some(value), []))
-            }
-        }
+        for i in n..std.num.min(n + c.per_send, c.records) { records.push(c.record(topic, bytes, i)) }
         n += records.len()
         for r in p.send(records)? { let _ = r.offset? }
     }
+}
+
+priv fn Case.record(c: Case, topic: str, bytes: [u8], i: u64) -> kafka.ProducerRecord {
+    let at = i * c.size % 1_000_000
+    let value: [u8] = bytes[at..at + c.size]
+    if !c.keys { return kafka.ProducerRecord.new(topic, .None, .Some(value), []) }
+    kafka.ProducerRecord.new(topic, .Some("key-${i}"), .Some(value), [])
+}
+
+priv fn use_queue(move p: kafka.Producer, topic: str, c: Case, bytes: [u8])
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    let q = kafka.SendQueue.new(move p, 32_000_000)
+    scope {
+        let running = fork { q.run { move _, _ => {} } }
+        if c.tasks == 1 {
+            for i in 0..c.records { q.push(c.record(topic, bytes, i)) ?? () }
+        } else {
+            let each = c.records / c.tasks
+            std.tasks.for_n_unordered(c.tasks, 64) { task =>
+                for i in task * each..(task + 1) * each {
+                    let _ = q.send(c.record(topic, bytes, i)) ?? kafka.Stored { partition: -1, offset: -1 }
+                }
+            }
+        }
+        q.finish()
+        running.join_ok()
+    }
+    // `read_case` waits for lost records.
+    q.close()
 }
 
 priv fn read_case(topic: str, k: Case)

@@ -120,9 +120,12 @@ priv fn new_producer_id(error_code: i16, producer_id: i64) -> Vec<u8> {
 }
 
 /// Topic "t" does not exist.
-priv fn metadata_without_topic() -> Vec<u8> {
+priv fn metadata_without_topic() -> Vec<u8> { metadata_with_error(UNKNOWN_TOPIC_OR_PARTITION) }
+
+/// An error for topic "t".
+priv fn metadata_with_error(error_code: i16) -> Vec<u8> {
     let m = metadata_with(TOPIC_ID, [1, 2])
-    m[51] = UNKNOWN_TOPIC_OR_PARTITION.to_u8()
+    m[51] = error_code.to_u8()
     m
 }
 
@@ -240,6 +243,23 @@ test "a leader moves, and only its records are sent again" {
         p.topics[0].turn = 0
         two.answer(produced(TOPIC_ID, [(1, 0, 201)]))
         assert send(mut p, values(["c"])) == .Ok([(1, [0], .Ok(201))])
+    }
+}
+
+test "send tries again if the topic has no leader for a short time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1)]))
+        one.answer(metadata_with_error(LEADER_NOT_AVAILABLE))
+        one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+        p.topics[0].turn = 1
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(10))])
+        assert one.requests()?.len() == 5
     }
 }
 

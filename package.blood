@@ -10,5 +10,5 @@ Package {
     /// `.Fs` is for `Tls.system`, which reads the certificates of the operating system. `.Random` is
     /// for TLS and SCRAM.
     caps: [.Clock, .Fs, .Net, .Random]
-    test_caps: [.Fs]
+    test_caps: [.Fs, .Scheduler]
 }

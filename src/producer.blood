@@ -22,9 +22,9 @@ pub struct ProducerConfig {
 
 /// A record to send. It has a copy of all its bytes.
 pub struct ProducerRecord {
-    priv topic: str,
-    priv key: Option<Vec<u8>>,
-    priv value: Option<Vec<u8>>,
+    pub topic: str,
+    pub key: Option<Vec<u8>>,
+    pub value: Option<Vec<u8>>,
     /// From `encode_headers`.
     priv headers: Vec<u8>,
 }
@@ -156,9 +156,7 @@ pub fn Producer.send(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResu
     }
     let results: Vec<SendResult> = []
     for b in batches {
-        // The leader can be wrong, also if we did not try again.
-        if b.result is .Err(_) { p.forget(b.topic.name) }
-        if b.sequence != NO_SEQUENCE { p.set_next_sequence(b) }
+        p.end_batch(b)
         results.push(SendResult {
             topic: b.topic.name.clone(),
             partition: b.partition,
@@ -167,6 +165,13 @@ pub fn Producer.send(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResu
         })
     }
     results
+}
+
+/// Call this when the result of the batch is final.
+fn Producer.end_batch(mut p: Producer, b: Batch) {
+    // The leader can be wrong, also if we did not try again.
+    if b.result is .Err(_) { p.forget(b.topic.name) }
+    if b.sequence != NO_SEQUENCE { p.set_next_sequence(b) }
 }
 
 /// Gets the metadata and the producer ID, if we need them. Tries again after a temporary problem.
@@ -182,18 +187,22 @@ priv fn Producer.prepare(mut p: Producer, records: [ProducerRecord], until: u64)
             .Ok(())
         } catch { e => .Err(e) }
         let .Err(e) = ready else { return }
-        let temporary = match e {
-            // A broker gets many IDs at one time from the controller. This means that it waits for them.
-            .Broker(code) => code == COORDINATOR_LOAD_IN_PROGRESS,
-            _ => can_retry(e),
-        }
-        if !temporary || deadline_after(TRY_AGAIN_MS) >= until { fail e }
+        if !can_prepare_later(e) || deadline_after(TRY_AGAIN_MS) >= until { fail e }
         std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
     }
 }
 
+/// If a new try can get the metadata or the producer ID.
+priv fn can_prepare_later(e: Error) -> bool {
+    match e {
+        // A broker gets many IDs at one time from the controller. This means that it waits for them.
+        .Broker(code) => code == COORDINATOR_LOAD_IN_PROGRESS,
+        _ => can_retry(e),
+    }
+}
+
 /// Gets a producer ID if we need one.
-priv fn Producer.load_producer_id(mut p: Producer, until: u64)
+fn Producer.load_producer_id(mut p: Producer, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
@@ -202,7 +211,7 @@ priv fn Producer.load_producer_id(mut p: Producer, until: u64)
     p.first_sequence = .Some(p.cluster.init_producer_id(until)?)
 }
 
-/// Call this when the result of the batch is final.
+/// The part of `end_batch` for the numbers.
 priv fn Producer.set_next_sequence(mut p: Producer, b: Batch) {
     let .Some(t) = p.topic_index(b.topic.name) else { return }
     // After an error, Kafka can still get an old request. With a new epoch, it does not matter if it
@@ -239,11 +248,11 @@ priv fn Producer.load_topics(mut p: Producer, records: [ProducerRecord], until: 
     for name in names { p.use_metadata(topic_metadata(m, name)?) }
 }
 
-priv fn Producer.topic_index(p: Producer, name: str) -> Option<u64> {
+fn Producer.topic_index(p: Producer, name: str) -> Option<u64> {
     p.topics.find_index { t => t.metadata.topic.name == name }
 }
 
-priv fn Producer.use_metadata(mut p: Producer, t: TopicMetadata) needs { std.sys.Clock } {
+fn Producer.use_metadata(mut p: Producer, t: TopicMetadata) needs { std.sys.Clock } {
     let valid_until = deadline_after(METADATA_MAX_AGE_MS)
     match p.topic_index(t.topic.name) {
         .Some(i) => {
@@ -274,24 +283,11 @@ priv fn Producer.batches(mut p: Producer, records: [ProducerRecord]) -> Vec<Batc
     let builders: Vec<BatchBuilder> = []
     for n in 0..records.len() {
         let r = records[n]
-        let .Some(t) = p.topic_index(r.topic) else { fail .Malformed }
-        let to = p.topics[t].partition_for(r.key)?
+        let (t, to) = p.partition_of(r)?
         let i = match batches.find_index({ b => b.partition == to.partition && b.topic.name == r.topic }) {
             .Some(i) => i,
             .None => {
-                let sequence = p.first_sequence ?? NO_SEQUENCE
-                for (partition, s) in p.topics[t].sequences { if partition == to.partition { sequence = s } }
-                batches.push(Batch {
-                    topic: p.topics[t].metadata.topic.clone(),
-                    partition: to.partition,
-                    leader: to.leader,
-                    records: [],
-                    data: [],
-                    sequence,
-                    result: .Err(.Broker(LEADER_NOT_AVAILABLE)),
-                    unknown: false,
-                    done: false,
-                })
+                batches.push(p.new_batch(t, to))
                 builders.push(BatchBuilder.new())
                 batches.len() - 1
             }
@@ -304,6 +300,29 @@ priv fn Producer.batches(mut p: Producer, records: [ProducerRecord]) -> Vec<Batc
         batches[i].data = with_sequence(move data, batches[i].sequence)
     }
     batches
+}
+
+/// The index of the topic, and the partition.
+fn Producer.partition_of(mut p: Producer, r: ProducerRecord) -> (u64, PartitionMetadata) fails { Error } {
+    let .Some(t) = p.topic_index(r.topic) else { fail .Malformed }
+    (t, p.topics[t].partition_for(r.key)?)
+}
+
+/// `t` is an index in `topics`.
+fn Producer.new_batch(p: Producer, t: u64, to: PartitionMetadata) -> Batch {
+    let sequence = p.first_sequence ?? NO_SEQUENCE
+    for (partition, s) in p.topics[t].sequences { if partition == to.partition { sequence = s } }
+    Batch {
+        topic: p.topics[t].metadata.topic.clone(),
+        partition: to.partition,
+        leader: to.leader,
+        records: [],
+        data: [],
+        sequence,
+        result: .Err(.Broker(LEADER_NOT_AVAILABLE)),
+        unknown: false,
+        done: false,
+    }
 }
 
 priv fn ProducerTopic.partition_for(mut t: ProducerTopic, key: Option<Vec<u8>>) -> PartitionMetadata fails { Error } {
@@ -348,7 +367,7 @@ priv fn murmur2(data: [u8]) -> u32 {
 }
 
 /// Gets new metadata for the batches that are not done.
-priv fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>, until: u64)
+fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
@@ -364,7 +383,8 @@ priv fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>, until: u64)
             p.use_metadata(t)
         } catch { e => {
             batches[i].failed(e, false)
-            batches[i].done = true
+            // Someone deleted the topic.
+            if e == .Broker(UNKNOWN_TOPIC_OR_PARTITION) { batches[i].done = true }
         } }
     }
 }
@@ -397,7 +417,7 @@ priv fn Batch.failed(mut b: Batch, e: Error, unknown: bool) {
 }
 
 /// Sends the batches that are not done, with one request to each leader.
-priv fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
+fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let ids: Vec<i32> = []

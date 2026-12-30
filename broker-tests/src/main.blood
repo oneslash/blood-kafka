@@ -26,7 +26,7 @@ pub fn broker_tests.main()
     create_topics("1:2,2:1", "two-brokers one-is-quiet idle ipv6")?
     // The same, but each partition is only on its leader.
     create_topics("1,2", "one-copy")?
-    create_topics("1,2,1,2,1,2", "keys")?
+    create_topics("1,2,1,2,1,2", "keys queue")?
     create_topics("1", "moves")?
     create_topics("1:2,2:1,1:2,2:1,1:2,2:1", "shared")?
     create_topics("1:2", "transactions")?
@@ -52,6 +52,8 @@ pub fn broker_tests.main()
     passed("fetch without new records, and an offset out of range")
     test_security()?
     test_producer(mut c)?
+    provide { std.tasks.PoolTasks } { many_tasks()? }
+    passed("many tasks send with one queue, and Kafka has each record one time and in order")
     test_consumer(mut c)?
     let can_share = can_share_partitions()?
     test_sharing(can_share)?
@@ -59,7 +61,7 @@ pub fn broker_tests.main()
     passed("the answer is late, and Kafka does not store the same record two times")
     broker_freezes(mut c)?
     passed("a broker freezes, and the producer and the consumer still use the other broker in time")
-    rolling_restart(can_share)?
+    provide { std.tasks.PoolTasks } { rolling_restart(can_share)? }
     passed("both brokers restart, no send fails, and Kafka has each record one time")
 
     // The restart closed the first connection.
