@@ -161,8 +161,8 @@ priv fn Reader.read(mut r: Reader, mut c: kafka.Consumer) -> u64
 /// While a broker is down or a partition moves, Kafka can answer with some errors.
 priv fn is_temporary(e: kafka.Error) -> bool needs { std.sys.Stdio } {
     let temporary = match e {
-        // No leader, another leader, a timeout, a new leader.
-        .Broker(5 | 6 | 7 | 74 | 75 | 78) => true,
+        // A new broker does not know the topic yet, no leader, another leader, a timeout, a new leader.
+        .Broker(3 | 100 | 5 | 6 | 7 | 74 | 75 | 78) => true,
         // The coordinator of the group moves. The group removed the consumer, or has a new epoch.
         .Broker(14 | 15 | 16 | 25 | 69 | 110 | 113) => true,
         .Broker(_) => false,

@@ -33,12 +33,17 @@ make_certificates() {
 
 clean_up() {
     status=$?
+    # An error must not stop this function before `down`.
+    set +e
     trap '' INT TERM
-    if [ -n "$tests" ]; then kill "$tests" 2>/dev/null || true; fi
+    if [ -n "$tests" ]; then
+        kill "$tests" 2>/dev/null
+        wait "$tests" 2>/dev/null
+    fi
     # `long` starts this one. It ends after its current Docker command, and must not start a broker after `down`.
-    if [ -e certificates/chaos.pid ]; then
-        chaos=$(cat certificates/chaos.pid)
-        kill "$chaos" 2>/dev/null || true
+    chaos=$(cat certificates/chaos.pid 2>/dev/null)
+    if [ -n "$chaos" ]; then
+        kill "$chaos" 2>/dev/null
         for _ in $(seq 120); do
             if ! kill -0 "$chaos" 2>/dev/null; then break; fi
             sleep 1
