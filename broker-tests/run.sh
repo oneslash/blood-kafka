@@ -33,20 +33,41 @@ make_certificates() {
 
 clean_up() {
     status=$?
-    # `long` starts this one. It must not start a broker again.
-    if [ -e certificates/chaos.pid ]; then kill "$(cat certificates/chaos.pid)" 2>/dev/null || true; fi
+    trap '' INT TERM
+    if [ -n "$tests" ]; then kill "$tests" 2>/dev/null || true; fi
+    # `long` starts this one. It ends after its current Docker command, and must not start a broker after `down`.
+    if [ -e certificates/chaos.pid ]; then
+        chaos=$(cat certificates/chaos.pid)
+        kill "$chaos" 2>/dev/null || true
+        for _ in $(seq 120); do
+            if ! kill -0 "$chaos" 2>/dev/null; then break; fi
+            sleep 1
+        done
+    fi
     if [ "$status" -ne 0 ]; then docker compose logs --tail 50; fi
     docker compose down --timeout 0
     exit "$status"
 }
 
+# In the background, because a shell handles a signal only after its current command.
+run() {
+    blood run "$@" &
+    tests=$!
+    wait "$tests"
+    tests=
+}
+
+tests=
 log=$(make_certificates 2>&1) || { echo "$log"; exit 1; }
 trap clean_up EXIT
+# Without these two, some shells do not run `clean_up` after a signal.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 docker compose up --detach --wait
 case "${1:-all}" in
-    all) blood run broker_tests.main ;;
-    long) blood run --release broker_tests.long.main -- "${2:-10}" ;;
-    speed) blood run --release broker_tests.speed.main ;;
+    all) run broker_tests.main ;;
+    long) run --release broker_tests.long.main -- "${2:-10}" ;;
+    speed) run --release broker_tests.speed.main ;;
     *) echo "unknown: $1"; exit 1 ;;
 esac

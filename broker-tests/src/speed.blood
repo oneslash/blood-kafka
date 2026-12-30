@@ -76,10 +76,10 @@ priv fn send_case(topic: str, c: Case)
         hosts: c.hosts(), compression: c.compression, connection: c.connection()?,
     })?
     defer p.close()
-    // Half of the letters change, so the compression has some work.
+    // Half of the letters change, so the compression has some work. The records of one `send` are different.
     let bytes: Vec<u8> = []
     let x: u64 = 88_172_645
-    for i in 0..c.size + 1_000 {
+    for i in 0..c.size + 1_000_000 {
         x = x * 48_271 % 2_147_483_647
         bytes.push(if i % 2 == 0 { 97 } else { (97 + x % 26).to_u8() })
     }
@@ -88,7 +88,8 @@ priv fn send_case(topic: str, c: Case)
         let records: Vec<kafka.ProducerRecord> = []
         // The last `send` can have fewer.
         for i in n..std.num.min(n + c.per_send, c.records) {
-            let value: [u8] = bytes[i % 1_000..i % 1_000 + c.size]
+            let at = i * c.size % 1_000_000
+            let value: [u8] = bytes[at..at + c.size]
             if c.keys {
                 records.push(kafka.ProducerRecord.new(topic, .Some("key-${i}"), .Some(value), []))
             } else {

@@ -2,7 +2,9 @@
 # Restarts and kills the brokers, one after the other, until the file "stop" exists. `long.blood` starts it.
 set -eu
 cd "$(dirname "$0")"
-echo $$ > certificates/chaos.pid
+# After a signal, the current command still ends, so no Docker command continues without this script.
+trap 'exit 143' TERM
+trap 'rm -f certificates/chaos.pid; if [ ! -e certificates/stopped ]; then touch certificates/failed; fi' EXIT
 
 tool() {
     name=$1
@@ -18,14 +20,13 @@ round() {
     docker compose up --detach --wait
     # The other broker must not stop before this one has all data again.
     for _ in $(seq 60); do
-        if behind=$(tool kafka-topics --describe --under-replicated-partitions) && [ -z "$behind" ]; then
-            tool kafka-leader-election --election-type preferred --all-topic-partitions
+        if behind=$(tool kafka-topics --describe --under-replicated-partitions) && [ -z "$behind" ] &&
+            tool kafka-leader-election --election-type preferred --all-topic-partitions; then
             sleep 5
             return
         fi
         sleep 1
     done
-    touch certificates/failed
     exit 1
 }
 

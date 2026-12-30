@@ -194,7 +194,8 @@ broker-tests/run.sh
 tools. There are two more programs, which CI does not run:
 
 - `broker-tests/run.sh long 30` works for 30 minutes while the brokers restart and die, and finds lost
-  records, copies, a wrong order and growing memory.
+  records, copies, a wrong order and growing memory. It needs Kafka 4. Consumers that share a group can
+  get copies, because Kafka moves their partitions.
 - `broker-tests/run.sh speed` measures the producer and the consumer. With 1 million records of 100 bytes
   and 10,000 records for each `send`, both were at least as fast as the Java tools of Kafka 4.4.0 on the
   same computer. One record for each `send` is slow, because each call waits for Kafka.
