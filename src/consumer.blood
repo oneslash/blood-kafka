@@ -421,7 +421,10 @@ pub fn Consumer.seek_all(mut c: Consumer, start: Start)
     for p in mut c.positions { p.offset = NO_OFFSET }
     // It can be about an old position. If not, `poll` finds it again.
     c.problem = .None
-    c.find_all_offsets(start, deadline_after(c.cluster.config.timeout_ms.to_u64())) catch { e => {
+    let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
+    // The problem of a partition without a leader can be old.
+    if c.positions.find_index({ p => p.leader < 0 }) is .Some(_) { c.find_leaders(share(until, 2)) ?? () }
+    c.find_all_offsets(start, until) catch { e => {
         for p in mut c.positions {
             let key = GroupPartition { topic_id: p.topic.id, partition: p.partition }
             p.offset = match old.find_index({ o => o.0 == key }) {

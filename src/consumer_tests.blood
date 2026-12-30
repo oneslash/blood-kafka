@@ -1565,6 +1565,21 @@ test "after an error, seek_all leaves the old positions" {
     }
 }
 
+test "seek_all asks for the leader of a partition with an old problem" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Earliest, .None)
+        defer c.close()
+        c.positions[1].leader = -1
+        c.positions[1].no_leader = .Broker(29)
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 3), (1, 0, 4)]))
+        assert seek_all_error(mut c, .Earliest) is .None
+        assert next_offsets(c) == (3, 4) && one.requests()?.len() == 2
+    }
+}
+
 test "the consumer knows how far it is behind" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         for (isolation, end) in [(Isolation.ReadCommitted, 15i64), (.ReadUncommitted, 18)] {
