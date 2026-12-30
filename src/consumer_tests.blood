@@ -26,7 +26,7 @@ priv fn fake_broker(mut c: Cluster, broker: i32) -> FakeBroker
     std.sys.Poll.register_fd(mut conn.poll, conn.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable)) ?? ()
     for api in [
         PRODUCE, INIT_PRODUCER_ID, FETCH, METADATA, LIST_OFFSETS, FIND_COORDINATOR, OFFSET_FETCH, OFFSET_COMMIT,
-        CONSUMER_GROUP_HEARTBEAT,
+        CONSUMER_GROUP_HEARTBEAT, ADD_PARTITIONS_TO_TXN, END_TXN,
     ] {
         conn.apis.push(ApiRange { api_key: api, min_version: 0, max_version: 99 })
     }

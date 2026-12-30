@@ -54,7 +54,7 @@ test "the queue sends all waiting records together" {
         defer two.close()
         one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
         two.answer(produced(TOPIC_ID, [(1, 0, 20)]))
-        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1_000_000 })
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1_000_000 })?
         defer q.close()
         push_all(q, values(["a", "b", "c"]))?
         let d = ask_later(q, .Some(ProducerRecord.new("t", .None, .Some("d"), [])))?
@@ -102,7 +102,7 @@ test "a partition with a problem does not stop the other one" {
         }
         for offset in [10i64, 11] { one.answer(produced(TOPIC_ID, [(0, 0, offset)])) }
         for offset in 20i64..23 { two.answer(produced(TOPIC_ID, [(1, 0, offset)])) }
-        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })?
         defer q.close()
         push_all(q, [large("a1", key_for(0), 500_000), large("a2", key_for(0), 500_000)])?
         // The first two records are too large for one batch. The small one must not go before the second one.
@@ -132,7 +132,7 @@ test "the queue tells the result of each record" {
         // After an error, the next records need new metadata.
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(produced(TOPIC_ID, [(1, 0, 20)]))
-        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })?
         defer q.close()
         let first = ask_later(q, .None)?
         defer first.release()
@@ -164,7 +164,7 @@ test "each flush gets the errors of the records before it" {
             one.answer(produced(TOPIC_ID, [(0, error_code, if error_code == 0 { 10 } else { -1 })]))
             if error_code != 0 { one.answer(metadata_with(TOPIC_ID, [1, 1])) }
         }
-        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })?
         defer q.close()
         push_all(q, [large("a1", key_for(0), 500_000), large("a2", key_for(0), 500_000)])?
         let first = ask_later(q, .None)?
@@ -200,7 +200,7 @@ test "the queue stops the tries at the time limit" {
             } else {
                 p.cluster.peers[0].conn.usable = false
             }
-            let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })
+            let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })?
             defer q.close()
             push_all(q, [large("a1", key_for(0), 500_000), large("a2", key_for(0), 500_000)])?
             let before = std.sys.Clock.now()
@@ -219,7 +219,7 @@ test "a topic that does not exist does not stop the others" {
         // The answer does not have topic "x".
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
-        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1_000_000 })
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1_000_000 })?
         defer q.close()
         q.push(ProducerRecord.new("x", .None, .Some("wrong"), []))?
         push_all(q, values(["a"]))?
@@ -239,7 +239,7 @@ test "one topic with a problem does not stop or change the others" {
             answer[53] = 120 // its name
             one.answer(if complete { answer } else { answer[0..60].to_vec() })
             one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
-            let q = SendQueue.new(move p, SendQueueConfig {})
+            let q = SendQueue.new(move p, SendQueueConfig {})?
             defer q.close()
             q.push(ProducerRecord.new("x", .None, .Some("wrong"), []))?
             push_all(q, values(["a"]))?
@@ -263,7 +263,7 @@ test "a new topic can have no leader for a short time" {
         one.answer(metadata_with_error(LEADER_NOT_AVAILABLE))
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(produced(TOPIC_ID, [(1, 0, 10)]))
-        let q = SendQueue.new(move p, SendQueueConfig {})
+        let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         push_all(q, values(["a"]))?
         let before = std.sys.Clock.now()
@@ -280,7 +280,7 @@ test "a flush waits for a record of a new topic" {
         defer one.close()
         one.answer(metadata_with_error(LEADER_NOT_AVAILABLE))
         one.answer(metadata_without_topic())
-        let q = SendQueue.new(move p, SendQueueConfig {})
+        let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         push_all(q, values(["a"]))?
         let flushed = ask_later(q, .None)?
@@ -292,7 +292,7 @@ test "a flush waits for a record of a new topic" {
 
 test "a flush of an empty queue does not wait" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        let q = SendQueue.new(producer([1, 1]), SendQueueConfig {})
+        let q = SendQueue.new(producer([1, 1]), SendQueueConfig {})?
         defer q.close()
         let flushed = ask_later(q, .None)?
         defer flushed.release()
@@ -315,7 +315,7 @@ test "a record is not sent after its time limit" {
         for _ in 0..9 { one.answer(metadata_with_error(LEADER_NOT_AVAILABLE)) }
         two.answer(metadata_with(TOPIC_ID, [2, 2]))
         two.answer(produced(TOPIC_ID, [(1, 0, 10)]))
-        let q = SendQueue.new(move p, SendQueueConfig {})
+        let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         push_all(q, values(["a"]))?
         assert run_all(q) == [("a", Error.TimedOut)]
@@ -328,7 +328,7 @@ test "without a producer ID, a silent broker gets half of the time too" {
         let p = producer_without_id()
         let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
         defer one.close()
-        let q = SendQueue.new(move p, SendQueueConfig {})
+        let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         q.push(large("a1", key_for(0), 5))?
         let before = std.sys.Clock.now()
@@ -345,7 +345,7 @@ test "a topic has fewer partitions than before, or strange ones" {
         defer one.close()
         one.answer(produced(TOPIC_ID, [(0, MESSAGE_TOO_LARGE, -1), (1, 0, 10)]))
         one.answer(metadata_with(b"fedcba9876543210", [1]))
-        let q = SendQueue.new(move p, SendQueueConfig {})
+        let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         push_all(q, [large("a1", key_for(0), 5), large("b1", key_for(1), 500_000), large("b2", key_for(1), 500_000)])?
         assert run_all(q) == [
@@ -354,7 +354,7 @@ test "a topic has fewer partitions than before, or strange ones" {
 
         let p = producer([1, 1])
         for i in 0..2u64 { p.topics[0].metadata.partitions[i].partition = 5 }
-        let q = SendQueue.new(move p, SendQueueConfig {})
+        let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         push_all(q, values(["a"]))?
         assert run_all(q) == [("a", Error.Malformed)]
@@ -369,7 +369,7 @@ test "each send gets its own answer, also after many rounds" {
         one.answer(produced(TOPIC_ID, [(0, 0, 10), (1, MESSAGE_TOO_LARGE, -1)]))
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(produced(TOPIC_ID, [(0, 0, 12), (1, 0, 20)]))
-        let q = SendQueue.new(move p, SendQueueConfig {})
+        let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         let replies: std.sync.Channel<Result<Stored, Error>> = std.sync.Channel.new(4)
         defer replies.release()
@@ -401,7 +401,7 @@ test "a topic is created again while a batch is open" {
         one.answer(produced(TOPIC_ID, [(0, UNKNOWN_TOPIC_ID, -1), (1, UNKNOWN_TOPIC_ID, -1)]))
         one.answer(metadata_with(new_id, [1, 1]))
         one.answer(produced(new_id, [(0, 0, 0), (1, 0, 0)]))
-        let q = SendQueue.new(move p, SendQueueConfig {})
+        let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         for n in 1..3 { for i in 0..2i32 { q.push(large(if i == 0 { "a${n}" } else { "b${n}" }, key_for(i), 500_000))? } }
         q.push(large("b3", key_for(1), 500_000))?
@@ -421,7 +421,7 @@ test "a topic is deleted while a batch is open" {
         defer one.close()
         one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1), (1, 0, 10)]))
         for _ in 0..2 { one.answer(metadata_without_topic()) }
-        let q = SendQueue.new(move p, SendQueueConfig {})
+        let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         push_all(q, [large("a1", key_for(0), 5), large("b1", key_for(1), 500_000), large("b2", key_for(1), 500_000)])?
         let error: Error = .Broker(UNKNOWN_TOPIC_OR_PARTITION)
@@ -439,7 +439,7 @@ test "a record without a key does not wait for a partition with a problem" {
         one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1), (1, MESSAGE_TOO_LARGE, -1)]))
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(produced(TOPIC_ID, [(0, 0, 10), (1, 0, 10)]))
-        let q = SendQueue.new(move p, SendQueueConfig {})
+        let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         push_all(q, [large("a1", key_for(0), 5), large("b1", key_for(1), 5)])?
         q.run { move _, _ =>
@@ -452,7 +452,7 @@ test "a record without a key does not wait for a partition with a problem" {
 
 test "a queue without memory takes one record" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        let q = SendQueue.new(producer([1, 1]), SendQueueConfig { max_bytes: 0 })
+        let q = SendQueue.new(producer([1, 1]), SendQueueConfig { max_bytes: 0 })?
         defer q.close()
         q.push(large("a1", "k", 5))?
         // One record is always possible, and then the queue is full.
@@ -471,7 +471,7 @@ test "a new producer ID that comes late does not lose records" {
             one.answer(new_producer_id(error_code, -1))
             one.answer(new_producer_id(0, 7000))
             one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
-            let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1_000_000 })
+            let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1_000_000 })?
             defer q.close()
             push_all(q, values(["a"]))?
             let before = std.sys.Clock.now()
@@ -486,7 +486,7 @@ test "a new producer ID that comes late does not lose records" {
 test "the queue takes no records after its end" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         for max_bytes in [100u64, 10_000] {
-            let q = SendQueue.new(producer([1, 1]), SendQueueConfig { max_bytes: max_bytes })
+            let q = SendQueue.new(producer([1, 1]), SendQueueConfig { max_bytes: max_bytes })?
             defer q.close()
             // The first one is larger than the small queue, so there is no place for the second one.
             q.push(large("a1", "k", 500))?
@@ -506,7 +506,7 @@ test "the queue takes no records after its end" {
 
 test "close answers the tasks that still wait" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        let q = SendQueue.new(producer([1, 1]), SendQueueConfig { max_bytes: 1000 })
+        let q = SendQueue.new(producer([1, 1]), SendQueueConfig { max_bytes: 1000 })?
         let reply = ask_later(q, .Some(large("a1", "k", 2))) catch { e => { q.close(); fail e } }
         defer reply.release()
         q.close()
@@ -522,7 +522,7 @@ test "a flush waits for a batch that is sent again" {
         one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1)]))
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(produced(TOPIC_ID, [(0, MESSAGE_TOO_LARGE, -1)]))
-        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1000 })
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1000 })?
         defer q.close()
         q.push(large("a1", key_for(0), 5))?
         let flushed = ask_later(q, .None)?
@@ -540,7 +540,7 @@ test "a flush after two errors gets the first one, and the next flush gets none"
         one.answer(produced(TOPIC_ID, [(0, MESSAGE_TOO_LARGE, -1)]))
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(produced(TOPIC_ID, [(0, 87, -1)]))
-        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })?
         defer q.close()
         push_all(q, [large("a1", key_for(0), 500_000), large("a2", key_for(0), 500_000)])?
         // The two flushes come after both errors.
@@ -572,7 +572,7 @@ test "a later record has its own time limit" {
             one.answer(metadata_with(TOPIC_ID, [1, 1]))
         }
         one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
-        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })?
         defer q.close()
         push_all(q, [large("a1", key_for(0), 500_000), large("a2", key_for(0), 500_000), large("b1", key_for(1), 5)])?
         let failed: Vec<str> = []
@@ -600,7 +600,7 @@ test "a request and a batch have a limit, but one large record is a batch" {
             for partition in answer { partitions.push((partition, 0, 0)) }
             one.answer(produced(TOPIC_ID, partitions))
         }
-        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 100_000_000 })
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 100_000_000 })?
         defer q.close()
         push_all(q, records_of_both())?
         assert run_all(q) == []
@@ -620,7 +620,7 @@ test "each broker has its own limit for a request" {
         one.answer(produced(TOPIC_ID, [(0, 0, 0)]))
         for _ in 0..2 { two.answer(produced(TOPIC_ID, [(1, 0, 0)])) }
         for _ in 0..9 { two.answer(metadata_with(TOPIC_ID, [1, 2])) }
-        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 100_000_000 })
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 100_000_000 })?
         defer q.close()
         push_all(q, records_of_both())?
         let failed = run_all(q)
@@ -652,7 +652,7 @@ test "the queue sends the topic, the key and the headers" {
         defer two.close()
         one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
         two.answer(produced(u_id, [(0, 0, 20)]))
-        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1000 })
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1000 })?
         defer q.close()
         for topic in ["t", "u"] {
             q.push(ProducerRecord.new(topic, .Some(key_for(0)), .Some("in ${topic}"), [Header { key: "h", value: .Some("1") }]))?
@@ -671,7 +671,7 @@ test "the queue sends the topic, the key and the headers" {
 
 test "a cancelled task does not wait for the queue" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        let q = SendQueue.new(producer([1, 1]), SendQueueConfig { max_bytes: 100 })
+        let q = SendQueue.new(producer([1, 1]), SendQueueConfig { max_bytes: 100 })?
         defer q.close()
         q.push(large("a1", "k", 500))?
         let ended: Vec<str> = []
@@ -697,7 +697,7 @@ test "a cancelled task does not wait for the queue" {
 
 test "a small record does not go before a large one that waits for space" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        let q = SendQueue.new(producer([1, 1]), SendQueueConfig { max_bytes: 1000 })
+        let q = SendQueue.new(producer([1, 1]), SendQueueConfig { max_bytes: 1000 })?
         defer q.close()
         // Another task waits for space.
         assert q.first_in_line.try_acquire(1)
@@ -720,7 +720,7 @@ test "run ends when its task is cancelled" {
         for (records, known) in [(0u64, false), (2, false), (2, true)] {
             let p = producer([1, 1])
             if !known { p.topics = [] }
-            let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })
+            let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })?
             defer q.close()
             for _ in 0..records { q.push(large("a", "k", 500_000))? }
             let failed = std.sync.Atomic.new(0u64)
@@ -748,7 +748,7 @@ test "run ends when its task is cancelled, also if it has work" {
         one.answer(produced(TOPIC_ID, [(0, MESSAGE_TOO_LARGE, -1)]))
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         for _ in 0..3 { one.answer(produced(TOPIC_ID, [(0, 0, 10)])) }
-        let q = SendQueue.new(move p, SendQueueConfig {})
+        let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         for _ in 0..4 { q.push(large("a", key_for(0), 500_000))? }
         let failed = std.sync.Atomic.new(0u64)
@@ -779,7 +779,7 @@ test "a cancelled task does not wait for a silent broker" {
         let p = producer([1, 1])
         p.cluster.config.timeout_ms = 10_000
         p.cluster.nodes = [Node { id: 1, address: Address { host: "127.0.0.1", port } }]
-        let q = SendQueue.new(move p, SendQueueConfig {})
+        let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         q.push(large("a1", "k", 5))?
         let failed = std.sync.Atomic.new(0u64)
@@ -804,7 +804,7 @@ test "a flush gets its answer while run waits for more records" {
                 one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1)]))
                 one.answer(if deleted { metadata_without_topic() } else { metadata_with(TOPIC_ID, [1, 1]) })
             }
-            let q = SendQueue.new(move p, SendQueueConfig {})
+            let q = SendQueue.new(move p, SendQueueConfig {})?
             defer q.close()
             q.push(large("a1", key_for(0), 5))?
             let result: Option<Error> = provide { std.tasks.PoolTasks } {
@@ -836,7 +836,7 @@ test "a record in the queue can choose its partition and its time" {
         // Partition 2 is newer than the metadata, and partition 3 does not exist.
         one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
         one.answer(produced(TOPIC_ID, [(0, 0, 5), (2, 0, 10)]))
-        let q = SendQueue.new(move p, SendQueueConfig {})
+        let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         let timed = to_partition(2, "b")
         timed.timestamp = .Some(5000)
@@ -860,7 +860,7 @@ test "a record waits for its partition, also without a key" {
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
         one.answer(produced(TOPIC_ID, [(0, 0, 11)]))
-        let q = SendQueue.new(move p, SendQueueConfig {})
+        let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         push_all(q, [to_partition(0, "a"), to_partition(1, "b")])?
         q.run { move _, _ =>

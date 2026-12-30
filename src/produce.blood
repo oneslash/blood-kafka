@@ -85,11 +85,12 @@ priv fn read_produce_partition(frame: [u8], mut r: std.bytes.Reader) -> ProduceP
 priv fn write_produce(
     mut w: std.bytes.Bytes,
     version: i16,
+    transactional_id: str,
     acks: Acks,
     timeout_ms: u32,
     topics: [ProduceTopicRequest],
 ) {
-    write_null(mut w) // transactional ID
+    if transactional_id.is_empty() { write_null(mut w) } else { write_bytes(mut w, transactional_id) }
     write_i16(mut w, match acks { .Leader => 1, .All => -1 })
     w.push_u32_be(timeout_ms)
     write_len(mut w, topics.len())

@@ -17,6 +17,14 @@ pub struct ProducerConfig {
     /// does not have the records.
     pub acks: Acks = .All,
     pub compression: Compression = .None,
+    /// With a name here, all records are in transactions, and you must call `commit` or `abort`: consumers
+    /// with `ReadCommitted` get all records of a transaction, or none of them. This needs `acks: .All`.
+    ///
+    /// Use a different name for each producer that works at the same time, and the same name again after a
+    /// restart. Then Kafka aborts the open transaction of the old producer, and refuses its late requests.
+    pub transactional_id: Option<str> = .None,
+    /// Kafka aborts a transaction that is open for a longer time. Kafka allows at most 15 minutes by default.
+    pub transaction_timeout_ms: u32 = 60_000,
     pub connection: Config = Config {},
 }
 
@@ -99,32 +107,57 @@ pub linear struct Producer {
     priv topics: Vec<ProducerTopic>,
     /// For the first batch of a partition. `.None` if we need a producer ID, and always with `.Leader`.
     priv first_sequence: Option<Sequence>,
+    priv transaction: Transaction = Transaction {},
 }
 
-/// Connects to one of the hosts, in at most `connection.timeout_ms`.
+/// Connects to one of the hosts, in at most `connection.timeout_ms`. With a `transactional_id`, it also waits
+/// until Kafka ended the open transaction of an older producer with the same ID.
 pub fn Producer.open(move config: ProducerConfig) -> Producer
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let ProducerConfig { hosts, acks, compression, connection } = move config
+    let ProducerConfig { hosts, acks, compression, transactional_id, transaction_timeout_ms, connection } = move config
+    if transactional_id is .Some(id) && (id.is_empty() || acks != .All) { fail .InvalidInput }
+    let transaction = Transaction { id: transactional_id ?? "", timeout_ms: transaction_timeout_ms }
     let cluster = Cluster.new(hosts, move connection)?
-    let p = Producer { acks, compression, cluster: move cluster, topics: [], first_sequence: .None }
+    let p = Producer { acks, compression, cluster: move cluster, topics: [], first_sequence: .None, transaction: move transaction }
     let until = deadline_after(p.cluster.config.timeout_ms.to_u64())
+    p.connect(until) catch { e => {
+        p.close()
+        fail e
+    } }
+    p
+}
+
+fn Producer.connect(mut p: Producer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    // This also finds a working broker.
+    if p.transaction.is_used() && !p.cluster.addresses().is_empty() { return p.init_transactions(until)? }
     let last: Error = .InvalidInput // no hosts
     let all = p.cluster.addresses()
     for n in 0..all.len() {
         try {
             let _ = p.cluster.peer(all[n], share(until, all.len() - n))?
-            return p
+            return
         } catch { e => last = e }
     }
-    p.close()
     fail last
 }
 
 /// There is nothing to flush, because `send` waits for Kafka.
-pub fn Producer.close(move p: Producer) needs { std.sys.Net, std.sys.Poll } {
-    let Producer { cluster, acks: _, compression: _, topics: _, first_sequence: _ } = move p
+///
+/// It aborts an open transaction. This takes at most `connection.timeout_ms`, and only a DNS lookup can take
+/// longer. If it does not work, Kafka aborts the transaction after `transaction_timeout_ms`.
+pub fn Producer.close(move p: Producer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    if p.transaction.is_used() {
+        // In a `defer`, a cancelled task can still send this request.
+        defer { p.leave_transaction(deadline_after(p.cluster.config.timeout_ms.to_u64())) ?? () }
+    }
+    let Producer { cluster, acks: _, compression: _, topics: _, first_sequence: _, transaction: _ } = move p
     cluster.close()
 }
 
@@ -142,6 +175,10 @@ pub fn Producer.close(move p: Producer) needs { std.sys.Net, std.sys.Poll } {
 /// After an error like `Closed` or `TimedOut`, you cannot know if Kafka has the records. If you give
 /// them to `send` again, they are new records for Kafka, also with `.All`.
 ///
+/// With a `transactional_id`, the first `send` after `open`, `commit` or `abort` starts a transaction. After
+/// an error in a transaction, also in one of the results, `send` and `commit` fail with this error until you
+/// call `abort`.
+///
 /// All records of one partition go in one batch. Kafka does not accept a batch of more than about
 /// 1 MB after compression (error code 10), so send large records in more than one call. To send many
 /// records fast, give many of them to each call.
@@ -150,9 +187,23 @@ pub fn Producer.send(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResu
     fails { Error }
 {
     if records.is_empty() { return [] }
+    p.transaction.check()?
+    p.send_all(records) catch { e => {
+        p.transaction.failed(e)
+        fail e
+    } }
+}
+
+priv fn Producer.send_all(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
     let until = deadline_after(p.cluster.config.timeout_ms.to_u64())
     p.prepare(records, until)?
+    // New metadata can end a transaction, see `use_metadata`.
+    p.transaction.check()?
     let batches = p.batches(records)?
+    p.add_partitions(batches, until)?
     p.send_once(mut batches, until)
     while batches.find_index({ b => !b.done }) is .Some(_) && can_wait(until) {
         std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
@@ -177,7 +228,10 @@ pub fn Producer.send(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResu
 /// Call this when the result of the batch is final.
 fn Producer.end_batch(mut p: Producer, b: Batch) {
     // The leader can be wrong, also if we did not try again.
-    if b.result is .Err(_) { p.forget(b.topic.name) }
+    if b.result is .Err(e) {
+        p.forget(b.topic.name)
+        p.transaction.failed(e)
+    }
     if b.sequence != NO_SEQUENCE { p.set_next_sequence(b) }
 }
 
@@ -224,6 +278,11 @@ priv fn Producer.set_next_sequence(mut p: Producer, b: Batch) {
     // After an error, Kafka can still get an old request. With a new epoch, it does not matter if it
     // stored that request or not.
     let same_epoch = b.result is .Ok(_) && b.topic == p.topics[t].metadata.topic
+    // Only the coordinator gives a new epoch to a transaction, in `abort`.
+    if !same_epoch && p.transaction.is_used() {
+        p.transaction.failed(.Broker(UNKNOWN_TOPIC_ID))
+        return
+    }
     let next = if same_epoch { Option.Some(b.sequence.after(b.records.len())) } else { b.sequence.next_epoch() }
     p.set_sequence(t, b.partition, next)
 }
@@ -270,7 +329,10 @@ fn Producer.use_metadata(mut p: Producer, t: TopicMetadata) needs { std.sys.Cloc
     let valid_until = deadline_after(METADATA_MAX_AGE_MS)
     match p.topic_index(t.topic.name) {
         .Some(i) => {
-            if p.topics[i].metadata.topic != t.topic {
+            if p.topics[i].metadata.topic != t.topic && p.transaction.is_used() {
+                // Only `abort` can get a new epoch.
+                if !p.topics[i].sequences.is_empty() { p.transaction.failed(.Broker(UNKNOWN_TOPIC_ID)) }
+            } else if p.topics[i].metadata.topic != t.topic {
                 // The topic was created again, so the numbers must start at 0. The new epoch is for a
                 // broker that still knows only the old topic: after it, we can come back to this topic.
                 for (partition, s) in p.topics[i].sequences.clone() { p.set_sequence(i, partition, s.next_epoch()) }
@@ -311,7 +373,7 @@ priv fn Producer.batches(mut p: Producer, records: [ProducerRecord]) -> Vec<Batc
     }
     for i in 0..batches.len() {
         let data = std.mem.replace(mut builders[i], BatchBuilder.new()).finish(p.compression)?
-        batches[i].data = with_sequence(move data, batches[i].sequence)
+        batches[i].data = with_sequence(move data, batches[i].sequence, p.transaction.is_used())
     }
     batches
 }
@@ -397,7 +459,10 @@ fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>, until: u64)
         try {
             let t = topic_metadata(m, batches[i].topic.name)?
             batches[i].leader = leader_of(t, batches[i].partition)?
-            if batches[i].topic != t.topic { batches[i].use_new_topic(t.topic) }
+            if batches[i].topic != t.topic {
+                // In a transaction, only `abort` can get the new epoch that this needs.
+                if p.transaction.is_used() { batches[i].done = true } else { batches[i].use_new_topic(t.topic) }
+            }
             p.use_metadata(t)
         } catch { e => {
             batches[i].failed(e, false)
@@ -454,7 +519,7 @@ fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
         p.cluster.peers[i].conn.until = share(until, peers.len() - n + 1)
         try {
             let wait_ms = ms_until(p.answer_until(until))
-            let s = p.cluster.peers[i].conn.send_produce(p.acks, requests(batches, mine), wait_ms)?
+            let s = p.cluster.peers[i].conn.send_produce(p.transaction.id, p.acks, requests(batches, mine), wait_ms)?
             sent.push((move mine, i, s.id))
         } catch { e => for n in waiting_for(batches, id) { batches[n].failed(e, false) } }
     }
@@ -462,7 +527,7 @@ fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     let deadline = p.answer_until(until)
     for (mine, i, id) in sent {
         try {
-            let r = p.cluster.peers[i].conn.receive_produce(Sent { id, deadline })?
+            let r = p.cluster.peers[i].conn.receive_produce(p.transaction.id, Sent { id, deadline })?
             for n in mine { batches[n].use_answer(r) }
         } catch { e => for n in mine { batches[n].failed(e, true) } }
     }

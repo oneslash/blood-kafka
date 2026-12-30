@@ -1,0 +1,190 @@
+/// Our producer writes in transactions.
+namespace broker_tests
+
+priv const TOPIC: str = "our-transactions"
+
+/// Kafka refuses an old producer with one of these.
+priv const INVALID_PRODUCER_EPOCH: i16 = 47
+priv const PRODUCER_FENCED: i16 = 90
+priv const INVALID_TRANSACTION_TIMEOUT: i16 = 50
+
+priv fn test_transactions()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let late = open_transactional("late", 1000)?
+    defer late.close()
+    let since = std.sys.Clock.now()
+    write(mut late, "late-transactions", ["late"])?
+
+    let r = open_reader(TOPIC)?
+    defer r.close()
+    commit_and_abort(mut r)?
+    passed("other consumers get all records of a transaction after commit, and none after abort")
+    many_transactions(mut r)?
+    passed("300 small transactions, one after the other")
+    new_producer(mut r)?
+    passed("a new producer with the same ID ends the transaction of the old one")
+    close_ends_the_transaction(mut r)?
+    passed("close aborts the transaction, so other records do not wait for it")
+    java_agrees()?
+    passed("the Java consumer gets the same records of our transactions")
+    too_late(mut late, since)?
+    passed("Kafka aborts a transaction that is open for too long")
+}
+
+priv fn open_transactional(id: str, timeout_ms: u32) -> kafka.Producer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    kafka.Producer.open(kafka.ProducerConfig {
+        hosts: ["localhost:19093", "localhost:19092"],
+        transactional_id: .Some(id.clone()),
+        transaction_timeout_ms: timeout_ms,
+    })?
+}
+
+priv fn open_reader(topic: str) -> kafka.Consumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:19092"],
+        topics: [kafka.ConsumerTopic { name: topic.clone() }],
+        start: .Earliest,
+        limits: kafka.FetchLimits { max_wait_ms: 100 },
+    })?
+}
+
+/// Records without a key, so they go to all partitions.
+priv fn write(mut p: kafka.Producer, topic: str, values: [str])
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let records: Vec<kafka.ProducerRecord> = []
+    for v in values { records.push(kafka.ProducerRecord.new(topic, .None, .Some(v), [])) }
+    for r in p.send(records)? { let _ = r.offset? }
+}
+
+priv fn commit_and_abort(mut r: kafka.Consumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let p = open_transactional("one", 60_000)?
+    defer p.close()
+    p.commit()? // nothing to do
+    write(mut p, TOPIC, ["a", "b"])?
+    for _ in 0..2 { assert r.poll()?.is_empty() }
+    write(mut p, TOPIC, ["c"])?
+    p.commit()?
+    assert read(mut r, 3)? == ["a", "b", "c"]
+
+    write(mut p, TOPIC, ["x", "y", "z"])?
+    p.abort()?
+    write(mut p, TOPIC, ["d", "e"])?
+    p.commit()?
+    assert read(mut r, 2)? == ["d", "e"]
+    // Two times without records between them.
+    p.abort()?
+    write(mut p, TOPIC, ["x"])?
+    p.abort()?
+    write(mut p, TOPIC, ["x"])?
+    p.abort()?
+}
+
+/// The next transaction often starts before Kafka wrote the end of the last one to all partitions.
+priv fn many_transactions(mut r: kafka.Consumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let p = open_transactional("many", 60_000)?
+    defer p.close()
+    let before = std.sys.Clock.now()
+    for n in 0..300u64 {
+        write(mut p, TOPIC, ["${2 * n + 1}", "${2 * n + 2}"])?
+        p.commit()?
+    }
+    assert std.sys.Clock.now() - before < 60 * SECOND
+    assert read(mut r, 600)? == numbers(1, 600)
+}
+
+priv fn new_producer(mut r: kafka.Consumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let old = open_transactional("same", 60_000)?
+    defer old.close()
+    write(mut old, TOPIC, ["old", "old"])?
+    let new = open_transactional("same", 60_000)?
+    defer new.close()
+    write(mut new, TOPIC, ["f", "g"])?
+    assert is_fenced(mut old)?
+    new.commit()?
+    assert read(mut r, 2)? == ["f", "g"]
+}
+
+/// `commit`, `send` and `abort` fail.
+priv fn is_fenced(mut p: kafka.Producer) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let errors: Vec<kafka.Error> = []
+    try { p.commit()? } catch { e => errors.push(e) }
+    try { write(mut p, TOPIC, ["old"])? } catch { e => errors.push(e) }
+    try { p.abort()? } catch { e => errors.push(e) }
+    for e in errors { if !(e is .Broker(INVALID_PRODUCER_EPOCH | PRODUCER_FENCED)) { fail e } }
+    errors.len() == 3
+}
+
+priv fn close_ends_the_transaction(mut r: kafka.Consumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let closed = open_transactional("closed", 60_000)?
+    write(mut closed, TOPIC, ["x", "x"]) catch { e => {
+        closed.close()
+        fail e
+    } }
+    closed.close()
+    let p = open_transactional("one", 60_000)?
+    defer p.close()
+    write(mut p, TOPIC, ["h", "i"])?
+    p.commit()?
+    // `read` waits for 20 seconds, and the old transaction has 60.
+    assert read(mut r, 2)? == ["h", "i"]
+}
+
+priv fn java_agrees() needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let limits = "--from-beginning --isolation-level read_committed --timeout-ms 5000"
+    let out = in_container("${TOOLS}/kafka-console-consumer.sh ${SERVER} --topic ${TOPIC} ${limits} 2>/dev/null | sort")?
+    let want = numbers(1, 600)
+    for v in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] { want.push(v.clone()) }
+    let got = std.text.split_whitespace(out)
+    want.sort()
+    got.sort()
+    assert got == want
+}
+
+/// Kafka looks for old transactions every 10 seconds.
+priv fn too_late(mut p: kafka.Producer, since: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    while std.sys.Clock.now() < since + 13 * SECOND { std.sys.Clock.sleep(std.time.millis(100)) }
+    assert is_fenced(mut p)?
+    let again = open_transactional("late", 1000)?
+    defer again.close()
+    write(mut again, "late-transactions", ["1"])?
+    again.commit()?
+    let r = open_reader("late-transactions")?
+    defer r.close()
+    assert read(mut r, 1)? == ["1"]
+
+    // Kafka allows at most 15 minutes.
+    let e: Option<kafka.Error> = try {
+        let long = open_transactional("late", 1_000_000)?
+        long.close()
+        .None
+    } catch { e => .Some(e) }
+    assert e == .Some(.Broker(INVALID_TRANSACTION_TIMEOUT))
+}

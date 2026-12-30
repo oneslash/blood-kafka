@@ -1,4 +1,4 @@
-/// Both brokers restart, one after the other, while a producer, a queue and some consumers work.
+/// Both brokers restart, one after the other, while some producers, a queue and some consumers work.
 namespace broker_tests
 
 priv fn rolling_restart(can_share: bool)
@@ -8,7 +8,7 @@ priv fn rolling_restart(can_share: bool)
     }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
-    create_topics("1:2,2:1", "restarts restarts-queue")?
+    create_topics("1:2,2:1", "restarts restarts-queue restarts-transactions")?
     let c = open("restarts", "restarts", .Earliest, kafka.FetchLimits {})?
     defer c.close()
     // Two consumers in one group. The restarts also move the coordinator of the group.
@@ -19,7 +19,11 @@ priv fn rolling_restart(can_share: bool)
     let p = open_producer()?
     defer p.close()
 
-    let q = kafka.SendQueue.new(open_producer()?, kafka.SendQueueConfig { max_bytes: 1_000_000 })
+    // The restarts also move the coordinator of the transactions.
+    let t = open_transactional("restarts", 60_000)?
+    defer t.close()
+
+    let q = kafka.SendQueue.new(open_producer()?, kafka.SendQueueConfig { max_bytes: 1_000_000 })?
     defer q.close()
     let lost = std.sync.Atomic.new(0u64)
 
@@ -49,6 +53,13 @@ priv fn rolling_restart(can_share: bool)
                 q.push(kafka.ProducerRecord.new("restarts-queue", .Some("${n % 10}"), .Some("${n}"), []))?
             }
             let _ = send_numbers(mut p, "restarts", first, first + 3)?
+            write(mut t, "restarts-transactions", ["${first}", "${first + 1}"])?
+            write(mut t, "restarts-transactions", ["${first + 2}", "${first + 3}"])?
+            t.commit()?
+            if first % 20 == 0 {
+                write(mut t, "restarts-transactions", ["${first}", "${first + 1}"])?
+                t.abort()?
+            }
             let _ = count_numbers(mut c, mut copies)?
             c.commit()?
             from_x += use_numbers(mut x, mut from_group)?
@@ -59,6 +70,9 @@ priv fn rolling_restart(can_share: bool)
     }
     assert lost.load(.SeqCst) == 0
     queue_kept_order(copies.len())?
+    let r = open_reader("restarts-transactions")?
+    defer r.close()
+    assert read(mut r, copies.len())? == numbers(0, copies.len() - 1)
 
     while copies.contains(0) || from_group.contains(0) {
         assert std.sys.Clock.now() < end

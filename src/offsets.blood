@@ -60,10 +60,18 @@ priv fn decode_list_offsets(frame: [u8]) -> Vec<OffsetResult> fails { Error } {
     results
 }
 
-priv fn write_find_coordinator(mut w: std.bytes.Bytes, group: str) {
-    w.push_byte(0) // key type: a consumer group
+/// What a coordinator keeps the state of.
+@derive(Copy)
+priv enum CoordinatorOf {
+    Group,
+    Transaction,
+}
+
+/// `key` is the name of the group, or the transactional ID.
+priv fn write_find_coordinator(mut w: std.bytes.Bytes, of: CoordinatorOf, key: str) {
+    w.push_byte(match of { .Group => 0, .Transaction => 1 })
     write_len(mut w, 1)
-    write_bytes(mut w, group)
+    write_bytes(mut w, key)
     write_no_tags(mut w)
 }
 
@@ -71,7 +79,7 @@ priv fn decode_find_coordinator(frame: [u8]) -> Address fails { Error } {
     let r = std.bytes.Reader.new(frame)
     skip_header(mut r)?
     if read_len(mut r)? != 1 { fail .Malformed }
-    skip_nullable(mut r)? // the group
+    skip_nullable(mut r)? // the key
     let _node_id = read_i32(mut r)?
     let host = read_string(frame, mut r)?
     let port = read_i32(mut r)?
@@ -207,7 +215,7 @@ priv fn read_topics(api_key: i16, with_id: bool, frame: [u8], mut r: std.bytes.R
 
 /// The fields after the partition number. Returns the error code and the offset.
 priv fn read_partition(api_key: i16, mut r: std.bytes.Reader) -> (i16, i64) fails { Error } {
-    if api_key == OFFSET_COMMIT { return (read_i16(mut r)?, -1) }
+    if api_key == OFFSET_COMMIT || api_key == ADD_PARTITIONS_TO_TXN { return (read_i16(mut r)?, -1) }
     if api_key == LIST_OFFSETS {
         let error_code = read_i16(mut r)?
         let _timestamp = read_i64(mut r)?

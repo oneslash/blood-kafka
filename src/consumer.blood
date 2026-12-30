@@ -894,24 +894,9 @@ priv fn Consumer.coordinator_peer(mut c: Consumer, group: str, until: u64) -> u6
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    if c.coordinator is .None { c.coordinator = .Some(c.find_coordinator(group, until)?) }
+    if c.coordinator is .None { c.coordinator = .Some(c.cluster.find_coordinator(.Group, group, until)?) }
     let .Some(a) = c.coordinator.clone() else { fail .Broker(COORDINATOR_NOT_AVAILABLE) }
     c.cluster.peer(a, until)?
-}
-
-priv fn Consumer.find_coordinator(mut c: Consumer, group: str, until: u64) -> Address
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { Error }
-{
-    let last: Error = .Broker(COORDINATOR_NOT_AVAILABLE)
-    let all = c.cluster.addresses()
-    for n in 0..all.len() {
-        try {
-            let i = c.cluster.peer(all[n], share(until, all.len() - n))?
-            return c.cluster.peers[i].conn.find_coordinator(group)?
-        } catch { e => last = e }
-    }
-    fail last
 }
 
 /// After an error of a group request. Fails with `e` if it is not useful to try again.

@@ -29,12 +29,13 @@ fn Sequence.next_epoch(s: Sequence) -> Option<Sequence> {
     .Some(Sequence { producer_id: s.producer_id, epoch: s.epoch + 1, number: 0 })
 }
 
-/// Request body, v4.
-priv fn write_init_producer_id(mut w: std.bytes.Bytes) {
-    write_null(mut w) // transactional ID
-    write_i32(mut w, std.i32.MAX) // time limit of a transaction
-    write_i64(mut w, -1) // no producer ID yet
-    write_i16(mut w, -1) // no epoch yet
+/// Request body, v4. An empty transactional ID means that there are no transactions. `current` is
+/// `NO_SEQUENCE` if there is no producer ID yet.
+priv fn write_init_producer_id(mut w: std.bytes.Bytes, transactional_id: str, timeout_ms: u32, current: Sequence) {
+    if transactional_id.is_empty() { write_null(mut w) } else { write_bytes(mut w, transactional_id) }
+    w.push_u32_be(timeout_ms)
+    write_i64(mut w, current.producer_id)
+    write_i16(mut w, current.epoch)
     write_no_tags(mut w)
 }
 

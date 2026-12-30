@@ -103,41 +103,77 @@ pub fn Connection.produce(mut c: Connection, acks: Acks, topics: [ProduceTopicRe
     fails { Error }
 {
     let wait_ms = c.timeout_ms
-    let sent = c.send_produce(acks, topics, wait_ms)?
-    c.receive_produce(sent)?
+    let sent = c.send_produce("", acks, topics, wait_ms)?
+    c.receive_produce("", sent)?
 }
 
 /// The first half of `produce`. Call `receive_produce` before any other request. The broker can use
 /// `wait_ms` to wait for the replicas.
 ///
 /// If this fails, the broker does not have the full request, so Kafka does not have the records.
-fn Connection.send_produce(mut c: Connection, acks: Acks, topics: [ProduceTopicRequest], wait_ms: u32) -> Sent
+///
+/// `transactional_id` is empty if the records are not in a transaction.
+fn Connection.send_produce(
+    mut c: Connection,
+    transactional_id: str,
+    acks: Acks,
+    topics: [ProduceTopicRequest],
+    wait_ms: u32,
+) -> Sent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let version = common_version(c.apis, PRODUCE, 9, 13)?
+    let version = produce_version(c.apis, transactional_id)?
     let w = c.request(PRODUCE, version)
-    write_produce(mut w, version, acks, wait_ms, topics)
+    write_produce(mut w, version, transactional_id, acks, wait_ms, topics)
     c.send_request(move w, wait_ms)?
 }
 
-fn Connection.receive_produce(mut c: Connection, sent: Sent) -> ProduceResponse
+/// From v12, a produce request for a transaction uses the newer protocol of Kafka 4.
+priv fn produce_version(apis: Vec<ApiRange>, transactional_id: str) -> i16 fails { Error } {
+    common_version(apis, PRODUCE, 9, if transactional_id.is_empty() { 13 } else { 11 })?
+}
+
+fn Connection.receive_produce(mut c: Connection, transactional_id: str, sent: Sent) -> ProduceResponse
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let version = common_version(c.apis, PRODUCE, 9, 13)?
+    let version = produce_version(c.apis, transactional_id)?
     ProduceResponse.decode(version, c.receive_response(sent)?)?
 }
 
-/// Gets a new producer ID. Each broker can do this.
-fn Connection.init_producer_id(mut c: Connection) -> Sequence
+/// Gets a new producer ID. Each broker can do this if `transactional_id` is empty. If not, this broker must
+/// be the coordinator, and with `current`, it can keep the producer ID and return the next epoch.
+fn Connection.init_producer_id(mut c: Connection, transactional_id: str, timeout_ms: u32, current: Sequence) -> Sequence
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
     let version = common_version(c.apis, INIT_PRODUCER_ID, 4, 4)?
     let w = c.request(INIT_PRODUCER_ID, version)
-    write_init_producer_id(mut w)
+    write_init_producer_id(mut w, transactional_id, timeout_ms, current)
     decode_init_producer_id(c.round_trip(move w, 0)?)?
+}
+
+/// Adds partitions to a transaction. This broker must be its coordinator.
+fn Connection.add_partitions(mut c: Connection, transactional_id: str, current: Sequence, partitions: [PartitionOffset])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, ADD_PARTITIONS_TO_TXN, 3, 3)?
+    let w = c.request(ADD_PARTITIONS_TO_TXN, version)
+    write_add_partitions(mut w, transactional_id, current, partitions)
+    decode_add_partitions(c.round_trip(move w, 0)?, partitions.len())?
+}
+
+/// Commits or aborts a transaction. This broker must be its coordinator.
+fn Connection.end_transaction(mut c: Connection, transactional_id: str, current: Sequence, commit: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, END_TXN, 3, 3)?
+    let w = c.request(END_TXN, version)
+    write_end_transaction(mut w, transactional_id, current, commit)
+    decode_end_transaction(c.round_trip(move w, 0)?)?
 }
 
 /// Reads record batches. This broker must be the leader of all the partitions.
@@ -189,14 +225,14 @@ fn Connection.list_offsets(mut c: Connection, partitions: [PartitionOffset], iso
     decode_list_offsets(c.round_trip(move w, 0)?)?
 }
 
-/// Finds the broker that keeps the offsets of the group. All brokers know it.
-fn Connection.find_coordinator(mut c: Connection, group: str) -> Address
+/// Finds the broker that keeps the offsets of a group, or the state of a transaction. All brokers know it.
+fn Connection.find_coordinator(mut c: Connection, of: CoordinatorOf, key: str) -> Address
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
     let version = common_version(c.apis, FIND_COORDINATOR, 4, 4)?
     let w = c.request(FIND_COORDINATOR, version)
-    write_find_coordinator(mut w, group)
+    write_find_coordinator(mut w, of, key)
     decode_find_coordinator(c.round_trip(move w, 0)?)?
 }
 

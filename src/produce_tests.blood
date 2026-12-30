@@ -81,7 +81,7 @@ test "Produce request" {
     v12.push_bytes(expected_batch.view_of())
     v12.push_bytes(b"\x00\x00\x00")
     let got12 = std.bytes.Bytes.new()
-    write_produce(mut got12, 12, .All, 5000, topics)
+    write_produce(mut got12, 12, "", .All, 5000, topics)
     assert got12.view_of() == v12.view_of()
 
     let v13 = std.bytes.Bytes.new()
@@ -91,6 +91,6 @@ test "Produce request" {
     v13.push_bytes(expected_batch.view_of())
     v13.push_bytes(b"\x00\x00\x00")
     let got13 = std.bytes.Bytes.new()
-    write_produce(mut got13, 13, .Leader, 5000, topics)
+    write_produce(mut got13, 13, "", .Leader, 5000, topics)
     assert got13.view_of() == v13.view_of()
 }

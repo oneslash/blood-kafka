@@ -107,6 +107,6 @@ test "FindCoordinator v4" {
     assert coordinator(not_ready) == .Err(.Broker(15))
 
     let w = std.bytes.Bytes.new()
-    write_find_coordinator(mut w, "billing")
+    write_find_coordinator(mut w, .Group, "billing")
     assert w.view_of() == b"\x00\x02\x08billing\x00"
 }
