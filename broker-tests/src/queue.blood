@@ -10,7 +10,7 @@ priv fn many_tasks()
     fails { kafka.Error, kafka.PollError }
 {
     // The queue is often full.
-    let q = kafka.SendQueue.new(open_producer()?, 50_000)
+    let q = kafka.SendQueue.new(open_producer()?, kafka.SendQueueConfig { max_bytes: 50_000 })
     defer q.close()
     let errors = std.sync.Atomic.new(0u64)
     let parts: Vec<Result<Vec<(u64, kafka.Stored)>, kafka.Error>> = []

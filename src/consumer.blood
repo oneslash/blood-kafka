@@ -402,7 +402,7 @@ fn Consumer.prepare(mut c: Consumer)
     while true {
         c.find_offsets(until)
         let .Some(e) = c.problem.take() else { return }
-        if !is_partition_moving(e.error) || deadline_after(TRY_AGAIN_MS) >= until { fail e.error }
+        if !is_partition_moving(e.error) || !can_wait(until) { fail e.error }
         std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
         // If no broker answers, the next try uses the old leaders. It needs time too.
         c.refresh(share(until, 2)) ?? ()
@@ -797,7 +797,7 @@ priv fn Consumer.prepare_next_try(mut c: Consumer, e: Error, until: u64)
     }
     if !is_group_moving(e) { fail e }
     c.forget_group_state(e)
-    if deadline_after(TRY_AGAIN_MS) >= until { fail e }
+    if !can_wait(until) { fail e }
     std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
 }
 

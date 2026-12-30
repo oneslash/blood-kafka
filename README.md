@@ -92,8 +92,8 @@ pub fn main()
     fails { kafka.Error }
 {
     let producer = kafka.Producer.open(kafka.ProducerConfig { hosts: ["localhost:9092"] })?
-    // At most about 32 MB of records wait in the memory.
-    let queue = kafka.SendQueue.new(move producer, 32_000_000)
+    // By default, at most about 32 MB of records wait in the memory.
+    let queue = kafka.SendQueue.new(move producer, kafka.SendQueueConfig {})
     defer queue.close()
 
     provide { std.tasks.PoolTasks } {
@@ -123,7 +123,9 @@ pub fn main()
   the last `flush`.
 - Records with the same key keep their order if one task sends them.
 - The queue follows the same rules as `Producer.send` after a problem. A partition with a problem does
-  not stop the others. The result of a record can take two times `connection.timeout_ms`.
+  not stop the others. But if a broker does not answer, all records wait for it, for about half of
+  `connection.timeout_ms` in each try. In the worst case, a result takes three times this time.
+- If the task of `run` is cancelled, the records without a result fail with `Closed`.
 - If your `package.blood` has a list of `caps`, `PoolTasks` needs `.Scheduler` in it.
 
 ## Read records

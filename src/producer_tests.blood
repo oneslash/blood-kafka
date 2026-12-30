@@ -1051,3 +1051,26 @@ priv fn producer_error(move hosts: Vec<str>) -> Option<Error>
         .None
     } catch { e => .Some(e) }
 }
+
+test "send ends when its task is cancelled" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks,
+    } {
+        // It accepts the connection, but does not answer.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let before = std.sys.Clock.now()
+        let ended = false
+        try {
+            with_timeout(std.time.millis(50)) {
+                let p = producer([1, 1])
+                defer p.close()
+                p.cluster.config.timeout_ms = 10_000
+                p.cluster.nodes = [Node { id: 1, address: Address { host: "127.0.0.1", port } }]
+                let _ = send(mut p, values(["a"]))
+            }
+        } catch { std.tasks.Timeout { .. } => ended = true }
+        assert ended && ms_since(before) < 2000
+    }
+}

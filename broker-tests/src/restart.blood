@@ -19,7 +19,7 @@ priv fn rolling_restart(can_share: bool)
     let p = open_producer()?
     defer p.close()
 
-    let q = kafka.SendQueue.new(open_producer()?, 1_000_000)
+    let q = kafka.SendQueue.new(open_producer()?, kafka.SendQueueConfig { max_bytes: 1_000_000 })
     defer q.close()
     let lost = std.sync.Atomic.new(0u64)
 

@@ -147,7 +147,7 @@ pub fn Producer.send(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResu
     p.prepare(records, until)?
     let batches = p.batches(records)?
     p.send_once(mut batches, until)
-    while batches.find_index({ b => !b.done }) is .Some(_) && deadline_after(TRY_AGAIN_MS) < until {
+    while batches.find_index({ b => !b.done }) is .Some(_) && can_wait(until) {
         std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
         // If no broker answers, the next try uses the old leaders. It needs time too.
         p.refresh(mut batches, share(until, 2)) ?? ()
@@ -187,7 +187,7 @@ priv fn Producer.prepare(mut p: Producer, records: [ProducerRecord], until: u64)
             .Ok(())
         } catch { e => .Err(e) }
         let .Err(e) = ready else { return }
-        if !can_prepare_later(e) || deadline_after(TRY_AGAIN_MS) >= until { fail e }
+        if !can_prepare_later(e) || !can_wait(until) { fail e }
         std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
     }
 }
@@ -195,8 +195,8 @@ priv fn Producer.prepare(mut p: Producer, records: [ProducerRecord], until: u64)
 /// If a new try can get the metadata or the producer ID.
 priv fn can_prepare_later(e: Error) -> bool {
     match e {
-        // A broker gets many IDs at one time from the controller. This means that it waits for them.
-        .Broker(code) => code == COORDINATOR_LOAD_IN_PROGRESS,
+        // A broker gets many IDs at one time from the controller. The first one means that it waits for them.
+        .Broker(code) => code == COORDINATOR_LOAD_IN_PROGRESS || code == LEADER_NOT_AVAILABLE,
         _ => can_retry(e),
     }
 }
