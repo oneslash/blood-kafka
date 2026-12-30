@@ -23,12 +23,12 @@ pub fn broker_tests.main()
     // Broker 1 is the leader of both partitions.
     create_topics("1,1", "records large large-tls from-java compressed java-gzip java-snappy java-lz4 java-zstd turns sizes")?
     // Each broker is the leader of one partition. Both brokers have both partitions.
-    create_topics("1:2,2:1", "two-brokers one-is-quiet idle ipv6 times our-transactions late-transactions")?
+    create_topics("1:2,2:1", "two-brokers one-is-quiet idle ipv6 times our-transactions late-transactions once-in once-out once-shared-out")?
     // The same, but each partition is only on its leader.
     create_topics("1,2", "one-copy")?
     create_topics("1,2,1,2,1,2", "keys queue")?
     create_topics("1", "moves")?
-    create_topics("1:2,2:1,1:2,2:1,1:2,2:1", "shared")?
+    create_topics("1:2,2:1,1:2,2:1,1:2,2:1", "shared once-shared-in")?
     create_topics("1:2", "transactions")?
 
     let c = kafka.Connection.connect(HOST, PORT, kafka.Config { timeout_ms: 20_000 })?
@@ -58,6 +58,7 @@ pub fn broker_tests.main()
     test_transactions()?
     let can_share = can_share_partitions()?
     test_sharing(can_share)?
+    test_exactly_once(can_share)?
     answer_is_late()?
     passed("the answer is late, and Kafka does not store the same record two times")
     broker_freezes(mut c)?

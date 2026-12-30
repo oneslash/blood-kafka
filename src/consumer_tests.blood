@@ -26,7 +26,8 @@ priv fn fake_broker(mut c: Cluster, broker: i32) -> FakeBroker
     std.sys.Poll.register_fd(mut conn.poll, conn.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable)) ?? ()
     for api in [
         PRODUCE, INIT_PRODUCER_ID, FETCH, METADATA, LIST_OFFSETS, FIND_COORDINATOR, OFFSET_FETCH, OFFSET_COMMIT,
-        CONSUMER_GROUP_HEARTBEAT, ADD_PARTITIONS_TO_TXN, END_TXN,
+        CONSUMER_GROUP_HEARTBEAT, ADD_PARTITIONS_TO_TXN, ADD_OFFSETS_TO_TXN,
+        END_TXN, TXN_OFFSET_COMMIT,
     ] {
         conn.apis.push(ApiRange { api_key: api, min_version: 0, max_version: 99 })
     }
@@ -72,7 +73,7 @@ fn FakeBroker.requests_with_version(b: FakeBroker) -> Vec<(i16, i16, Vec<u8>)>
 }
 
 priv fn position(partition: i32, leader: i32, offset: i64) -> Position {
-    Position { topic: Topic { name: "t", id: TOPIC_ID }, partition, leader, offset, saved: NO_OFFSET }
+    Position { topic: Topic { name: "t", id: TOPIC_ID }, partition, leader, offset, saved: NO_OFFSET, back: offset }
 }
 
 /// Knows broker 1 and broker 2, but has no connection.
@@ -248,7 +249,7 @@ priv fn saved_of(partitions: [i32]) -> Vec<u8> {
     let wanted: Vec<(i32, i64)> = []
     for partition in partitions { wanted.push((partition, 0)) }
     let w = std.bytes.Bytes.new()
-    write_offset_fetch(mut w, "g", .None, offsets_of(wanted))
+    write_offset_fetch(mut w, "g", .None, offsets_of(wanted), true)
     w.into_vec()
 }
 

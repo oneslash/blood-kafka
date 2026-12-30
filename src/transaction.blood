@@ -4,7 +4,9 @@
 namespace kafka
 
 priv const ADD_PARTITIONS_TO_TXN: i16 = 24
+priv const ADD_OFFSETS_TO_TXN: i16 = 25
 priv const END_TXN: i16 = 26
+priv const TXN_OFFSET_COMMIT: i16 = 28
 
 /// Something failed in the broker, before or after it did the work.
 priv const UNKNOWN_SERVER_ERROR: i16 = -1
@@ -28,6 +30,8 @@ struct Transaction {
     coordinator: Option<Address> = .None,
     /// Kafka knows these partitions. `offset` has no meaning.
     partitions: Vec<PartitionOffset> = [],
+    /// The offsets of a consumer. They are in Kafka only after a `commit`.
+    offsets: Vec<PartitionOffset> = [],
     /// Kafka can have an open transaction.
     open: bool = false,
     /// Only `abort` can solve this. But if `unknown` is true, only `commit` can.
@@ -41,6 +45,8 @@ priv enum TransactionRequest {
     /// Gets a new epoch, or a producer ID.
     Init,
     Add(Vec<PartitionOffset>),
+    /// The transaction gets offsets of this group.
+    AddGroup(str),
     /// True is a commit.
     End(bool),
 }
@@ -65,27 +71,84 @@ fn Transaction.failed(mut t: Transaction, e: Error) { if t.is_used() && t.proble
 ///
 /// `Broker(47)`, `Broker(49)` and `Broker(90)` mean that a newer producer has the same `transactional_id`,
 /// that the transaction was open for longer than `transaction_timeout_ms`, or that Kafka forgot the ID because
-/// nobody used it for some days. Then this producer cannot work any more. Close it. Fails with `InvalidInput` if the producer has no `transactional_id`.
+/// nobody used it for some days. Then this producer cannot work any more. Close it.
+///
+/// Fails with `InvalidInput` if the producer has no `transactional_id`, or after an unknown result of
+/// `commit_with_offsets`. Then call `commit_with_offsets` again.
 pub fn Producer.commit(mut p: Producer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     if !p.transaction.is_used() { fail .InvalidInput }
     if !p.transaction.unknown { p.transaction.check()? }
+    if !p.transaction.offsets.is_empty() { fail .InvalidInput }
+    p.end_with_commit(deadline_after(p.cluster.config.timeout_ms.to_u64()))?
+    p.transaction.ended()
+}
+
+/// Same as `commit`, but it also saves the position of the consumer, as `Consumer.commit` does. Kafka does
+/// both or nothing. Use it if the records of the transaction come from this consumer: then each record that
+/// you read has its result in Kafka exactly one time, also if a program stops and another one continues.
+///
+/// Call it after you used all records from `poll`. After an error, call `abort` and then
+/// `Consumer.seek_to_last_commit`, so that `poll` returns the same records again. If you cannot know if Kafka
+/// did the commit, see `commit`: call `commit_with_offsets` again, or close both.
+///
+/// The consumer needs a `group` and `ReadCommitted`, or it fails with `InvalidInput`. With
+/// `share_partitions`, the errors `Broker(22)`, `Broker(25)`, `Broker(69)` and `Broker(110)` mean that another
+/// consumer has some of the partitions now, and gets the records since the last commit again. `NoOffset` means
+/// that Kafka does not have the next offset of a partition any more, and `poll` found no new one yet.
+///
+/// It takes at most `connection.timeout_ms` of the producer, and only a DNS lookup can take longer.
+pub fn Producer.commit_with_offsets(mut p: Producer, mut c: Consumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let .Some(group) = c.group_for_transaction() else { fail .InvalidInput }
+    if !p.transaction.is_used() { fail .InvalidInput }
+    let until = deadline_after(p.cluster.config.timeout_ms.to_u64())
+    if !p.transaction.unknown {
+        p.transaction.check()?
+        p.add_offsets(group, mut c, until) catch { e => {
+            p.transaction.failed(e)
+            fail e
+        } }
+    }
+    p.end_with_commit(until)?
+    c.use_committed(p.transaction.offsets)
+    p.transaction.ended()
+}
+
+priv fn Producer.add_offsets(mut p: Producer, group: str, mut c: Consumer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let offsets = c.offsets_for_transaction(until)?
+    if offsets.is_empty() { return }
+    // Also after an error, Kafka can have the transaction.
+    p.transaction.open = true
+    p.ask_coordinator(.AddGroup(group.clone()), until)?
+    p.transaction.offsets = offsets.clone()
+    c.commit_in_transaction(p.transaction.id, p.first_sequence ?? NO_SEQUENCE, offsets, until)?
+}
+
+priv fn Producer.end_with_commit(mut p: Producer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
     if !p.transaction.open { return }
-    p.ask_coordinator(.End(true), deadline_after(p.cluster.config.timeout_ms.to_u64())) catch { e => {
+    p.ask_coordinator(.End(true), until) catch { e => {
         p.transaction.problem = .Some(e)
         fail e
     } }
-    p.transaction.ended()
 }
 
 /// Ends the transaction: consumers with `ReadCommitted` never get the records since the last `commit` or
 /// `abort`. After this, you can send the records again, in a new transaction.
 ///
 /// It has the same time limit as `commit`. After an error, you can call it again. But after `Broker(47)`,
-/// `Broker(49)` or `Broker(90)`, this producer cannot work any more, see `commit`. If you cannot know if Kafka did the last
-/// `commit`, `abort` fails with the error of this `commit`.
+/// `Broker(49)` or `Broker(90)`, this producer cannot work any more, see `commit`. If you cannot know if Kafka
+/// did the last `commit`, `abort` fails with the error of this `commit`.
 pub fn Producer.abort(mut p: Producer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -110,14 +173,16 @@ priv fn Producer.end_with_abort(mut p: Producer, until: u64)
     fails { Error }
 {
     p.ask_coordinator(.End(false), until) catch { e => {
-        // If we could not add the first partition, there is no transaction.
-        if e != .Broker(INVALID_TXN_STATE) || !p.transaction.partitions.is_empty() { fail e }
+        // If we could not add the first partition or the group, there is no transaction.
+        let has_nothing = p.transaction.partitions.is_empty() && p.transaction.offsets.is_empty()
+        if e != .Broker(INVALID_TXN_STATE) || !has_nothing { fail e }
     } }
     p.transaction.open = false
 }
 
 priv fn Transaction.ended(mut t: Transaction) {
     t.partitions = []
+    t.offsets = []
     t.open = false
     t.problem = .None
     t.unknown = false
@@ -229,6 +294,7 @@ priv fn Producer.ask_once(mut p: Producer, question: TransactionRequest, until: 
             for t in mut p.topics { t.sequences = [] }
         }
         .Add(partitions) => p.cluster.peers[i].conn.add_partitions(p.transaction.id, current, partitions)?,
+        .AddGroup(group) => p.cluster.peers[i].conn.add_offsets(p.transaction.id, current, group)?,
         .End(commit) => p.cluster.peers[i].conn.end_transaction(p.transaction.id, current, commit)?,
     }
 }
@@ -258,6 +324,31 @@ priv fn decode_add_partitions(frame: [u8], count: u64) fails { Error } {
 }
 
 /// Request body, v3.
+priv fn write_add_offsets(mut w: std.bytes.Bytes, id: str, current: Sequence, group: str) {
+    write_bytes(mut w, id)
+    write_i64(mut w, current.producer_id)
+    write_i16(mut w, current.epoch)
+    write_bytes(mut w, group)
+    write_no_tags(mut w)
+}
+
+/// Request body, v3.
+priv fn write_transaction_offset_commit(
+    mut w: std.bytes.Bytes,
+    id: str,
+    current: Sequence,
+    group: str,
+    member: Option<Member>,
+    partitions: [PartitionOffset],
+) {
+    write_bytes(mut w, id)
+    write_bytes(mut w, group)
+    write_i64(mut w, current.producer_id)
+    write_i16(mut w, current.epoch)
+    write_offsets_of(mut w, false, member, partitions)
+}
+
+/// Request body, v3.
 priv fn write_end_transaction(mut w: std.bytes.Bytes, id: str, current: Sequence, commit: bool) {
     write_bytes(mut w, id)
     write_i64(mut w, current.producer_id)
@@ -266,6 +357,7 @@ priv fn write_end_transaction(mut w: std.bytes.Bytes, id: str, current: Sequence
     write_no_tags(mut w)
 }
 
+/// AddOffsetsToTxn has the same answer.
 priv fn decode_end_transaction(frame: [u8]) fails { Error } {
     let r = std.bytes.Reader.new(frame)
     skip_header(mut r)?

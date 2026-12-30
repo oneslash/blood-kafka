@@ -13,14 +13,15 @@ without C libraries. It has a producer and a consumer.
   Java client. After a problem, it sends the records again, and Kafka does not store them two times
   (idempotent producer). With transactions, other consumers get all records of a group of records, or
   none of them. A queue sends the records of many tasks together in the background.
+- **Exactly once**: a program can read records, write its results, and save its position in one
+  transaction.
 - **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. Kafka can share the
   partitions between the consumers of a group (Kafka 4.0 or newer), or you choose them.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
 - **Kafka versions**: CI tests it with Kafka 3.8.1, 4.0.0 and 4.4.0.
 
-Not supported: offsets of a consumer in a transaction, the old group protocol of Kafka 3, TLS 1.2,
-client certificates, OAuth and Kerberos.
+Not supported: the old group protocol of Kafka 3, TLS 1.2, client certificates, OAuth and Kerberos.
 
 ## Install
 
@@ -225,6 +226,8 @@ pub fn main()
 - `consumer.partitions()` returns the partitions of this consumer, and `lag()` of each one says how far
   it is behind. It does not ask Kafka, because `poll` already gets these numbers.
 - If the program stops before `commit`, the next consumer gets the same records again.
+- If your work with some records failed, `consumer.seek_to_last_commit()` goes back, and `poll` returns the
+  records after the last `commit` again.
 - Call `commit` also if there are no new records. Kafka deletes a saved offset after some time, by
   default after 7 days, and `commit` prevents this.
 - An error of `poll` does not lose records. You can wait a short time and call it again.
@@ -270,6 +273,67 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
   as long as Kafka waits for a silent consumer.
 - Consumers with and without `share_partitions` cannot use the same group at the same time. Java
   consumers can be in the group if they use `group.protocol=consumer`.
+
+## Read, process and write exactly once
+
+If your program reads records from Kafka and writes the results to Kafka, one transaction can have both the
+results and the position of the consumer. Then each record has its result exactly one time, also if the
+program stops in the middle.
+
+```blood
+namespace app
+
+pub fn main()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { kafka.Error, kafka.PollError }
+{
+    // Open the producer first. It ends the open transaction of the last run, and the consumer waits for this.
+    let producer = kafka.Producer.open(kafka.ProducerConfig {
+        hosts: ["localhost:9092"],
+        transactional_id: .Some("sizes-1"),
+    })?
+    defer producer.close()
+    let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:9092"],
+        topics: [kafka.ConsumerTopic { name: "events" }],
+        start: .Earliest,
+        group: .Some("sizes"),
+    })?
+    defer consumer.close()
+
+    while true {
+        let results: Vec<kafka.ProducerRecord> = []
+        for found in consumer.poll()? {
+            for i in 0..found.records.len() {
+                let r = found.records.record(i)
+                let size = (r.value ?? b"").len()
+                results.push(kafka.ProducerRecord.new("sizes", r.key, .Some("${size}"), []))
+            }
+        }
+        try {
+            for r in producer.send(results)? { let _ = r.offset? }
+            producer.commit_with_offsets(mut consumer)?
+        } catch { e => {
+            std.sys.Stdio.eprintln("try again after ${e}")
+            // If this fails too, the program must open a new producer and a new consumer.
+            producer.abort()?
+            consumer.seek_to_last_commit()
+        } }
+    }
+}
+```
+
+- Use `commit_with_offsets` and not `consumer.commit()`. It also saves the position if there are no results,
+  and it does nothing if nothing is new.
+- This is only for results in Kafka. For example, an email or a row in a database is not in the transaction.
+- Consumers of the results must read only committed records, as for all transactions.
+- With `share_partitions`, some programs can share the work. Each one needs its own `transactional_id`.
+  `commit_with_offsets` fails with `Broker(22)`, `Broker(25)`, `Broker(69)` or `Broker(110)` if another program
+  has some of the partitions now. Then `abort` and go on as in the example.
+- If a program stops in the middle of `commit_with_offsets`, the next consumer of its partitions waits until
+  the transaction ends. A new producer with the same `transactional_id` ends it at once. If there is none,
+  Kafka does it after `transaction_timeout_ms`. If this takes longer than `connection.timeout_ms`, `open` or
+  `poll` fails with `Broker(88)`, and you can call it again.
 
 ## TLS and login
 

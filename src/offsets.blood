@@ -92,8 +92,15 @@ priv fn decode_find_coordinator(frame: [u8]) -> Address fails { Error } {
     address(move host, port)?
 }
 
-/// Does not use the offsets in `partitions`. This is v9 with a member, and v8 without one.
-priv fn write_offset_fetch(mut w: std.bytes.Bytes, group: str, member: Option<Member>, partitions: [PartitionOffset]) {
+/// Does not use the offsets in `partitions`. This is v9 with a member, and v8 without one. With `stable`,
+/// Kafka answers with `UNSTABLE_OFFSET_COMMIT` while an open transaction has a newer offset.
+priv fn write_offset_fetch(
+    mut w: std.bytes.Bytes,
+    group: str,
+    member: Option<Member>,
+    partitions: [PartitionOffset],
+    stable: bool,
+) {
     write_len(mut w, 1)
     write_bytes(mut w, group)
     if member is .Some(m) {
@@ -104,7 +111,7 @@ priv fn write_offset_fetch(mut w: std.bytes.Bytes, group: str, member: Option<Me
         write_i32(mut w, p.partition)
     })
     write_no_tags(mut w)
-    w.push_byte(0) // do not wait for open transactions
+    w.push_byte(if stable { 1 } else { 0 })
     write_no_tags(mut w)
 }
 
@@ -130,6 +137,11 @@ priv fn write_offset_commit(
     partitions: [PartitionOffset],
 ) {
     write_bytes(mut w, group)
+    write_offsets_of(mut w, version >= COMMIT_WITH_ID_VERSION, member, partitions)
+}
+
+/// The member and its offsets, until the end of the request.
+priv fn write_offsets_of(mut w: std.bytes.Bytes, with_id: bool, member: Option<Member>, partitions: [PartitionOffset]) {
     match member {
         .Some(m) => {
             write_i32(mut w, m.epoch)
@@ -141,7 +153,7 @@ priv fn write_offset_commit(
         }
     }
     write_null(mut w) // group instance ID
-    write_topics(mut w, version >= COMMIT_WITH_ID_VERSION, partitions, { mut w, p =>
+    write_topics(mut w, with_id, partitions, { mut w, p =>
         write_i32(mut w, p.partition)
         write_i64(mut w, p.offset)
         write_i32(mut w, -1) // leader epoch

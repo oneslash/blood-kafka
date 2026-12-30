@@ -58,7 +58,7 @@ priv fn member_saved_of(epoch: i32, partitions: [i32]) -> (i16, Vec<u8>) {
     let wanted: Vec<(i32, i64)> = []
     for p in partitions { wanted.push((p, 0)) }
     let w = std.bytes.Bytes.new()
-    write_offset_fetch(mut w, "g", .Some(member(epoch, [], [])), offsets_of(wanted))
+    write_offset_fetch(mut w, "g", .Some(member(epoch, [], [])), offsets_of(wanted), true)
     (OFFSET_FETCH, w.into_vec())
 }
 
