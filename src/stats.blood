@@ -1,0 +1,62 @@
+/// Counters for the monitoring of a program. They start at 0 with `open`, and only grow. To read them does not
+/// ask Kafka.
+namespace kafka
+
+/// All connections of a producer or a consumer together.
+@derive(Copy, Eq, Show)
+pub struct NetworkStats {
+    /// Connections that were ready for requests, after TLS and the login.
+    pub connections: u64 = 0,
+    /// Connections that did not get ready. Their requests and bytes are not in the other numbers.
+    pub failed_connections: u64 = 0,
+    /// Also the requests of a login.
+    pub requests: u64 = 0,
+    /// On the network, so with TLS and after compression.
+    pub sent_bytes: u64 = 0,
+    pub received_bytes: u64 = 0,
+}
+
+/// Each record that you give to the producer is in `records` or in `failed_records`, as soon as it has a result.
+@derive(Eq, Show)
+pub struct ProducerStats {
+    /// The records that Kafka stored. With a `transactional_id`, also the ones that you aborted later.
+    pub records: u64 = 0,
+    /// The batches with these records. With many records in each batch, sending is faster.
+    pub batches: u64 = 0,
+    /// The size of these batches after compression.
+    pub bytes: u64 = 0,
+    /// The records with an error. After an error like `Closed` or `TimedOut`, Kafka can have them.
+    pub failed_records: u64 = 0,
+    /// How often the producer tried again to send a batch, after a temporary problem.
+    pub retries: u64 = 0,
+    pub network: NetworkStats = NetworkStats {},
+}
+
+@derive(Eq, Show)
+pub struct SendQueueStats {
+    /// The part of `max_bytes` that is in use now. If it is often near `max_bytes`, then `push` and `send` wait
+    /// for free space.
+    pub used_bytes: u64,
+    pub producer: ProducerStats,
+}
+
+@derive(Eq, Show)
+pub struct ConsumerStats {
+    /// The records that `poll` returned. After a `seek`, the same record can count again.
+    pub records: u64 = 0,
+    /// The size of their batches, as Kafka sent them, so usually compressed.
+    pub bytes: u64 = 0,
+    /// How often the consumer saved offsets, also with `Producer.commit_with_offsets`.
+    pub commits: u64 = 0,
+    /// The problems with a partition, a broker or the group. Most of them are temporary, and the next try solves
+    /// them, so you do not see an error. One cause can count more than one time.
+    pub problems: u64 = 0,
+    pub network: NetworkStats = NetworkStats {},
+}
+
+/// Adds the requests and the bytes of one connection.
+fn NetworkStats.add(mut n: NetworkStats, c: Connection) {
+    n.requests += c.requests
+    n.sent_bytes += c.sent_bytes
+    n.received_bytes += c.received_bytes
+}

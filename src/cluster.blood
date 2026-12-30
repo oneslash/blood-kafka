@@ -29,6 +29,8 @@ linear struct Cluster {
     nodes: Vec<Node>,
     /// At most one connection for each address.
     peers: Vec<Peer>,
+    /// Without the requests and the bytes of the connections in `peers`.
+    stats: NetworkStats = NetworkStats {},
 }
 
 /// Does not connect. `hosts` are for example "localhost:9092".
@@ -39,7 +41,7 @@ fn Cluster.new(hosts: [str], move config: Config) -> Cluster fails { Error } {
 }
 
 fn Cluster.close(move c: Cluster) needs { std.sys.Net, std.sys.Poll } {
-    let Cluster { peers, config: _, hosts: _, nodes: _ } = move c
+    let Cluster { peers, config: _, hosts: _, nodes: _, stats: _ } = move c
     Vec.drain_with(move peers) { move p => close_peer(move p) }
 }
 
@@ -172,11 +174,24 @@ fn Cluster.peer(mut c: Cluster, a: Address, until: u64) -> u64
             return i
         }
         let broken: Option<Peer> = try { .Some(c.peers.swap_remove(i)?) } catch { std.NotFound {} => .None }
-        if move broken is .Some(p) { close_peer(move p) }
+        if move broken is .Some(p) {
+            c.stats.add(p.conn)
+            close_peer(move p)
+        }
     }
-    let conn = Connection.connect_until(a.host, a.port, c.config, until)?
+    let conn = Connection.connect_until(a.host, a.port, c.config, until) catch { e => {
+        c.stats.failed_connections += 1
+        fail e
+    } }
+    c.stats.connections += 1
     c.peers.push_linear(Peer { address: a.clone(), conn: move conn })
     c.peers.len() - 1
+}
+
+fn Cluster.network_stats(c: Cluster) -> NetworkStats {
+    let all = c.stats
+    for p in c.peers { all.add(p.conn) }
+    all
 }
 
 priv fn close_peer(move p: Peer) needs { std.sys.Net, std.sys.Poll } {

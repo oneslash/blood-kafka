@@ -1,0 +1,210 @@
+/// The counters of the producer, the queue and the consumer. The brokers are simulated.
+namespace kafka
+
+/// The size of these batches in the requests of a broker.
+priv fn size_of_batches(request: (i16, Vec<u8>)) -> u64 fails { Error } {
+    let size: u64 = 0
+    for (_, set) in sets_in(request, -1, TOPIC_ID)? { size += set.len() }
+    size
+}
+
+test "the producer counts each record one time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        assert p.stats() == ProducerStats {}
+        // Kafka stores partition 0 at once, and partition 1 after two new tries.
+        one.answer(produced(TOPIC_ID, [(0, 0, 100), (1, NOT_ENOUGH_REPLICAS, -1)]))
+        for code in [NOT_ENOUGH_REPLICAS, 0i16] {
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(produced(TOPIC_ID, [(1, code, 200)]))
+        }
+        assert send(mut p, values(["a", "b", "c"])) is .Ok(_)
+        let bytes = size_of_batches(one.requests()?[0])?
+        let want = ProducerStats { records: 3, batches: 2, bytes, retries: 2 }
+        assert ProducerStats { network: NetworkStats {}, ..p.stats() } == want
+
+        // Kafka refuses one of two batches.
+        one.answer(produced(TOPIC_ID, [(1, MESSAGE_TOO_LARGE, -1), (0, 0, 102)]))
+        assert send(mut p, values(["d", "e", "f"])) is .Ok(_)
+        let after = p.stats()
+        assert after.records + after.failed_records == 6 && after.failed_records > 0 && after.batches == 3 && after.retries == 2
+
+        // Nothing is sent. The partition does not exist.
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        let strange = values(["g", "h"])
+        strange[1].partition = .Some(9)
+        assert send(mut p, strange) == .Err(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
+        assert send(mut p, []) == .Ok([])
+        let end = p.stats()
+        assert end.failed_records == after.failed_records + 2 && end.records == after.records && end.batches == 3
+    }
+}
+
+test "the network counters keep the numbers of closed connections" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        let (first, second) = (produced(TOPIC_ID, [(0, 0, 100)]), produced(TOPIC_ID, [(1, 0, 200)]))
+        one.answer(first)
+        two.answer(second)
+        assert send(mut p, values(["a", "b"])) is .Ok(_)
+        let sent = received(one.fd)?.len() + received(two.fd)?.len()
+        let want = NetworkStats {
+            requests: 2,
+            sent_bytes: sent,
+            received_bytes: response(0, first).len() + response(0, second).len(),
+        }
+        assert p.stats().network == want
+
+        // Broker 1 closes its connection, and there is no new one.
+        std.sys.Net.shutdown_write(one.fd)?
+        p.cluster.check_peers()
+        let until = deadline_after(1000)
+        try { let _ = p.cluster.peer(address_of(1), until)? } catch { e => assert e == .HostNotFound }
+        assert p.cluster.peers.len() == 1
+        assert p.stats().network == NetworkStats { failed_connections: 1, ..want }
+    }
+}
+
+test "the queue counts records with and without a batch" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        // The answer does not have topic "x".
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(0, 0, 10), (1, MESSAGE_TOO_LARGE, -1)]))
+        // These are from before the queue.
+        p.stats.records = 5
+        p.stats.failed_records = 7
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1_000_000 })?
+        defer q.close()
+        assert q.stats() == SendQueueStats { used_bytes: 0, producer: ProducerStats { records: 5, failed_records: 7 } }
+        q.push(ProducerRecord.new("x", .None, .Some("wrong"), []))?
+        push_all(q, values(["a", "b"]))?
+        // The values, and one byte for the empty headers of each record.
+        assert q.stats().used_bytes == 3 * RECORD_BYTES + 7 + 3
+        // The numbers have the results of a batch before a task gets them.
+        q.finish()
+        let seen: Vec<(u64, u64)> = []
+        q.run { move _, _ => {
+            let now = q.stats().producer
+            seen.push((now.records, now.failed_records))
+        } }
+        assert seen.len() == 2 && seen[1] == (6, 9)
+        let s = q.stats()
+        assert s.used_bytes == 0
+        assert s.producer.records == 6 && s.producer.failed_records == 9 && s.producer.batches == 1
+        assert s.producer.network.requests == 2
+    }
+}
+
+test "the next round knows the records without a batch" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        // The answers do not have topic "x".
+        for _ in 0..2 { one.answer(metadata_with(TOPIC_ID, [1, 1])) }
+        let q = SendQueue.new(move p, SendQueueConfig {})?
+        defer q.close()
+        q.push(ProducerRecord.new("x", .None, .Some("a"), []))?
+        let seen: Vec<u64> = []
+        q.run { move record, _ => {
+            seen.push(q.stats().producer.failed_records)
+            if seen.len() == 1 { q.push(move record) ?? () } else { q.finish() }
+        } }
+        assert seen == [0, 1] && q.stats().producer.failed_records == 2
+    }
+}
+
+test "the queue counts the records that it drops at its end" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        let q = SendQueue.new(move p, SendQueueConfig {})?
+        defer q.close()
+        push_all(q, values(["a", "b", "c"]))?
+        let ended = false
+        provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+            try {
+                with_timeout(std.time.millis(20)) { q.run { move _, _ => {} } }
+            } catch { std.tasks.Timeout { .. } => ended = true }
+        }
+        assert ended && q.stats().producer.failed_records == 3
+        assert q.stats().producer.network.requests == 1
+    }
+}
+
+test "the consumer counts records, commits and problems" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Fail, .Some("g"))
+        defer c.close()
+        c.positions[1].leader = 1
+        c.coordinator = .Some(address_of(1))
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        assert c.stats() == ConsumerStats {}
+        let (first, second) = (records_from(10, 2)?, records_from(20, 3)?)
+        one.answer(fetched([(0, 0, first.clone()), (1, 0, second.clone())]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 2), (1, 20, 3)])
+        let read = ConsumerStats { records: 5, bytes: first.len() + second.len() }
+        assert ConsumerStats { network: NetworkStats {}, ..c.stats() } == read && c.stats().network.requests == 1
+
+        // Kafka refuses one partition. The offset of the other one is saved, but this is not a full commit.
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 29, 0)]))
+        assert commit_error(mut c) == .Some(.Broker(29))
+        assert c.stats().commits == 0 && c.stats().problems == 1
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(1, 0, 0)]))
+        assert commit_error(mut c) is .None && c.stats().commits == 1
+        // Nothing is new.
+        assert commit_error(mut c) is .None && c.stats().commits == 1
+
+        // The next try solves this one.
+        one.answer(fetched([(0, NOT_LEADER, []), (1, 0, [])]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(fetched([(0, 0, records_from(12, 1)?), (1, 0, [])]))
+        assert poll_summary(mut c) == .Ok([(0, 12, 1)])
+        assert c.stats().records == 6 && c.stats().problems == 2
+
+        c.use_committed([])
+        assert c.stats().commits == 1
+        c.use_committed(offsets_of([(0, 13)]))
+        assert c.stats().commits == 2
+    }
+}
+
+test "the consumer counts problems with the group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // Kafka removed the consumer, and it joins again.
+        let c = sharing(.Earliest, [0])
+        defer c.close()
+        c.member.heartbeat_at = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(refused(UNKNOWN_MEMBER_ID))
+        one.answer(assigned(7, [1]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(OFFSET_FETCH, [(1, 0, 30)]))
+        one.answer(fetched([(1, 0, records_from(30, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(1, 30, 1)])
+        assert c.stats().problems == 1
+
+        // The coordinator starts. `poll` still reads.
+        c.member.heartbeat_at = 0
+        one.answer(refused(COORDINATOR_LOAD_IN_PROGRESS))
+        one.answer(fetched([(1, 0, records_from(31, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(1, 31, 1)])
+        assert c.stats().problems == 2
+    }
+}
