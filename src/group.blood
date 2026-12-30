@@ -1,0 +1,161 @@
+/// The members of a group share the partitions of their topics (KIP-848). Kafka chooses the partitions
+/// of each member, and tells them in the answers to its heartbeats (ConsumerGroupHeartbeat v1, from
+/// Kafka 4.0).
+namespace kafka
+
+priv const CONSUMER_GROUP_HEARTBEAT: i16 = 68
+
+priv const UNKNOWN_MEMBER_ID: i16 = 25
+priv const FENCED_MEMBER_EPOCH: i16 = 110
+
+/// The epoch of a member that is not in the group yet.
+priv const JOIN: i32 = 0
+/// In a request: the member leaves the group.
+priv const LEAVE: i32 = -1
+
+/// The most time that a member has to give a partition back. The Java client uses the same time.
+priv const GIVE_BACK_MS: i32 = 300_000
+
+@derive(Copy, Eq, Show)
+struct GroupPartition {
+    topic_id: [u8; 16],
+    partition: i32,
+}
+
+/// The answer to a heartbeat.
+struct Heartbeat {
+    epoch: i32,
+    /// The time until the next heartbeat.
+    interval_ms: i32,
+    /// All partitions of the member. `.None` if they are the same as before.
+    assigned: Option<Vec<GroupPartition>>,
+}
+
+/// What a member knows about its place in the group.
+struct Member {
+    id: str,
+    /// Kafka increases it when the partitions of the group change.
+    epoch: i32 = JOIN,
+    /// The partitions that we read. Kafka gives a partition to another member only after a heartbeat
+    /// without it.
+    owned: Vec<GroupPartition> = [],
+    /// The partitions that Kafka wants us to read.
+    assigned: Vec<GroupPartition> = [],
+    /// When to send the next heartbeat.
+    heartbeat_at: u64 = 0,
+}
+
+/// A new member, with a random ID.
+fn Member.new() -> Member needs { std.sys.Random } fails { Error } {
+    Member { id: std.enc.hex_str(random_bytes(16)?) }
+}
+
+/// `sent_at` is the time of the request. Kafka can count from there.
+fn Member.use_heartbeat(mut m: Member, move h: Heartbeat, sent_at: u64) fails { Error } {
+    if h.epoch <= 0 || h.interval_ms <= 0 { fail .Malformed }
+    m.epoch = h.epoch
+    m.heartbeat_at = sent_at + h.interval_ms.to_u64() * 1_000_000
+    if move h.assigned is .Some(assigned) { m.assigned = move assigned }
+}
+
+/// Kafka answered a request of this member with `e`. Returns if the member is not in the group any
+/// more. Then other members can have its partitions, so it must stop to read all of them and join again.
+fn Member.is_removed(mut m: Member, e: Error) -> bool {
+    if e != .Broker(UNKNOWN_MEMBER_ID) && e != .Broker(FENCED_MEMBER_EPOCH) { return false }
+    m.epoch = JOIN
+    m.owned = []
+    m.assigned = []
+    m.heartbeat_at = 0
+    true
+}
+
+/// Gives back the partitions that Kafka wants to move. Returns if there are any. Stop to read them, and
+/// send a heartbeat soon, because another member waits for them.
+fn Member.give_back(mut m: Member) -> bool {
+    let before = m.owned.len()
+    let assigned = m.assigned.clone()
+    m.owned.retain { p => assigned.contains(p) }
+    if m.owned.len() == before { return false }
+    m.heartbeat_at = 0
+    true
+}
+
+/// The partitions that we do not read yet.
+fn Member.new_partitions(m: Member) -> Vec<GroupPartition> {
+    let all: Vec<GroupPartition> = []
+    for p in m.assigned { if !m.owned.contains(p) { all.push(p) } }
+    all
+}
+
+/// Request body, v1. It always has all fields, so Kafka always answers with all partitions, and a lost
+/// answer is not a problem.
+priv fn write_heartbeat(
+    mut w: std.bytes.Bytes,
+    group: str,
+    member_id: str,
+    epoch: i32,
+    topics: [str],
+    owned: [GroupPartition],
+) {
+    write_bytes(mut w, group)
+    write_bytes(mut w, member_id)
+    write_i32(mut w, epoch)
+    write_null(mut w) // group instance ID
+    write_null(mut w) // rack
+    write_i32(mut w, GIVE_BACK_MS)
+    write_len(mut w, topics.len())
+    for t in topics { write_bytes(mut w, t) }
+    write_null(mut w) // pattern for topic names
+    write_null(mut w) // Kafka chooses how to share the partitions
+    write_group_partitions(mut w, owned)
+    write_no_tags(mut w)
+}
+
+/// An array of topics.
+priv fn write_group_partitions(mut w: std.bytes.Bytes, partitions: [GroupPartition]) {
+    let ids: Vec<[u8; 16]> = []
+    for p in partitions { if !ids.contains(p.topic_id) { ids.push(p.topic_id) } }
+    write_len(mut w, ids.len())
+    for id in ids {
+        let numbers: Vec<i32> = []
+        for p in partitions { if p.topic_id == id { numbers.push(p.partition) } }
+        w.push_bytes(id)
+        write_len(mut w, numbers.len())
+        for n in numbers { write_i32(mut w, n) }
+        write_no_tags(mut w)
+    }
+}
+
+priv fn decode_heartbeat(frame: [u8]) -> Heartbeat fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let error_code = read_i16(mut r)?
+    skip_nullable(mut r)? // error message
+    skip_nullable(mut r)? // member ID
+    let epoch = read_i32(mut r)?
+    let interval_ms = read_i32(mut r)?
+    let assigned: Option<Vec<GroupPartition>> = .None
+    // -1 means null, and 1 means that the fields follow.
+    match read_u8(mut r)? {
+        0xff => {}
+        1 => {
+            assigned = .Some(read_group_partitions(mut r)?)
+            skip_tags(mut r)?
+        }
+        _ => fail .Malformed,
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    if error_code != 0 { fail .Broker(error_code) }
+    Heartbeat { epoch, interval_ms, assigned: move assigned }
+}
+
+priv fn read_group_partitions(mut r: std.bytes.Reader) -> Vec<GroupPartition> fails { Error } {
+    let all: Vec<GroupPartition> = []
+    for _ in 0..read_len(mut r)? {
+        let topic_id = read_topic_id(mut r)?
+        for _ in 0..read_len(mut r)? { all.push(GroupPartition { topic_id, partition: read_i32(mut r)? }) }
+        skip_tags(mut r)?
+    }
+    all
+}

@@ -1,5 +1,5 @@
-/// ListOffsets v6, FindCoordinator v4, OffsetFetch v8 and OffsetCommit v8 to v10. All brokers that this
-/// client supports have the first version of each. OffsetCommit v10 has topic IDs, so Kafka refuses an
+/// ListOffsets v6, FindCoordinator v4, OffsetFetch v8 and v9, and OffsetCommit v8 to v10. All brokers that
+/// this client supports have the first version of each. OffsetCommit v10 has topic IDs, so Kafka refuses an
 /// offset for a topic that was deleted and created again.
 namespace kafka
 
@@ -8,6 +8,8 @@ priv const OFFSET_COMMIT: i16 = 8
 priv const OFFSET_FETCH: i16 = 9
 priv const FIND_COORDINATOR: i16 = 10
 
+/// From this version of OffsetFetch and OffsetCommit, Kafka knows the members that share partitions.
+priv const FIRST_MEMBER_VERSION: i16 = 9
 /// OffsetCommit uses topic IDs from this version.
 priv const COMMIT_WITH_ID_VERSION: i16 = 10
 
@@ -81,10 +83,14 @@ priv fn decode_find_coordinator(frame: [u8]) -> Address fails { Error } {
     address(move host, port)?
 }
 
-/// Does not use the offsets in `partitions`.
-priv fn write_offset_fetch(mut w: std.bytes.Bytes, group: str, partitions: [PartitionOffset]) {
+/// Does not use the offsets in `partitions`. This is v9 with a member, and v8 without one.
+priv fn write_offset_fetch(mut w: std.bytes.Bytes, group: str, member: Option<Member>, partitions: [PartitionOffset]) {
     write_len(mut w, 1)
     write_bytes(mut w, group)
+    if member is .Some(m) {
+        write_bytes(mut w, m.id)
+        write_i32(mut w, m.epoch)
+    }
     write_topics(mut w, false, partitions, { mut w, p =>
         write_i32(mut w, p.partition)
     })
@@ -107,10 +113,24 @@ priv fn decode_offset_fetch(frame: [u8]) -> Vec<OffsetResult> fails { Error } {
     results
 }
 
-priv fn write_offset_commit(mut w: std.bytes.Bytes, version: i16, group: str, partitions: [PartitionOffset]) {
+priv fn write_offset_commit(
+    mut w: std.bytes.Bytes,
+    version: i16,
+    group: str,
+    member: Option<Member>,
+    partitions: [PartitionOffset],
+) {
     write_bytes(mut w, group)
-    write_i32(mut w, -1) // generation: we are not a member of the group
-    write_bytes(mut w, "") // member ID
+    match member {
+        .Some(m) => {
+            write_i32(mut w, m.epoch)
+            write_bytes(mut w, m.id)
+        }
+        .None => {
+            write_i32(mut w, -1)
+            write_bytes(mut w, "")
+        }
+    }
     write_null(mut w) // group instance ID
     write_topics(mut w, version >= COMMIT_WITH_ID_VERSION, partitions, { mut w, p =>
         write_i32(mut w, p.partition)

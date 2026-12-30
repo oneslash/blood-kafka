@@ -557,7 +557,7 @@ priv fn Consumer.load_saved_offsets(mut c: Consumer, mut positions: Vec<Position
         wanted.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: 0 })
     }
     let i = c.coordinator_peer(group, until)?
-    let results = c.cluster.peers[i].conn.offset_fetch(group, wanted)?
+    let results = c.cluster.peers[i].conn.offset_fetch(group, .None, wanted)?
     for r in checked(positions, wanted, move results)? {
         if r.error_code != 0 { fail .Broker(r.error_code) }
         if r.offset < 0 { continue }
@@ -577,7 +577,7 @@ priv fn Consumer.commit_once(mut c: Consumer, group: str, until: u64)
     let wanted = c.not_saved()
     if wanted.is_empty() { return }
     let i = c.coordinator_peer(group, until)?
-    let results = c.cluster.peers[i].conn.offset_commit(group, wanted)?
+    let results = c.cluster.peers[i].conn.offset_commit(group, .None, wanted)?
     let error: Option<Error> = .None
     for r in checked(c.positions, wanted, move results)? {
         if r.error_code == 0 {

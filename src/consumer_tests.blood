@@ -24,7 +24,10 @@ priv fn fake_broker(mut c: Cluster, broker: i32) -> FakeBroker
     } }
     let conn = Connection { fd: client, poll, client_id: "me", timeout_ms: 1000, next_id: 0, usable: true, apis: [], secure: .None }
     std.sys.Poll.register_fd(mut conn.poll, conn.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable)) ?? ()
-    for api in [PRODUCE, INIT_PRODUCER_ID, FETCH, METADATA, LIST_OFFSETS, FIND_COORDINATOR, OFFSET_FETCH, OFFSET_COMMIT] {
+    for api in [
+        PRODUCE, INIT_PRODUCER_ID, FETCH, METADATA, LIST_OFFSETS, FIND_COORDINATOR, OFFSET_FETCH, OFFSET_COMMIT,
+        CONSUMER_GROUP_HEARTBEAT,
+    ] {
         conn.apis.push(ApiRange { api_key: api, min_version: 0, max_version: 99 })
     }
     c.peers.push_linear(Peer { address: address_of(broker), conn: move conn })
@@ -222,13 +225,13 @@ priv fn saved_of(partitions: [i32]) -> Vec<u8> {
     let wanted: Vec<(i32, i64)> = []
     for partition in partitions { wanted.push((partition, 0)) }
     let w = std.bytes.Bytes.new()
-    write_offset_fetch(mut w, "g", offsets_of(wanted))
+    write_offset_fetch(mut w, "g", .None, offsets_of(wanted))
     w.into_vec()
 }
 
 priv fn commit_of(partitions: [(i32, i64)]) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
-    write_offset_commit(mut w, 10, "g", offsets_of(partitions))
+    write_offset_commit(mut w, 10, "g", .None, offsets_of(partitions))
     w.into_vec()
 }
 
