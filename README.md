@@ -18,8 +18,8 @@ without C libraries. It has a producer and a consumer.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
 - **Kafka versions**: CI tests it with Kafka 3.8.1 and 4.4.0.
 
-Not supported: automatic sharing of partitions in a group, transactions, background sending, TLS 1.2,
-client certificates, OAuth and Kerberos.
+Not supported: automatic sharing of partitions in a group, transactions in the producer, background
+sending, TLS 1.2, client certificates, OAuth and Kerberos.
 
 ## Install
 
@@ -121,6 +121,9 @@ pub fn main()
 - `ConsumerTopic { name: "events", partitions: [0, 1] }` reads only these partitions. Without
   `partitions`, the consumer reads all of them. It finds new partitions after at most 5 minutes, and
   reads them from their first record, also with `.Latest`.
+- If producers use transactions, the consumer gets only the records of committed ones. While a
+  transaction is open, it waits with all later records of the partition. To get all records at once,
+  use `isolation: .ReadUncommitted`.
 - If one batch needs more than 64 MiB after decompression, `poll` fails with `TooLarge`. Then use a
   higher `max_records_bytes`.
 

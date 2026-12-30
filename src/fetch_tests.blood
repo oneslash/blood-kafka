@@ -69,10 +69,11 @@ test "a partition with an error does not hide the next one" {
     w.push_bytes(b"\x00\x00\x00\x09\x01\x00\x01\xaa") // correlation ID 9, one tag
     w.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00") // throttle time, error, session
     w.push_bytes(b"\x02\x02t\x03") // one topic "t", two partitions
-    // Error 1, one aborted transaction, null records, one tag.
+    // Error 1, one aborted transaction (producer 1, offset 2), null records, one tag.
     let aborted = b"\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00"
+    let two = b"\x03\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x06\x00"
     push_partition(mut w, 0, 1, std.u64.MAX, aborted, b"\x00\x01\x00\x01\xbb")
-    push_partition(mut w, 1, 0, 5, b"\x00", b"\x03zz\x00")
+    push_partition(mut w, 1, 0, 5, two, b"\x03zz\x00")
     w.push_bytes(b"\x00\x00") // topic tags, response tags
 
     let f = FetchResponse.decode(12, move w)?
@@ -84,6 +85,8 @@ test "a partition with an error does not hide the next one" {
     let good = f.topics[0].partitions[1]
     assert good.partition == 1 && good.error_code == 0 && good.high_watermark == 5
     assert f.record_set(0, 1) == b"zz"
+    assert f.aborted_in(0, 0) == [Aborted { producer_id: 1, first_offset: 2 }]
+    assert f.aborted_in(0, 1) == [Aborted { producer_id: 3, first_offset: 4 }, Aborted { producer_id: 5, first_offset: 6 }]
 }
 
 test "Fetch refuses other versions and extra bytes" {
@@ -125,14 +128,19 @@ test "Fetch request" {
     end.push_bytes(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x04\x00\x00")
     end.push_bytes(b"\x01\x01\x00") // forgotten topics, rack ID, tags
 
-    for version in [12i16, 13, 14, 15, 18] {
+    for (version, isolation) in [
+        (12i16, Isolation.ReadUncommitted), (13, .ReadUncommitted), (14, .ReadUncommitted), (15, .ReadUncommitted),
+        (18, .ReadUncommitted), (18, .ReadCommitted),
+    ] {
         let want = std.bytes.Bytes.new()
         if version < 15 { want.push_bytes(b"\xff\xff\xff\xff") }
-        want.push_bytes(start)
+        want.push_bytes(start[0..12])
+        want.push_byte(if isolation == .ReadCommitted { 1 } else { 0 })
+        want.push_bytes(start[13..])
         if version == 12 { want.push_bytes(b"\x02t") } else { want.push_bytes(SOME_ID) }
         want.push_bytes(end.view_of())
         let got = std.bytes.Bytes.new()
-        write_fetch(mut got, version, topics, limits)
+        write_fetch(mut got, version, topics, limits, isolation)
         assert got.view_of() == want.view_of()
     }
 }

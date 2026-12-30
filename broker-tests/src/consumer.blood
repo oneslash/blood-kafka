@@ -23,6 +23,8 @@ priv fn test_consumer(mut c: kafka.Connection)
     passed("the consumer finds a new partition and reads all its records")
     topic_is_created_again()?
     passed("commit does not save an old offset for a topic that was created again")
+    transactions()?
+    passed("the consumer skips an aborted transaction, and waits for an open one")
     ipv6()?
     passed("the producer and the consumer use IPv6")
 }
@@ -38,6 +40,54 @@ priv fn open(topic: str, group: str, start: kafka.Start, limits: kafka.FetchLimi
         group: .Some(group.clone()),
         limits,
     })?
+}
+
+/// A Java producer writes these values in one transaction. `end` runs in the shell after the start.
+priv fn java_transaction(value: str, count: u64, end: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let producer = "${TOOLS}/kafka-producer-perf-test.sh --topic transactions --payload-file /tmp/${value}"
+    let settings = "--transactional-id writer --transaction-duration-ms 600000 --producer-props bootstrap.servers=localhost:9092"
+    let _ = in_container("echo ${value} > /tmp/${value}; ${producer} --throughput 10 --num-records ${count} ${settings} & ${end}")?
+}
+
+priv fn read_transactions(start: kafka.Start, isolation: kafka.Isolation) -> kafka.Consumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:19092"],
+        topics: [kafka.ConsumerTopic { name: "transactions" }],
+        start,
+        isolation,
+    })?
+}
+
+priv fn transactions()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    // The producer dies after Kafka has its first records, so its transaction stays open.
+    let has_records = "${TOOLS}/kafka-get-offsets.sh ${SERVER} --topic transactions | grep -qv ':0$$'"
+    java_transaction("aborted", 100_000, "until ${has_records}; do :; done; kill -9 $$!")?
+    java_writes("transactions", 1, 1)?
+
+    let committed = read_transactions(.Earliest, .ReadCommitted)?
+    defer committed.close()
+    for _ in 0..2 { assert committed.poll()?.is_empty() }
+    // The record after the open transaction is new for this consumer too.
+    let latest = read_transactions(.Latest, .ReadCommitted)?
+    defer latest.close()
+    let all = read_transactions(.Earliest, .ReadUncommitted)?
+    defer all.close()
+    let seen = all.poll()?
+    assert text(seen[0].records.record(0).value) == "aborted"
+
+    // Kafka aborts the open transaction, because this producer has the same ID.
+    java_transaction("committed", 3, "wait $$!")?
+    let want: Vec<str> = ["1", "committed", "committed", "committed"]
+    assert read(mut committed, 4)? == want
+    assert read(mut latest, 4)? == want
+    let java = in_container("${TOOLS}/kafka-console-consumer.sh ${SERVER} --topic transactions --from-beginning --isolation-level read_committed --max-messages 4 2>/dev/null | sort")?
+    assert std.text.split_whitespace(java) == want
 }
 
 /// Reads this number of records and returns the sorted values. Fails if there are more records.

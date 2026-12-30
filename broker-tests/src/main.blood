@@ -28,6 +28,7 @@ pub fn broker_tests.main()
     create_topics("1,2", "one-copy")?
     create_topics("1,2,1,2,1,2", "keys")?
     create_topics("1", "moves")?
+    create_topics("1:2", "transactions")?
 
     let c = kafka.Connection.connect(HOST, PORT, kafka.Config { timeout_ms: 20_000 })?
     defer c.close()

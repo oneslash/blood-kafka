@@ -34,9 +34,11 @@ priv struct OffsetResult {
 }
 
 /// The offsets in `partitions` are times here: -2 is the first offset, -1 is the next new offset.
-priv fn write_list_offsets(mut w: std.bytes.Bytes, partitions: [PartitionOffset]) {
+///
+/// With `ReadCommitted`, the next new offset is the first offset of the oldest open transaction.
+priv fn write_list_offsets(mut w: std.bytes.Bytes, partitions: [PartitionOffset], isolation: Isolation) {
     write_i32(mut w, -1) // replica ID: a client
-    w.push_byte(0) // isolation level: read uncommitted
+    w.push_byte(isolation_level(isolation))
     write_topics(mut w, false, partitions, { mut w, p =>
         write_i32(mut w, p.partition)
         write_i32(mut w, -1) // current leader epoch

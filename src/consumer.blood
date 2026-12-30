@@ -43,6 +43,7 @@ pub struct ConsumerConfig {
     /// The most memory for the decompressed records of one `PartitionRecords`. If one batch needs more,
     /// `poll` fails with `TooLarge`. One `poll` can return each partition two times.
     pub max_records_bytes: u64 = DEFAULT_MAX_BYTES,
+    pub isolation: Isolation = .ReadCommitted,
     pub connection: Config = Config {},
 }
 
@@ -95,6 +96,7 @@ pub linear struct Consumer {
     priv group: Option<str>,
     priv limits: FetchLimits,
     priv max_records_bytes: u64,
+    priv isolation: Isolation,
     priv cluster: Cluster,
     priv positions: Vec<Position>,
     /// Indexes in `positions`, in the order for the next fetch.
@@ -119,7 +121,7 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let ConsumerConfig { hosts, topics, start, group, limits, max_records_bytes, connection } = move config
+    let ConsumerConfig { hosts, topics, start, group, limits, max_records_bytes, isolation, connection } = move config
     if topics.is_empty() { fail .InvalidInput }
     let cluster = Cluster.new(hosts, move connection)?
     let c = Consumer {
@@ -128,6 +130,7 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
         group: move group,
         limits,
         max_records_bytes,
+        isolation,
         cluster: move cluster,
         positions: [],
         order: [],
@@ -150,7 +153,7 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
 /// Does not save the position. Call `commit` before it.
 pub fn Consumer.close(move c: Consumer) needs { std.sys.Net, std.sys.Poll } {
     let Consumer {
-        save_all_at: _, max_records_bytes: _,
+        save_all_at: _, max_records_bytes: _, isolation: _,
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
         retry: _, valid_until: _,
     } = move c
@@ -424,7 +427,7 @@ priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64, until:
         }
     }
     let i = c.cluster.leader(leader, until)?
-    let results = c.cluster.peers[i].conn.list_offsets(wanted)?
+    let results = c.cluster.peers[i].conn.list_offsets(wanted, c.isolation)?
     for r in checked(c.positions, wanted, move results)? {
         if r.error_code != 0 {
             c.report(.Broker(r.error_code), .Some(r.position))
@@ -481,7 +484,7 @@ priv fn Consumer.poll_once(mut c: Consumer, mut records: Vec<PartitionRecords>, 
     let sent: Vec<(u64, Sent)> = []
     for (id, i) in peers {
         let topics = c.fetch_topics(id)
-        try { sent.push((i, c.cluster.peers[i].conn.send_fetch(topics, limits)?)) } catch { e => c.report(e, .None) }
+        try { sent.push((i, c.cluster.peers[i].conn.send_fetch(topics, limits, c.isolation)?)) } catch { e => c.report(e, .None) }
     }
     c.busy = false
     for (i, s) in sent {
@@ -529,7 +532,8 @@ priv fn Consumer.use_response(mut c: Consumer, f: FetchResponse, mut records: Ve
             c.order.retain { x => x != i }
             c.order.push(i)
 
-            let rs = RecordSet.decode_with_limit(set, c.positions[i].offset, c.max_records_bytes) catch { e => {
+            let offset = c.positions[i].offset
+            let rs = RecordSet.decode_committed(set, offset, c.max_records_bytes, f.aborted_in(t, n)) catch { e => {
                 c.report(e, .Some(i))
                 continue
             } }

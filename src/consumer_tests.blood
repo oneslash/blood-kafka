@@ -78,6 +78,7 @@ priv fn consumer(start: Start, move group: Option<str>) -> Consumer {
         group: move group,
         limits: FetchLimits {},
         max_records_bytes: DEFAULT_MAX_BYTES,
+        isolation: .ReadCommitted,
         cluster: two_brokers(),
         positions: [position(0, 1, 10), position(1, 2, 20)],
         order: [0, 1],
@@ -101,17 +102,27 @@ priv fn damaged(offset: u64) -> Vec<u8> fails { Error } {
 }
 
 /// Fetch v18: partition, error code and records.
-priv fn fetched(partitions: [(i32, i16, Vec<u8>)]) -> Vec<u8> {
+priv fn fetched(partitions: [(i32, i16, Vec<u8>)]) -> Vec<u8> { fetched_with(partitions, []) }
+
+/// Only the last partition has the aborted transactions.
+priv fn fetched_with(partitions: [(i32, i16, Vec<u8>)], aborted: [Aborted]) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
     w.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00") // tags, throttle, error, session
     write_len(mut w, 1)
     w.push_bytes(TOPIC_ID)
     write_len(mut w, partitions.len())
-    for (partition, error_code, set) in partitions {
+    for n in 0..partitions.len() {
+        let (partition, error_code, set) = partitions[n]
         write_i32(mut w, partition)
         write_i16(mut w, error_code)
         for _ in 0..3 { write_i64(mut w, 0) }
-        write_null(mut w) // aborted transactions
+        let in_this = if n + 1 == partitions.len() { aborted } else { aborted[0..0] }
+        write_len(mut w, in_this.len())
+        for a in in_this {
+            write_i64(mut w, a.producer_id)
+            write_i64(mut w, a.first_offset)
+            write_no_tags(mut w)
+        }
         write_i32(mut w, -1)
         write_bytes(mut w, set)
         write_no_tags(mut w)
@@ -183,11 +194,13 @@ priv fn coordinator_is(broker: u8) -> Vec<u8> {
 }
 
 /// The body of the fetch request for these partitions and offsets.
-priv fn fetch_of(partitions: [(i32, i64)], max_wait_ms: u32) -> Vec<u8> {
+priv fn fetch_of(partitions: [(i32, i64)], max_wait_ms: u32) -> Vec<u8> { fetch_with(partitions, max_wait_ms, .ReadCommitted) }
+
+priv fn fetch_with(partitions: [(i32, i64)], max_wait_ms: u32, isolation: Isolation) -> Vec<u8> {
     let t = FetchTopicRequest { topic: Topic { name: "t", id: TOPIC_ID }, partitions: [] }
     for (partition, offset) in partitions { t.partitions.push(FetchPartitionRequest { partition, offset }) }
     let w = std.bytes.Bytes.new()
-    write_fetch(mut w, 18, [move t], FetchLimits { max_wait_ms })
+    write_fetch(mut w, 18, [move t], FetchLimits { max_wait_ms }, isolation)
     w.into_vec()
 }
 
@@ -197,9 +210,11 @@ priv fn offsets_of(partitions: [(i32, i64)]) -> Vec<PartitionOffset> {
     all
 }
 
-priv fn list_of(partitions: [(i32, i64)]) -> Vec<u8> {
+priv fn list_of(partitions: [(i32, i64)]) -> Vec<u8> { list_with(partitions, .ReadCommitted) }
+
+priv fn list_with(partitions: [(i32, i64)], isolation: Isolation) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
-    write_list_offsets(mut w, offsets_of(partitions))
+    write_list_offsets(mut w, offsets_of(partitions), isolation)
     w.into_vec()
 }
 
@@ -292,6 +307,44 @@ test "poll reads from all leaders and moves the position" {
             assert poll_summary(mut c) == .Ok([])
         }
         assert one.requests()?[2].1 == fetch_of([(0, 14)], 500)
+    }
+}
+
+test "poll skips aborted transactions" {
+    assert ConsumerConfig { hosts: [], topics: [], start: .Latest }.isolation == .ReadCommitted
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for isolation in [Isolation.ReadCommitted, .ReadUncommitted] {
+            let c = consumer(.Latest, .None)
+            defer c.close()
+            c.isolation = isolation
+            c.positions[1].leader = 1
+            c.positions[1].offset = NO_OFFSET
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+
+            let set = build(TestBatch { base_offset: 10, producer_id: 7, attributes: TRANSACTION_FLAG }, RECORD_A)
+            set.push_bytes(build(TestBatch { base_offset: 11, producer_id: 8, attributes: TRANSACTION_FLAG }, RECORD_A))
+            // A broker sends the list only with `ReadCommitted`.
+            let aborted: Vec<Aborted> = []
+            if isolation == .ReadCommitted { aborted.push(Aborted { producer_id: 7, first_offset: 10 }) }
+            one.answer(offsets_answer(LIST_OFFSETS, [(1, 0, 50)]))
+            one.answer(fetched_with([(1, 0, []), (0, 0, move set)], aborted))
+            let want: (i32, i64, u64) = if isolation == .ReadCommitted { (0, 11, 1) } else { (0, 10, 2) }
+            assert poll_summary(mut c) == .Ok([want])
+            assert next_offsets(c) == (12, 50)
+            assert one.requests()? == [
+                (LIST_OFFSETS, list_with([(1, -1)], isolation)),
+                (FETCH, fetch_with([(0, 10), (1, 50)], 500, isolation)),
+            ]
+
+            // A direct fetch gets all records.
+            one.answer(fetched([]))
+            let _ = c.cluster.peers[0].conn.fetch([FetchTopicRequest {
+                topic: Topic { name: "t", id: TOPIC_ID },
+                partitions: [FetchPartitionRequest { partition: 0, offset: 10 }],
+            }], FetchLimits { max_wait_ms: 500 })?
+            assert one.requests()? == [(FETCH, fetch_with([(0, 10)], 500, .ReadUncommitted))]
+        }
     }
 }
 
