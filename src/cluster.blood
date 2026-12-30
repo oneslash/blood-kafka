@@ -65,6 +65,20 @@ fn share(until: u64, count: u64) -> u64 needs { std.sys.Clock } {
     now + (until - now) / std.num.min(count, 3)
 }
 
+/// There is time for `TRY_AGAIN_MS` and a new try. A cancelled task must not try again.
+priv fn can_wait(until: u64) -> bool needs { std.sys.Clock } {
+    deadline_after(TRY_AGAIN_MS) < until && !std.tasks.scope_cancelled()
+}
+
+/// A cancelled task wakes up soon.
+priv fn sleep_until(end: u64) needs { std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(end - now, TRY_AGAIN_MS * 1_000_000)))
+    }
+}
+
 /// The end of the next try. It leaves time for one more try, but the last try gets all the time.
 fn end_of_try(until: u64) -> u64 needs { std.sys.Clock } {
     if deadline_after(2 * TRY_AGAIN_MS) >= until { until } else { share(until, 2) }
@@ -133,6 +147,8 @@ fn Cluster.peer(mut c: Cluster, a: Address, until: u64) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    // The callers try all brokers.
+    if std.tasks.scope_cancelled() { fail .Closed }
     if c.peers.find_index({ p => p.address == a }) is .Some(i) {
         if c.peers[i].conn.usable {
             c.peers[i].conn.until = until

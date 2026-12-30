@@ -3,5 +3,6 @@ Package {
     name: "broker_tests"
     entry: "broker_tests.main"
     deps: [Dep { name: "kafka", caps: [.Clock, .Fs, .Net, .Random] }]
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    /// `.Scheduler` is for `PoolTasks`.
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }

@@ -1,0 +1,828 @@
+/// Uses the simulated brokers of `consumer_tests` and `producer_tests`. `run` works in the same task: each
+/// test first puts all items in the queue, and calls `finish`.
+namespace kafka
+
+/// Calls `run`, and returns the values and the errors of the records of `push` that failed.
+priv fn run_all(q: SendQueue) -> Vec<(str, Error)>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    q.finish()
+    let failed: Vec<(str, Error)> = []
+    q.run { move record, e => failed.push((value_of(record), e)) }
+    // All memory is free again.
+    assert q.free.available_permits() == q.max_bytes
+    failed
+}
+
+/// The first 5 bytes are enough.
+priv fn value_of(r: ProducerRecord) -> str {
+    let .Some(v) = r.value else { return "" }
+    std.text.from_utf8_slice(v[0..std.num.min(v.len(), 5)]) catch { std.Malformed { .. } => "<not UTF-8>" }
+}
+
+priv fn push_all(q: SendQueue, records: [ProducerRecord]) fails { Error } { for r in records { q.push(r.clone())? } }
+
+/// Asks for a result like `send` or `flush`, but does not wait for it.
+priv fn ask_later(q: SendQueue, move record: Option<ProducerRecord>) -> std.sync.Channel<Result<Stored, Error>>
+    fails { Error }
+{
+    let replies: std.sync.Channel<Result<Stored, Error>> = std.sync.Channel.new(1)
+    add_item(q, move record, .Some(replies.sink())) catch { e => {
+        replies.release()
+        fail e
+    } }
+    replies
+}
+
+priv fn result_of(replies: std.sync.Channel<Result<Stored, Error>>) -> Option<Result<Stored, Error>> {
+    match replies.try_recv() { .Ok(r) => .Some(r), .Err(_) => .None }
+}
+
+/// A record for this partition, with a value of `size` bytes.
+priv fn large(name: str, key: str, size: u64) -> ProducerRecord {
+    let value = std.bytes.of_str(name)
+    while value.len() < size { value.push(46) }
+    ProducerRecord.new("t", .Some(key), .Some(value), [])
+}
+
+test "the queue sends all waiting records together" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2) catch { e => { p.close(); fail e } }
+        defer two.close()
+        one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+        two.answer(produced(TOPIC_ID, [(1, 0, 20)]))
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1_000_000 })
+        defer q.close()
+        push_all(q, values(["a", "b", "c"]))?
+        let d = ask_later(q, .Some(ProducerRecord.new("t", .None, .Some("d"), [])))?
+        defer d.release()
+        assert run_all(q) == []
+        assert result_of(d) == .Some(.Ok(Stored { partition: 1, offset: 21 }))
+        let first = one.requests()?
+        assert first.len() == 1 && values_in(first[0])? == [(0, ["a", "c"])]
+        let second = two.requests()?
+        assert second.len() == 1 && values_in(second[0])? == [(1, ["b", "d"])]
+    }
+}
+
+/// A key for this partition of topic "t".
+priv fn key_for(partition: i32) -> str {
+    let n: u64 = 0
+    while partition_for_key("${n}", 2) != partition { n += 1 }
+    "${n}"
+}
+
+/// The short names of the records in each produce request for one partition.
+priv fn names_in(requests: [(i16, Vec<u8>)]) -> Vec<Vec<str>> fails { Error } {
+    let all: Vec<Vec<str>> = []
+    for r in requests {
+        if r.0 != PRODUCE { continue }
+        for (_, found) in values_in(r)? {
+            let names: Vec<str> = []
+            for v in found { names.push(v[0..std.num.min(v.len(), 2)].clone()) }
+            all.push(move names)
+        }
+    }
+    all
+}
+
+test "a partition with a problem does not stop the other one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2) catch { e => { p.close(); fail e } }
+        defer two.close()
+        for _ in 0..2 {
+            one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1)]))
+            one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        }
+        for offset in [10i64, 11] { one.answer(produced(TOPIC_ID, [(0, 0, offset)])) }
+        for offset in 20i64..23 { two.answer(produced(TOPIC_ID, [(1, 0, offset)])) }
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })
+        defer q.close()
+        push_all(q, [large("a1", key_for(0), 500_000), large("a2", key_for(0), 500_000)])?
+        // The first two records are too large for one batch. The small one must not go before the second one.
+        for n in 1..3 { q.push(large("b${n}", key_for(1), 500_000))? }
+        q.push(large("b3", key_for(1), 2))?
+        q.push(large("b4", key_for(1), 500_000))?
+        let before = std.sys.Clock.now()
+        assert run_all(q) == []
+        // Each round had a result, so there was no wait.
+        assert ms_since(before) == 0
+        let asked = one.requests()?
+        assert names_in(asked)? == [["a1"], ["a1"], ["a1"], ["a2"]]
+        // The same batch keeps its number.
+        let numbers: Vec<u32> = []
+        for r in asked { if r.0 == PRODUCE { numbers.push(sequence_in(sets_in(r, -1, TOPIC_ID)?[0].1).2) } }
+        assert numbers == [0, 0, 0, 1]
+        assert names_in(two.requests()?)? == [["b1"], ["b2", "b3"], ["b4"]]
+    }
+}
+
+test "the queue tells the result of each record" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        one.answer(produced(TOPIC_ID, [(0, 0, 10), (1, MESSAGE_TOO_LARGE, -1)]))
+        // After an error, the next records need new metadata.
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(1, 0, 20)]))
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })
+        defer q.close()
+        let first = ask_later(q, .None)?
+        defer first.release()
+        q.push(large("a1", key_for(0), 2))?
+        q.push(large("b1", key_for(1), 500_000))?
+        let b2 = ask_later(q, .Some(large("b2", key_for(1), 2)))?
+        defer b2.release()
+        let second = ask_later(q, .None)?
+        defer second.release()
+        q.push(large("b3", key_for(1), 500_000))?
+        let third = ask_later(q, .None)?
+        defer third.release()
+        assert run_all(q) == [("b1...", Error.Broker(MESSAGE_TOO_LARGE))]
+        assert result_of(b2) == .Some(.Err(.Broker(MESSAGE_TOO_LARGE)))
+        // Only the flush after the error has it, and only one of them.
+        assert result_of(first) == .Some(.Ok(Stored { partition: -1, offset: -1 }))
+        assert result_of(second) == .Some(.Err(.Broker(MESSAGE_TOO_LARGE)))
+        assert result_of(third) == .Some(.Ok(Stored { partition: -1, offset: -1 }))
+    }
+}
+
+test "each flush gets the errors of the records before it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        // Each large record is a batch. The errors come in three rounds.
+        for error_code in [MESSAGE_TOO_LARGE, 87i16, 0, MESSAGE_TOO_LARGE] {
+            one.answer(produced(TOPIC_ID, [(0, error_code, if error_code == 0 { 10 } else { -1 })]))
+            if error_code != 0 { one.answer(metadata_with(TOPIC_ID, [1, 1])) }
+        }
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })
+        defer q.close()
+        push_all(q, [large("a1", key_for(0), 500_000), large("a2", key_for(0), 500_000)])?
+        let first = ask_later(q, .None)?
+        defer first.release()
+        let second = ask_later(q, .None)?
+        defer second.release()
+        push_all(q, [large("a3", key_for(0), 500_000), large("a4", key_for(0), 500_000)])?
+        let third = ask_later(q, .None)?
+        defer third.release()
+        // 87 is INVALID_RECORD.
+        assert run_all(q) == [
+            ("a1...", Error.Broker(MESSAGE_TOO_LARGE)), ("a2...", .Broker(87)), ("a4...", .Broker(MESSAGE_TOO_LARGE)),
+        ]
+        assert result_of(first) == .Some(.Err(.Broker(MESSAGE_TOO_LARGE)))
+        assert result_of(second) == .Some(.Ok(Stored { partition: -1, offset: -1 }))
+        assert result_of(third) == .Some(.Err(.Broker(MESSAGE_TOO_LARGE)))
+    }
+}
+
+test "the queue stops the tries at the time limit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // A partition without a leader, and no broker for the metadata.
+        for known in [true, false] {
+            let p = producer([1, 1])
+            if !known { p.topics = [] }
+            let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+            defer one.close()
+            if known {
+                for _ in 0..12 {
+                    one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1)]))
+                    one.answer(metadata_with(TOPIC_ID, [1, 1]))
+                }
+            } else {
+                p.cluster.peers[0].conn.usable = false
+            }
+            let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })
+            defer q.close()
+            push_all(q, [large("a1", key_for(0), 500_000), large("a2", key_for(0), 500_000)])?
+            let before = std.sys.Clock.now()
+            let error: Error = if known { .Broker(NOT_LEADER) } else { .HostNotFound }
+            assert run_all(q) == [("a1...", error), ("a2...", if known { Error.TimedOut } else { error })]
+            assert ms_since(before) == 1000
+        }
+    }
+}
+
+test "a topic that does not exist does not stop the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        // The answer does not have topic "x".
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1_000_000 })
+        defer q.close()
+        q.push(ProducerRecord.new("x", .None, .Some("wrong"), []))?
+        push_all(q, values(["a"]))?
+        assert run_all(q) == [("wrong", Error.Malformed)]
+        assert values_in(one.requests()?[1])? == [(0, ["a"])]
+    }
+}
+
+test "one topic with a problem does not stop or change the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // Topic "x" is new, and the metadata has an error for it, or it is not complete.
+        for complete in [true, false] {
+            let p = producer([1, 1])
+            let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+            defer one.close()
+            let answer = metadata_without_topic()
+            answer[53] = 120 // its name
+            one.answer(if complete { answer } else { answer[0..60].to_vec() })
+            one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+            let q = SendQueue.new(move p, SendQueueConfig {})
+            defer q.close()
+            q.push(ProducerRecord.new("x", .None, .Some("wrong"), []))?
+            push_all(q, values(["a"]))?
+            if complete {
+                assert run_all(q) == [("wrong", Error.Broker(UNKNOWN_TOPIC_OR_PARTITION))]
+                assert values_in(one.requests()?[1])? == [(0, ["a"])]
+            } else {
+                // No other broker has the metadata of "x".
+                assert run_all(q) == [("wrong", Error.HostNotFound)]
+            }
+        }
+    }
+}
+
+test "a new topic can have no leader for a short time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        p.topics = []
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        one.answer(metadata_with_error(LEADER_NOT_AVAILABLE))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(1, 0, 10)]))
+        let q = SendQueue.new(move p, SendQueueConfig {})
+        defer q.close()
+        push_all(q, values(["a"]))?
+        let before = std.sys.Clock.now()
+        assert run_all(q) == []
+        assert ms_since(before) == 100
+    }
+}
+
+test "a flush waits for a record of a new topic" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        p.topics = []
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        one.answer(metadata_with_error(LEADER_NOT_AVAILABLE))
+        one.answer(metadata_without_topic())
+        let q = SendQueue.new(move p, SendQueueConfig {})
+        defer q.close()
+        push_all(q, values(["a"]))?
+        let flushed = ask_later(q, .None)?
+        defer flushed.release()
+        assert run_all(q).len() == 1
+        assert result_of(flushed) == .Some(.Err(.Broker(UNKNOWN_TOPIC_OR_PARTITION)))
+    }
+}
+
+test "a flush of an empty queue does not wait" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let q = SendQueue.new(producer([1, 1]), SendQueueConfig {})
+        defer q.close()
+        let flushed = ask_later(q, .None)?
+        defer flushed.release()
+        let before = std.sys.Clock.now()
+        assert run_all(q) == []
+        assert ms_since(before) == 0 && result_of(flushed) is .Some(.Ok(_))
+    }
+}
+
+test "a record is not sent after its time limit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        p.topics = []
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2) catch { e => { p.close(); fail e } }
+        defer two.close()
+        // The last request for metadata starts after 0.9 seconds. Broker 1 does not answer it, and then
+        // broker 2 answers too late.
+        for _ in 0..9 { one.answer(metadata_with_error(LEADER_NOT_AVAILABLE)) }
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(produced(TOPIC_ID, [(1, 0, 10)]))
+        let q = SendQueue.new(move p, SendQueueConfig {})
+        defer q.close()
+        push_all(q, values(["a"]))?
+        assert run_all(q) == [("a", Error.TimedOut)]
+        assert two.requests()?.len() == 1
+    }
+}
+
+test "without a producer ID, a silent broker gets half of the time too" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer_without_id()
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        let q = SendQueue.new(move p, SendQueueConfig {})
+        defer q.close()
+        q.push(large("a1", key_for(0), 5))?
+        let before = std.sys.Clock.now()
+        assert run_all(q) == [("a1...", Error.TimedOut)]
+        assert ms_since(before) == 500
+        assert one.requests()?.len() == 1
+    }
+}
+
+test "a topic has fewer partitions than before, or strange ones" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        one.answer(produced(TOPIC_ID, [(0, MESSAGE_TOO_LARGE, -1), (1, 0, 10)]))
+        one.answer(metadata_with(b"fedcba9876543210", [1]))
+        let q = SendQueue.new(move p, SendQueueConfig {})
+        defer q.close()
+        push_all(q, [large("a1", key_for(0), 5), large("b1", key_for(1), 500_000), large("b2", key_for(1), 500_000)])?
+        assert run_all(q) == [
+            ("a1...", Error.Broker(MESSAGE_TOO_LARGE)), ("b2...", .Broker(UNKNOWN_TOPIC_OR_PARTITION)),
+        ]
+
+        let p = producer([1, 1])
+        for i in 0..2u64 { p.topics[0].metadata.partitions[i].partition = 5 }
+        let q = SendQueue.new(move p, SendQueueConfig {})
+        defer q.close()
+        push_all(q, values(["a"]))?
+        assert run_all(q) == [("a", Error.Malformed)]
+    }
+}
+
+test "each send gets its own answer, also after many rounds" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        one.answer(produced(TOPIC_ID, [(0, 0, 10), (1, MESSAGE_TOO_LARGE, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(0, 0, 12), (1, 0, 20)]))
+        let q = SendQueue.new(move p, SendQueueConfig {})
+        defer q.close()
+        let replies: std.sync.Channel<Result<Stored, Error>> = std.sync.Channel.new(4)
+        defer replies.release()
+        // The channel closes after its last sink.
+        let sink = replies.sink()
+        defer sink.release()
+        for _ in 0..2 { add_item(q, .Some(large("a1", key_for(0), 5)), .Some(replies.sink()))? }
+        q.push(large("b1", key_for(1), 5))?
+        q.run { move _, _ =>
+            for i in 0..2i32 { add_item(q, .Some(large("c", key_for(i), 5)), .Some(replies.sink())) ?? () }
+            q.finish()
+        }
+        for (partition, offset) in [(0i32, 10i64), (0, 11), (0, 12), (1, 20)] {
+            assert replies.try_recv() is .Ok(.Ok(stored)) && stored == Stored { partition, offset }
+        }
+    }
+}
+
+test "a topic is created again while a batch is open" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let new_id: [u8; 16] = b"fedcba9876543210"
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        one.answer(produced(TOPIC_ID, [(0, 0, 10), (1, 0, 10)]))
+        // "a2" stays open. The error of "b2" makes the metadata old, and there is no new one yet.
+        one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1), (1, MESSAGE_TOO_LARGE, -1)]))
+        one.answer(metadata_with_error(LEADER_NOT_AVAILABLE))
+        one.answer(produced(TOPIC_ID, [(0, UNKNOWN_TOPIC_ID, -1), (1, UNKNOWN_TOPIC_ID, -1)]))
+        one.answer(metadata_with(new_id, [1, 1]))
+        one.answer(produced(new_id, [(0, 0, 0), (1, 0, 0)]))
+        let q = SendQueue.new(move p, SendQueueConfig {})
+        defer q.close()
+        for n in 1..3 { for i in 0..2i32 { q.push(large(if i == 0 { "a${n}" } else { "b${n}" }, key_for(i), 500_000))? } }
+        q.push(large("b3", key_for(1), 500_000))?
+        assert run_all(q) == [("b2...", Error.Broker(MESSAGE_TOO_LARGE))]
+        let last = one.requests()?[5]
+        for (partition, set) in sets_in(last, -1, new_id)? {
+            // All numbers start at 0 in the new topic.
+            assert sequence_in(set).2 == 0 && partition < 2
+        }
+    }
+}
+
+test "a topic is deleted while a batch is open" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1), (1, 0, 10)]))
+        for _ in 0..2 { one.answer(metadata_without_topic()) }
+        let q = SendQueue.new(move p, SendQueueConfig {})
+        defer q.close()
+        push_all(q, [large("a1", key_for(0), 5), large("b1", key_for(1), 500_000), large("b2", key_for(1), 500_000)])?
+        let error: Error = .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+        assert run_all(q) == [("a1...", error), ("b2...", error)]
+        // Nothing goes to the deleted topic.
+        assert one.requests()?.len() == 3
+    }
+}
+
+test "a record without a key does not wait for a partition with a problem" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1), (1, MESSAGE_TOO_LARGE, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(0, 0, 10), (1, 0, 10)]))
+        let q = SendQueue.new(move p, SendQueueConfig {})
+        defer q.close()
+        push_all(q, [large("a1", key_for(0), 5), large("b1", key_for(1), 5)])?
+        q.run { move _, _ =>
+            push_all(q, values(["c", "d", "e"])) ?? ()
+            q.finish()
+        }
+        assert values_in(one.requests()?[2])? == [(0, ["a1..."]), (1, ["c", "d", "e"])]
+    }
+}
+
+test "a queue without memory takes one record" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let q = SendQueue.new(producer([1, 1]), SendQueueConfig { max_bytes: 0 })
+        defer q.close()
+        q.push(large("a1", "k", 5))?
+        // One record is always possible, and then the queue is full.
+        assert q.max_bytes == 1 && q.free.available_permits() == 0
+    }
+}
+
+test "a new producer ID that comes late does not lose records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (error_code, late) in [(COORDINATOR_LOAD_IN_PROGRESS, true), (31i16, false)] {
+            let p = producer([1, 1])
+            p.first_sequence = .None
+            p.cluster.nodes = [Node { id: 1, address: address_of(1) }]
+            let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+            defer one.close()
+            one.answer(new_producer_id(error_code, -1))
+            one.answer(new_producer_id(0, 7000))
+            one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+            let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1_000_000 })
+            defer q.close()
+            push_all(q, values(["a"]))?
+            let before = std.sys.Clock.now()
+            // 31 is CLUSTER_AUTHORIZATION_FAILED.
+            let expected: Vec<(str, Error)> = if late { [] } else { [("a", .Broker(31))] }
+            assert run_all(q) == expected
+            assert ms_since(before) == if late { 100 } else { 0 }
+        }
+    }
+}
+
+test "the queue takes no records after its end" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for max_bytes in [100u64, 10_000] {
+            let q = SendQueue.new(producer([1, 1]), SendQueueConfig { max_bytes: max_bytes })
+            defer q.close()
+            // The first one is larger than the small queue, so there is no place for the second one.
+            q.push(large("a1", "k", 500))?
+            let free = q.free.available_permits()
+            q.finish()
+            for _ in 0..2 {
+                let error: Option<Error> = try {
+                    q.push(large("a2", "k", 2))?
+                    .None
+                } catch { e => .Some(e) }
+                assert error == .Some(.Closed)
+            }
+            assert q.free.available_permits() == free
+        }
+    }
+}
+
+test "close answers the tasks that still wait" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let q = SendQueue.new(producer([1, 1]), SendQueueConfig { max_bytes: 1000 })
+        let reply = ask_later(q, .Some(large("a1", "k", 2))) catch { e => { q.close(); fail e } }
+        defer reply.release()
+        q.close()
+        assert result_of(reply) == .Some(.Err(.Closed))
+    }
+}
+
+test "a flush waits for a batch that is sent again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(0, MESSAGE_TOO_LARGE, -1)]))
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1000 })
+        defer q.close()
+        q.push(large("a1", key_for(0), 5))?
+        let flushed = ask_later(q, .None)?
+        defer flushed.release()
+        assert run_all(q).len() == 1
+        assert result_of(flushed) == .Some(.Err(.Broker(MESSAGE_TOO_LARGE)))
+    }
+}
+
+test "a flush after two errors gets the first one, and the next flush gets none" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        one.answer(produced(TOPIC_ID, [(0, MESSAGE_TOO_LARGE, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(0, 87, -1)]))
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })
+        defer q.close()
+        push_all(q, [large("a1", key_for(0), 500_000), large("a2", key_for(0), 500_000)])?
+        // The two flushes come after both errors.
+        let replies: std.sync.Channel<Result<Stored, Error>> = std.sync.Channel.new(2)
+        defer replies.release()
+        q.run { move record, _ =>
+            if value_of(record) == "a2..." {
+                for _ in 0..2 { add_item(q, .None, .Some(replies.sink())) ?? () }
+                q.finish()
+            }
+        }
+        assert replies.try_recv() is .Ok(.Err(.Broker(MESSAGE_TOO_LARGE)))
+        assert replies.try_recv() is .Ok(.Ok(_))
+    }
+}
+
+test "a later record has its own time limit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        // Partition 0 has a problem for 1 second. After 0.2 seconds, partition 1 has a final result.
+        for n in 0..12 {
+            one.answer(match n {
+                0 | 1 => produced(TOPIC_ID, [(0, NOT_LEADER, -1), (1, NOT_LEADER, -1)]),
+                2 => produced(TOPIC_ID, [(0, NOT_LEADER, -1), (1, MESSAGE_TOO_LARGE, -1)]),
+                _ => produced(TOPIC_ID, [(0, NOT_LEADER, -1)]),
+            })
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        }
+        one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })
+        defer q.close()
+        push_all(q, [large("a1", key_for(0), 500_000), large("a2", key_for(0), 500_000), large("b1", key_for(1), 5)])?
+        let failed: Vec<str> = []
+        q.run { move record, _ =>
+            failed.push(value_of(record))
+            if value_of(record) == "b1..." {
+                q.push(large("a3", key_for(0), 5)) ?? ()
+                q.finish()
+            }
+        }
+        assert failed == ["b1...", "a1...", "a2..."]
+        let names = names_in(one.requests()?)?
+        assert names[names.len() - 1] == ["a3"]
+    }
+}
+
+test "a request and a batch have a limit, but one large record is a batch" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        let answers: Vec<Vec<i32>> = [[0, 1], [0], [0, 1]]
+        for answer in answers {
+            let partitions: Vec<(i32, i16, i64)> = []
+            for partition in answer { partitions.push((partition, 0, 0)) }
+            one.answer(produced(TOPIC_ID, partitions))
+        }
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 100_000_000 })
+        defer q.close()
+        push_all(q, records_of_both())?
+        assert run_all(q) == []
+        // The second request has the limit after "a2". In the third one, "b2" is older than "a3".
+        assert names_in(one.requests()?)? == [["a1"], ["b1"], ["a2"], ["b2", "b3"], ["a3"]]
+    }
+}
+
+test "each broker has its own limit for a request" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2) catch { e => { p.close(); fail e } }
+        defer two.close()
+        // Broker 1 does not answer the second request. Its large batch does not stop broker 2.
+        one.answer(produced(TOPIC_ID, [(0, 0, 0)]))
+        for _ in 0..2 { two.answer(produced(TOPIC_ID, [(1, 0, 0)])) }
+        for _ in 0..9 { two.answer(metadata_with(TOPIC_ID, [1, 2])) }
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 100_000_000 })
+        defer q.close()
+        push_all(q, records_of_both())?
+        let failed = run_all(q)
+        assert failed.len() == 2 && failed[0].0 == "a2..." && failed[1].0 == "a3..."
+        assert names_in(two.requests()?)? == [["b1"], ["b2", "b3"]]
+    }
+}
+
+/// "a" is for partition 0, and "b" for partition 1.
+priv fn records_of_both() -> Vec<ProducerRecord> {
+    let (a, b) = (key_for(0), key_for(1))
+    [
+        large("a1", a, 500_000), large("b1", b, 500_000), large("a2", a, 16_000_000), large("b2", b, 500_000),
+        large("a3", a, 5), large("b3", b, 5),
+    ]
+}
+
+test "the queue sends the topic, the key and the headers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let u_id: [u8; 16] = b"fedcba9876543210"
+        let u = producer([2, 2])
+        u.topics[0].metadata.topic = Topic { name: "u", id: u_id }
+        while u.topics.try_pop() is .Some(t) { p.topics.push(move t) }
+        u.close()
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2) catch { e => { p.close(); fail e } }
+        defer two.close()
+        one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+        two.answer(produced(u_id, [(0, 0, 20)]))
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 1000 })
+        defer q.close()
+        for topic in ["t", "u"] {
+            q.push(ProducerRecord.new(topic, .Some(key_for(0)), .Some("in ${topic}"), [Header { key: "h", value: .Some("1") }]))?
+        }
+        assert run_all(q) == []
+        for (requests, id, value) in [(one.requests()?, TOPIC_ID, "in t"), (two.requests()?, u_id, "in u")] {
+            assert requests.len() == 1
+            let rs = RecordSet.decode(sets_in(requests[0], -1, id)?[0].1, 0)?
+            let key: str = key_for(0)
+            assert rs.len() == 1 && rs.record(0).header_count == 1
+            assert rs.record(0).key is .Some(k) && k == std.bytes.of_str(key)
+            assert rs.record(0).value is .Some(v) && v == std.bytes.of_str(value)
+        }
+    }
+}
+
+test "a cancelled task does not wait for the queue" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let q = SendQueue.new(producer([1, 1]), SendQueueConfig { max_bytes: 100 })
+        defer q.close()
+        q.push(large("a1", "k", 500))?
+        let ended: Vec<str> = []
+        provide { std.tasks.PoolTasks } {
+            // The queue is full.
+            try { with_timeout(std.time.millis(20)) { q.push(large("a2", "k", 2)) ?? () } } catch {
+                std.tasks.Timeout { .. } => ended.push("push")
+            }
+            assert q.first_in_line.available_permits() == 1
+            try {
+                with_timeout(std.time.millis(20)) {
+                    let _ = q.send(large("a2", "k", 2)) ?? Stored { partition: -1, offset: -1 }
+                }
+            } catch { std.tasks.Timeout { .. } => ended.push("send") }
+            // Nobody answers.
+            try { with_timeout(std.time.millis(20)) { q.flush() ?? () } } catch {
+                std.tasks.Timeout { .. } => ended.push("flush")
+            }
+        }
+        assert ended == ["push", "send", "flush"]
+    }
+}
+
+test "a small record does not go before a large one that waits for space" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let q = SendQueue.new(producer([1, 1]), SendQueueConfig { max_bytes: 1000 })
+        defer q.close()
+        // Another task waits for space.
+        assert q.first_in_line.try_acquire(1)
+        let waited = false
+        provide { std.tasks.PoolTasks } {
+            try { with_timeout(std.time.millis(20)) { q.push(large("a1", "k", 2)) ?? () } } catch {
+                std.tasks.Timeout { .. } => waited = true
+            }
+        }
+        assert waited && q.free.available_permits() == 1000
+        q.first_in_line.release(1)
+        q.push(large("a1", "k", 2))?
+        assert q.first_in_line.available_permits() == 1
+    }
+}
+
+test "run ends when its task is cancelled" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // No broker answers. The two records wait for the metadata, or the first one is in a batch.
+        for (records, known) in [(0u64, false), (2, false), (2, true)] {
+            let p = producer([1, 1])
+            if !known { p.topics = [] }
+            let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })
+            defer q.close()
+            for _ in 0..records { q.push(large("a", "k", 500_000))? }
+            let failed = std.sync.Atomic.new(0u64)
+            let ended = false
+            // `run` must not reach its time limit first.
+            provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+                try {
+                    with_timeout(std.time.millis(20)) {
+                        q.run { move _, e => if e == .Closed { let _ = failed.fetch_add(1, .SeqCst) } }
+                    }
+                } catch { std.tasks.Timeout { .. } => ended = true }
+            }
+            assert ended
+            assert failed.load(.SeqCst) == records
+            assert q.items.is_closed()
+        }
+    }
+}
+
+test "run ends when its task is cancelled, also if it has work" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        one.answer(produced(TOPIC_ID, [(0, MESSAGE_TOO_LARGE, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        for _ in 0..3 { one.answer(produced(TOPIC_ID, [(0, 0, 10)])) }
+        let q = SendQueue.new(move p, SendQueueConfig {})
+        defer q.close()
+        for _ in 0..4 { q.push(large("a", key_for(0), 500_000))? }
+        let failed = std.sync.Atomic.new(0u64)
+        let ended = false
+        provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+            try {
+                with_timeout(std.time.millis(20)) {
+                    q.run { move _, _ =>
+                        let _ = failed.fetch_add(1, .SeqCst)
+                        while !std.tasks.scope_cancelled() {}
+                    }
+                }
+            } catch { std.tasks.Timeout { .. } => ended = true }
+        }
+        assert ended && failed.load(.SeqCst) == 4
+        assert one.requests()?.len() == 1
+    }
+}
+
+test "a cancelled task does not wait for a silent broker" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks,
+    } {
+        // It accepts the connection, but does not answer.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let p = producer([1, 1])
+        p.cluster.config.timeout_ms = 10_000
+        p.cluster.nodes = [Node { id: 1, address: Address { host: "127.0.0.1", port } }]
+        let q = SendQueue.new(move p, SendQueueConfig {})
+        defer q.close()
+        q.push(large("a1", "k", 5))?
+        let failed = std.sync.Atomic.new(0u64)
+        let before = std.sys.Clock.now()
+        let ended = false
+        try {
+            with_timeout(std.time.millis(50)) { q.run { move _, _ => { let _ = failed.fetch_add(1, .SeqCst) } } }
+        } catch { std.tasks.Timeout { .. } => ended = true }
+        assert ended && failed.load(.SeqCst) == 1
+        assert ms_since(before) < 2000
+    }
+}
+
+test "a flush gets its answer while run waits for more records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The batch ends after new metadata, or at its time limit.
+        for deleted in [true, false] {
+            let p = producer([1, 1])
+            let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+            defer one.close()
+            for _ in 0..11 {
+                one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1)]))
+                one.answer(if deleted { metadata_without_topic() } else { metadata_with(TOPIC_ID, [1, 1]) })
+            }
+            let q = SendQueue.new(move p, SendQueueConfig {})
+            defer q.close()
+            q.push(large("a1", key_for(0), 5))?
+            let result: Option<Error> = provide { std.tasks.PoolTasks } {
+                try {
+                    with_timeout(std.time.seconds(5)) {
+                        let running = fork { q.run { move _, _ => {} } }
+                        defer {
+                            q.finish()
+                            running.join_ok()
+                        }
+                        try {
+                            q.flush()?
+                            .None
+                        } catch { e => .Some(e) }
+                    }
+                } catch { std.tasks.Timeout { .. } => .None }
+            }
+            assert result == .Some(.Broker(if deleted { UNKNOWN_TOPIC_OR_PARTITION } else { NOT_LEADER }))
+        }
+    }
+}

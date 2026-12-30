@@ -9,6 +9,8 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 ### Added
 
 - **Consumer groups:** with `ConsumerConfig.share_partitions`, Kafka shares the partitions between the consumers of a group, and moves them if a consumer comes or goes. This needs Kafka 4.0 or newer. `Consumer.keep_alive` is for programs that need long for their records. See "Share the partitions of a group" in the README.
+- **Send in the background:** `SendQueue` takes single records from many tasks, and sends them together. `push` does not wait for Kafka, `send` returns the partition and the offset, and `flush` waits for all records before it. See "Send in the background" in the README.
+- You can read the `topic`, `key` and `value` of a `ProducerRecord`.
 - `ConsumerConfig.isolation` says if the consumer gets the records of open and aborted transactions.
 
 ### Changed
@@ -19,6 +21,8 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 - The consumer does not return the records of aborted transactions any more. While a transaction is open, it waits with all later records of the partition, also with `Start.Latest`. For the old behaviour, use `isolation: .ReadUncommitted`. `Connection.fetch` still returns all records.
 - `Consumer.open` waits, for at most `connection.timeout_ms`, if a broker still creates the partitions of a new topic or if a partition gets a new leader. Before, it could fail at once with `Broker(6)`.
+- `Producer.send` tries again if the metadata says that a topic has no leader (`Broker(5)`), for example for a new topic. Before, it stopped at once with this error.
+- If a task is cancelled, for example with `with_timeout`, requests to Kafka end soon with `Closed`. Before, they waited until their time limit.
 
 ## [0.3.1] - 2026-12-30
 

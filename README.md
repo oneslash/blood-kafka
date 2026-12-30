@@ -11,14 +11,14 @@ without C libraries. It has a producer and a consumer.
 
 - **Producer**: sends to all brokers at the same time. A key goes to the same partition as with the
   Java client. After a problem, it sends the records again, and Kafka does not store them two times
-  (idempotent producer).
+  (idempotent producer). A queue sends the records of many tasks together in the background.
 - **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. Kafka can share the
   partitions between the consumers of a group (Kafka 4.0 or newer), or you choose them.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
 - **Kafka versions**: CI tests it with Kafka 3.8.1, 4.0.0 and 4.4.0.
 
-Not supported: transactions in the producer, background sending, the old group protocol of Kafka 3,
+Not supported: transactions in the producer, the old group protocol of Kafka 3,
 TLS 1.2, client certificates, OAuth and Kerberos.
 
 ## Install
@@ -78,6 +78,55 @@ pub fn main()
   Kafka does not store the records two times. This needs `acks: .All`, which is the default.
 - After an error like `Closed` or `TimedOut`, Kafka can have the records. If you call `send` with them
   again, Kafka can have them two times.
+
+## Send in the background
+
+A `SendQueue` takes single records from many tasks. While Kafka stores some of them, the next records
+collect, and then go together in the next request. So single records are fast too.
+
+```blood
+namespace app
+
+pub fn main()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { kafka.Error }
+{
+    let producer = kafka.Producer.open(kafka.ProducerConfig { hosts: ["localhost:9092"] })?
+    // By default, at most about 32 MB of records wait in the memory.
+    let queue = kafka.SendQueue.new(move producer, kafka.SendQueueConfig {})
+    defer queue.close()
+
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let running = fork {
+                queue.run { move record, e => std.sys.Stdio.eprintln("${record.topic}: not stored, ${e}") }
+            }
+            // Sends the rest, and waits for it.
+            defer {
+                queue.finish()
+                running.join_ok()
+            }
+
+            queue.push(kafka.ProducerRecord.new("events", .Some("user-1"), .Some("signed up"), []))?
+            let stored = queue.send(kafka.ProducerRecord.new("events", .None, .Some("no key"), []))?
+            std.sys.Stdio.eprintln("partition ${stored.partition}: stored at offset ${stored.offset}")
+        }
+    }
+}
+```
+
+- `push` does not wait for Kafka. If Kafka does not store the record, `run` calls your function with it.
+  If the queue is full, `push` waits for free space.
+- `send` waits until Kafka has the record, and returns its partition and offset. It is fast if many
+  tasks call it at the same time.
+- `flush` waits until there is a result for all records before it, and fails if a `push` failed since
+  the last `flush`.
+- Records with the same key keep their order if one task sends them.
+- The queue follows the same rules as `Producer.send` after a problem. A partition with a problem does
+  not stop the others. But if a broker does not answer, all records wait for it, for about half of
+  `connection.timeout_ms` in each try. In the worst case, a result takes three times this time.
+- If the task of `run` is cancelled, the records without a result fail with `Closed`.
+- If your `package.blood` has a list of `caps`, `PoolTasks` needs `.Scheduler` in it.
 
 ## Read records
 
@@ -198,7 +247,8 @@ tools. There are two more programs, which CI does not run:
   get copies, because Kafka moves their partitions.
 - `broker-tests/run.sh speed` measures the producer and the consumer. With 1 million records of 100 bytes
   and 10,000 records for each `send`, both were at least as fast as the Java tools of Kafka 4.4.0 on the
-  same computer. One record for each `send` is slow, because each call waits for Kafka.
+  same computer. One record for each `Producer.send` is slow, because each call waits for Kafka. With
+  `SendQueue.push`, single records were almost as fast as 10,000 records for each `send`.
 
 ## Licence
 

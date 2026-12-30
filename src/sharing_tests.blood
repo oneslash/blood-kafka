@@ -724,3 +724,39 @@ test "share_partitions needs a group and all partitions" {
         assert sharing_error(.Some("g"), []) == .Some(.HostNotFound)
     }
 }
+
+test "a cancelled task does not wait in poll, but it leaves the group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for owned in [Vec.new<i32>(), [0i32].to_vec()] {
+            let c = sharing(.Latest, owned)
+            c.limits.max_wait_ms = 10_000
+            c.member.heartbeat_at = std.u64.MAX
+            let one = fake_broker(mut c.cluster, 1) catch { e => { c.close(); fail e } }
+            defer one.close()
+            let errors: Vec<Error> = []
+            provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+                let before = std.sys.Clock.now()
+                scope {
+                    let token = std.tasks.scope_token()
+                    scope {
+                        let waiting = fork {
+                            let _ = token.wait_timeout(20_000_000)
+                            token.cancel()
+                        }
+                        // The second one is after the cancel.
+                        for _ in 0..2 {
+                            try { let _ = c.poll()? } catch { e => errors.push(e.error) }
+                        }
+                        waiting.join_ok()
+                    }
+                    // Not in a `defer`.
+                    c.close()
+                }
+                assert ms_since(before) < 5000
+            }
+            assert errors == [.Closed, .Closed]
+            // The lost request broke the connection, and the simulated broker takes no new one.
+            if owned.is_empty() { assert one.requests()? == [heartbeat_of(LEAVE, [])] }
+        }
+    }
+}

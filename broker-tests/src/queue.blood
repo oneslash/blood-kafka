@@ -1,0 +1,71 @@
+/// The checks for `kafka.SendQueue`. There is one more in `restart.blood`.
+namespace broker_tests
+
+priv const TASKS: u64 = 16
+priv const PER_TASK: u64 = 2_000
+
+/// Each task has its own key and its own numbers. Every 10th record waits for its offset.
+priv fn many_tasks()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { kafka.Error, kafka.PollError }
+{
+    // The queue is often full.
+    let q = kafka.SendQueue.new(open_producer()?, kafka.SendQueueConfig { max_bytes: 50_000 })
+    defer q.close()
+    let errors = std.sync.Atomic.new(0u64)
+    let parts: Vec<Result<Vec<(u64, kafka.Stored)>, kafka.Error>> = []
+    scope {
+        let running = fork { q.run { move _, _ => { let _ = errors.fetch_add(1, .SeqCst) } } }
+        parts = std.tasks.par_map(numbers_to(TASKS)) { task => send_part(q, task) }
+        q.finish()
+        running.join_ok()
+    }
+    assert errors.load(.SeqCst) == 0
+
+    let c = open("queue", "queue", .Earliest, kafka.FetchLimits {})?
+    defer c.close()
+    // The place of each number, and the next number of each task.
+    let places = Vec.filled<Option<kafka.Stored>>(TASKS * PER_TASK, .None)
+    let next: Vec<u64> = []
+    for task in 0..TASKS { next.push(task * PER_TASK) }
+    let count: u64 = 0
+    let end = std.sys.Clock.now() + 60 * SECOND
+    while count < TASKS * PER_TASK {
+        assert std.sys.Clock.now() < end
+        for found in c.poll()? {
+            for i in 0..found.records.len() {
+                let r = found.records.record(i)
+                let n = std.text.parse_u64(text(r.value)) ?? 0
+                assert next[n / PER_TASK] == n
+                next[n / PER_TASK] += 1
+                places[n] = .Some(kafka.Stored { partition: found.partition, offset: r.offset })
+                count += 1
+            }
+        }
+    }
+    for _ in 0..2 { assert c.poll()?.is_empty() }
+    for part in parts {
+        let .Ok(part) = part else { fail kafka.Error.Closed }
+        assert part.len() == PER_TASK / 10
+        for (n, stored) in part { assert places[n] == .Some(stored) }
+    }
+}
+
+priv fn numbers_to(end: u64) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for n in 0..end { all.push(n) }
+    all
+}
+
+/// Returns the places of the numbers that waited for Kafka.
+priv fn send_part(q: kafka.SendQueue, task: u64) -> Result<Vec<(u64, kafka.Stored)>, kafka.Error> {
+    let offsets: Vec<(u64, kafka.Stored)> = []
+    try {
+        for n in task * PER_TASK..(task + 1) * PER_TASK {
+            let r = kafka.ProducerRecord.new("queue", .Some("task-${task}"), .Some("${n}"), [])
+            if n % 10 == 0 { offsets.push((n, q.send(move r)?)) } else { q.push(move r)? }
+            if n % 500 == 0 { q.flush()? }
+        }
+        .Ok(move offsets)
+    } catch { e => .Err(e) }
+}

@@ -1,5 +1,5 @@
 /// The checks for `kafka.Producer`. The checks that stop a broker are in `consumer.blood` and in
-/// `restart.blood`.
+/// `restart.blood`, and the checks for `kafka.SendQueue` in `queue.blood`.
 namespace broker_tests
 
 priv const MESSAGE_TOO_LARGE: i16 = 10
