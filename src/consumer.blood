@@ -10,6 +10,10 @@ priv const OFFSET_NOT_AVAILABLE: i16 = 78
 /// Kafka increased the epoch of the member. A heartbeat gets the new one.
 priv const STALE_MEMBER_EPOCH: i16 = 113
 
+/// Two times that have a special meaning for Kafka.
+priv const FIRST_OFFSET: i64 = -2
+priv const NEXT_OFFSET: i64 = -1
+
 /// Kafka also uses -1 if a group has no saved offset.
 priv const NO_OFFSET: i64 = -1
 /// Kafka deletes a saved offset some time after its last save. The default is 7 days.
@@ -24,6 +28,9 @@ pub enum Start {
     Earliest,
     /// Only new records.
     Latest,
+    /// The first record with this time or a later one, in milliseconds since the Unix epoch. Only new
+    /// records if there is none.
+    Time(i64),
     /// `poll` fails with `NoOffset`. Then use `seek`.
     Fail,
 }
@@ -31,7 +38,8 @@ pub enum Start {
 pub struct ConsumerTopic {
     pub name: str,
     /// Empty means all partitions, also those that the topic gets later. `poll` finds them after at
-    /// most 5 minutes, and reads them from their first record if the group has no saved offset.
+    /// most 5 minutes, and reads them from their first record if the group has no saved offset. With
+    /// `Start.Time`, it uses the time for them too.
     pub partitions: Vec<i32> = [],
 }
 
@@ -82,6 +90,25 @@ pub struct PartitionPosition {
     pub offset: i64,
 }
 
+/// A partition that a consumer reads.
+@derive(Eq, Show)
+pub struct ConsumerPartition {
+    pub topic: str,
+    pub partition: i32,
+    /// The next offset to read. `.None` if the consumer did not find it yet.
+    pub offset: Option<i64>,
+    /// The offset after the last record that the consumer can read, from the last answer of Kafka. With
+    /// `ReadCommitted`, this is before the oldest open transaction. `.None` before the first answer.
+    pub end: Option<i64>,
+}
+
+/// How far the consumer is behind the end of the partition, in offsets. Kafka uses some offsets for
+/// transactions, and it can remove old records, so the number of records can be lower.
+pub fn ConsumerPartition.lag(p: ConsumerPartition) -> Option<u64> {
+    let (.Some(offset), .Some(end)) = (p.offset, p.end) else { return .None }
+    .Some(if end > offset { (end - offset).to_u64() } else { 0 })
+}
+
 priv struct Position {
     topic: Topic,
     partition: i32,
@@ -94,6 +121,8 @@ priv struct Position {
     /// The offset that Kafka has for the group. `NO_OFFSET` if there is none, or if `commit` must
     /// save it again.
     saved: i64,
+    /// The end of the partition in the last answer, or `NO_OFFSET`.
+    end: i64 = NO_OFFSET,
 }
 
 priv fn key_of(p: Position) -> GroupPartition { GroupPartition { topic_id: p.topic.id, partition: p.partition } }
@@ -158,7 +187,7 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
     let ConsumerConfig {
         hosts, topics, start, group, share_partitions, limits, max_records_bytes, isolation, connection,
     } = move config
-    if topics.is_empty() { fail .InvalidInput }
+    if topics.is_empty() || (start is .Time(ms) && ms < 0) { fail .InvalidInput }
     if share_partitions {
         if (group.clone() ?? "").is_empty() { fail .InvalidInput }
         for t in topics { if !t.partitions.is_empty() { fail .InvalidInput } }
@@ -373,6 +402,54 @@ pub fn Consumer.seek(mut c: Consumer, topic: str, partition: i32, offset: i64) f
     c.problem = .None
 }
 
+/// Moves all partitions that this consumer reads now, also if the group has saved offsets for them. With
+/// `Start.Time`, you can read old records again. The next `commit` saves the new positions.
+///
+/// It does not change `ConsumerConfig.start`, and with `share_partitions` it does not move the partitions
+/// of the other consumers.
+///
+/// It takes at most `connection.timeout_ms`, and only a DNS lookup can take longer. In this time, it
+/// tries again after a temporary problem. After an error, the old positions are still there. Fails with
+/// `InvalidInput` for `Start.Fail` and for a negative time.
+pub fn Consumer.seek_all(mut c: Consumer, start: Start)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if start == .Fail || (start is .Time(ms) && ms < 0) { fail .InvalidInput }
+    let old: Vec<(GroupPartition, i64)> = []
+    for p in c.positions { old.push((key_of(p), p.offset)) }
+    for p in mut c.positions { p.offset = NO_OFFSET }
+    // It can be about an old position. If not, `poll` finds it again.
+    c.problem = .None
+    c.find_all_offsets(start, deadline_after(c.cluster.config.timeout_ms.to_u64())) catch { e => {
+        for p in mut c.positions {
+            // The offset is wrong for a topic that was created again.
+            let key = GroupPartition { topic_id: p.topic.id, partition: p.partition }
+            if old.find_index({ o => o.0 == key }) is .Some(i) { p.offset = old[i].1 }
+        }
+        fail e
+    } }
+}
+
+/// The partitions that this consumer reads, with its position and the end of each one, for example to
+/// see how far it is behind. It does not ask Kafka: `poll` updates the numbers.
+///
+/// With `share_partitions`, each `poll` can change the partitions.
+pub fn Consumer.partitions(c: Consumer) -> Vec<ConsumerPartition> {
+    let all: Vec<ConsumerPartition> = []
+    for p in c.positions {
+        all.push(ConsumerPartition {
+            topic: p.topic.name.clone(),
+            partition: p.partition,
+            offset: known(p.offset),
+            end: known(p.end),
+        })
+    }
+    all
+}
+
+priv fn known(offset: i64) -> Option<i64> { if offset < 0 { .None } else { .Some(offset) } }
+
 /// The part of `open` that needs the network.
 fn Consumer.prepare(mut c: Consumer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
@@ -403,9 +480,16 @@ fn Consumer.prepare(mut c: Consumer)
     // `poll` reports this one, so that the caller can use `seek`.
     if c.start == .Fail { return }
     // After an error, `close_until` needs time to leave the group.
-    let until = if c.share { share(until, 2) } else { until }
+    c.find_all_offsets(c.start, if c.share { share(until, 2) } else { until })?
+}
+
+/// Uses `start` for the positions without an offset. Tries again after a temporary problem.
+priv fn Consumer.find_all_offsets(mut c: Consumer, start: Start, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
     while true {
-        c.find_offsets(until)
+        c.find_offsets(start, until)
         let .Some(e) = c.problem.take() else { return }
         if !is_partition_moving(e.error) || !can_wait(until) { fail e.error }
         std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
@@ -436,6 +520,15 @@ priv fn first_positions(topics: [ConsumerTopic], m: Metadata) -> Vec<Position> f
         }
     }
     positions
+}
+
+/// The offset for a partition that is newer than the consumer. All its records are newer too, so `Latest`
+/// must not skip the first ones. But they can have any time.
+priv fn Start.of_new_partition(start: Start) -> i64 {
+    match start {
+        .Earliest | .Latest => 0,
+        .Time(_) | .Fail => NO_OFFSET,
+    }
 }
 
 priv fn position_of(positions: [Position], topic: str, partition: i32) -> Option<u64> {
@@ -489,8 +582,7 @@ priv fn Consumer.refresh(mut c: Consumer, until: u64)
 /// The partitions that a topic got after `open`. With `share`, Kafka tells us about them in a heartbeat.
 priv fn Consumer.new_positions(c: Consumer, m: Metadata) -> Vec<Position> {
     if c.share { return [] }
-    // All their records are newer than `open`, so `Latest` must not skip the first ones.
-    let offset: i64 = if c.start == .Fail { NO_OFFSET } else { 0 }
+    let offset = c.start.of_new_partition()
     let positions: Vec<Position> = []
     for t in m.topics {
         if c.topics.find_index({ x => x.name == t.topic.name && x.partitions.is_empty() }) is .None { continue }
@@ -533,6 +625,7 @@ priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) {
                 c.positions[i].topic.id = t.topic.id
                 c.positions[i].offset = NO_OFFSET
                 c.positions[i].saved = NO_OFFSET
+                c.positions[i].end = NO_OFFSET
             }
             c.positions[i].leader = leader_of(t, c.positions[i].partition)?
             c.positions[i].no_leader = .Broker(LEADER_NOT_AVAILABLE)
@@ -560,12 +653,13 @@ priv fn Consumer.leaders(mut c: Consumer, has_offset: bool) -> Vec<i32> {
 }
 
 /// Uses `start` for the positions without an offset. Leaves time for the next step.
-priv fn Consumer.find_offsets(mut c: Consumer, until: u64)
+priv fn Consumer.find_offsets(mut c: Consumer, start: Start, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
-    let time: i64 = match c.start {
-        .Earliest => -2,
-        .Latest => -1,
+    let time: i64 = match start {
+        .Earliest => FIRST_OFFSET,
+        .Latest => NEXT_OFFSET,
+        .Time(ms) => ms,
         .Fail => {
             for i in 0..c.positions.len() {
                 if c.positions[i].offset == NO_OFFSET { c.report(.NoOffset, .Some(i)) }
@@ -584,15 +678,13 @@ priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64, until:
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let wanted: Vec<PartitionOffset> = []
-    for p in c.positions {
-        if p.offset == NO_OFFSET && p.leader == leader {
-            wanted.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: time })
-        }
-    }
     let i = c.cluster.leader(leader, until)?
-    let results = c.cluster.peers[i].conn.list_offsets(wanted, c.isolation)?
-    for r in checked(c.positions, wanted, move results)? {
+    // There can be no record with this time or a later one. Ask for the end first: a record that comes
+    // between the two requests is in the second answer, or after this end.
+    let ends: Vec<Checked> = if time >= 0 { c.offsets_at(i, leader, NEXT_OFFSET)? } else { [] }
+    for found in c.offsets_at(i, leader, time)? {
+        let r = found
+        if r.error_code == 0 && r.offset < 0 && ends.find_index({ e => e.position == r.position }) is .Some(n) { r = ends[n] }
         if r.error_code != 0 {
             c.report(.Broker(r.error_code), .Some(r.position))
         } else if r.offset < 0 {
@@ -601,6 +693,21 @@ priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64, until:
             c.positions[r.position].offset = r.offset
         }
     }
+}
+
+/// Asks this leader for the positions without an offset. `i` is the index of its connection.
+priv fn Consumer.offsets_at(mut c: Consumer, i: u64, leader: i32, time: i64) -> Vec<Checked>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let wanted: Vec<PartitionOffset> = []
+    for p in c.positions {
+        if p.offset == NO_OFFSET && p.leader == leader {
+            wanted.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: time })
+        }
+    }
+    let results = c.cluster.peers[i].conn.list_offsets(wanted, c.isolation)?
+    checked(c.positions, wanted, move results)?
 }
 
 @derive(Copy)
@@ -634,7 +741,7 @@ priv fn checked(
 priv fn Consumer.poll_once(mut c: Consumer, mut records: Vec<PartitionRecords>, wait_until: u64, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
-    c.find_offsets(until)
+    c.find_offsets(c.start, until)
     let (peers, failed) = c.cluster.leaders(c.leaders(true), until)
     for (_, e) in failed { c.report(e, .None) }
 
@@ -688,6 +795,7 @@ priv fn Consumer.use_response(mut c: Consumer, f: FetchResponse, mut records: Ve
                 c.report(.Broker(p.error_code), .Some(i))
                 continue
             }
+            c.positions[i].end = if c.isolation == .ReadCommitted { p.last_stable_offset } else { p.high_watermark }
             let set = f.record_set(t, n)
             if set.len() == 0 { continue }
             c.busy = true
@@ -933,8 +1041,7 @@ priv fn Consumer.move_partitions(mut c: Consumer, until: u64)
         for p in t.partitions {
             let key = GroupPartition { topic_id: t.topic.id, partition: p.partition }
             if !wanted.contains(key) { continue }
-            // All records of a partition that is newer than `open` are new, so `Latest` must not skip them.
-            let offset: i64 = if c.start == .Fail || c.first_partitions.contains(key) { NO_OFFSET } else { 0 }
+            let offset = if c.first_partitions.contains(key) { NO_OFFSET } else { c.start.of_new_partition() }
             positions.push(Position {
                 topic: t.topic.clone(),
                 partition: p.partition,

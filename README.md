@@ -70,6 +70,13 @@ pub fn main()
 
 - The topic must exist. `send` returns one result for each partition, and `r.records` has the
   positions of its records in your list.
+- To choose the partition or the time of a record, set its `partition` or `timestamp`:
+
+  ```blood
+  let record = kafka.ProducerRecord.new("events", .None, .Some("from a sensor"), [])
+  record.partition = .Some(3)
+  record.timestamp = .Some(1_797_752_972_000) // milliseconds since 1970
+  ```
 - `send` waits for Kafka, so give many records to each call. All records of one partition go in one
   batch, and Kafka refuses a batch of more than about 1 MB.
 - `send` ends after at most `connection.timeout_ms`, by default 30 seconds. Only a DNS lookup can take
@@ -161,6 +168,12 @@ pub fn main()
 
 - `start` is for partitions without a saved offset. After `commit`, the next consumer of the group
   continues after the last record.
+- `start` can be `.Earliest`, `.Latest`, or a time in milliseconds since 1970, for example
+  `.Time(1_797_752_972_000)`. With `.Fail`, you choose the offset with `consumer.seek`.
+- To read old records again, call `consumer.seek_all(.Time(1_797_752_972_000))?`. It also moves the
+  partitions that have a saved offset.
+- `consumer.partitions()` returns the partitions of this consumer, and `lag()` of each one says how far
+  it is behind. It does not ask Kafka, because `poll` already gets these numbers.
 - If the program stops before `commit`, the next consumer gets the same records again.
 - Call `commit` also if there are no new records. Kafka deletes a saved offset after some time, by
   default after 7 days, and `commit` prevents this.
@@ -169,7 +182,7 @@ pub fn main()
   wait `limits.max_wait_ms` for new records, by default 0.5 seconds. Only a DNS lookup can take longer.
 - `ConsumerTopic { name: "events", partitions: [0, 1] }` reads only these partitions. Without
   `partitions`, the consumer reads all of them. It finds new partitions after at most 5 minutes, and
-  reads them from their first record, also with `.Latest`.
+  reads them from their first record, also with `.Latest`. With `.Time`, it uses the time for them too.
 - If producers use transactions, the consumer gets only the records of committed ones. While a
   transaction is open, it waits with all later records of the partition. To get all records at once,
   use `isolation: .ReadUncommitted`.
@@ -228,8 +241,8 @@ connection: kafka.Config {
 ## More control
 
 `Connection` is one connection to one broker, with the requests `metadata`, `produce` and `fetch`.
-Use it with `BatchBuilder` and `RecordSet`, for example to choose the partition or the timestamp of a
-record. The comments in the code describe all types: `blood map 'kafka.*' --docs`.
+Use it with `BatchBuilder` and `RecordSet`, for example to use your own offsets without a `Consumer`. The
+comments in the code describe all types: `blood map 'kafka.*' --docs`.
 
 ## Tests
 

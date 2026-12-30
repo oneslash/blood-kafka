@@ -504,6 +504,8 @@ priv fn Connection.wait(mut c: Connection, want: std.sys.InterestFlag, deadline:
     needs { std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
+    // A cancelled task does not wait, also not for a moment.
+    if std.tasks.scope_cancelled() { fail .Closed }
     let now = std.sys.Clock.now()
     if now >= deadline { fail .TimedOut }
     let events: Vec<std.sys.PollEvent> = []
@@ -511,8 +513,6 @@ priv fn Connection.wait(mut c: Connection, want: std.sys.InterestFlag, deadline:
         std.sys.Poll.modify_fd(mut c.poll, c.fd.borrow(), SOCKET, std.sys.Interest.of(want))?
         let _ = std.sys.Poll.wait(mut c.poll, mut events, .Some(deadline - now))?
     } catch { e => fail Error.Io(e.kind) }
-    // `wait` returned early for this. Without an error, the caller would wait again until the deadline.
-    if std.tasks.scope_cancelled() { fail .Closed }
 }
 
 priv fn deadline_after(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * 1_000_000 }

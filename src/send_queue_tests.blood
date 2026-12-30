@@ -826,3 +826,50 @@ test "a flush gets its answer while run waits for more records" {
         }
     }
 }
+
+test "a record in the queue can choose its partition and its time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        std.sim.Env.advance(std.time.millis(9000))
+        // Partition 2 is newer than the metadata, and partition 3 does not exist.
+        one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+        one.answer(produced(TOPIC_ID, [(0, 0, 5), (2, 0, 10)]))
+        let q = SendQueue.new(move p, SendQueueConfig {})
+        defer q.close()
+        let timed = to_partition(2, "b")
+        timed.timestamp = .Some(5000)
+        let wrong_time = to_partition(2, "d")
+        wrong_time.timestamp = .Some(-1)
+        push_all(q, [to_partition(0, "a"), timed, to_partition(3, "c"), wrong_time, to_partition(2, "e")])?
+        assert run_all(q) == [("c", Error.Broker(UNKNOWN_TOPIC_OR_PARTITION)), ("d", .InvalidInput)]
+        let asked = one.requests()?
+        assert asked.len() == 2 && values_in(asked[1])? == [(0, ["a"]), (2, ["b", "e"])]
+        let rs = RecordSet.decode(sets_in(asked[1], -1, TOPIC_ID)?[1].1, 0)?
+        assert rs.record(0).timestamp == 5000 && rs.record(1).timestamp == 9000
+    }
+}
+
+test "a record waits for its partition, also without a key" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1), (1, MESSAGE_TOO_LARGE, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+        one.answer(produced(TOPIC_ID, [(0, 0, 11)]))
+        let q = SendQueue.new(move p, SendQueueConfig {})
+        defer q.close()
+        push_all(q, [to_partition(0, "a"), to_partition(1, "b")])?
+        q.run { move _, _ =>
+            let r = ProducerRecord.new("t", .None, .Some("c"), [])
+            r.partition = .Some(0)
+            q.push(move r) ?? ()
+            q.finish()
+        }
+        let asked = one.requests()?
+        assert values_in(asked[2])? == [(0, ["a"])] && values_in(asked[3])? == [(0, ["c"])]
+    }
+}

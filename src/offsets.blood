@@ -35,7 +35,8 @@ priv struct OffsetResult {
     offset: i64,
 }
 
-/// The offsets in `partitions` are times here: -2 is the first offset, -1 is the next new offset.
+/// The offsets in `partitions` are times here, or `FIRST_OFFSET` or `NEXT_OFFSET`. Kafka returns the first
+/// offset with this time or a later one, or -1 if there is none.
 ///
 /// With `ReadCommitted`, the next new offset is the first offset of the oldest open transaction.
 priv fn write_list_offsets(mut w: std.bytes.Bytes, partitions: [PartitionOffset], isolation: Isolation) {

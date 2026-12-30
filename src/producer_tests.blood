@@ -1074,3 +1074,58 @@ test "send ends when its task is cancelled" {
         assert ended && ms_since(before) < 2000
     }
 }
+
+priv fn to_partition(partition: i32, value: str) -> ProducerRecord {
+    // The key would select partition 0.
+    let r = ProducerRecord.new("t", .Some(key_for(0)), .Some(value), [])
+    r.partition = .Some(partition)
+    r
+}
+
+test "a record can choose its partition and its time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        // The clock starts at 0.
+        std.sim.Env.advance(std.time.millis(9000))
+        one.answer(produced(TOPIC_ID, [(1, 0, 10), (0, 0, 20)]))
+        let records = [to_partition(1, "a"), to_partition(1, "b"), to_partition(1, "c"), to_partition(0, "d")]
+        records[0].timestamp = .Some(5000)
+        // Older than the first record of the batch.
+        records[1].timestamp = .Some(0)
+        assert send(mut p, records) == .Ok([(1, [0, 1, 2], .Ok(10)), (0, [3], .Ok(20))])
+        let sets = sets_in(one.requests()?[0], -1, TOPIC_ID)?
+        let rs = RecordSet.decode(sets[0].1, 0)?
+        assert rs.record(0).timestamp == 5000 && rs.record(1).timestamp == 0 && rs.record(2).timestamp == 9000
+
+        records[3].timestamp = .Some(-1)
+        assert send(mut p, records) == .Err(.InvalidInput)
+        assert one.requests()?.is_empty()
+    }
+}
+
+test "a partition can be newer than the metadata" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+        one.answer(produced(TOPIC_ID, [(0, 0, 10), (2, 0, 20)]))
+        assert send(mut p, [to_partition(0, "a"), to_partition(2, "b")]) == .Ok([(0, [0], .Ok(10)), (2, [1], .Ok(20))])
+        // Now the producer knows it.
+        one.answer(produced(TOPIC_ID, [(2, 0, 21)]))
+        assert send(mut p, [to_partition(2, "c")]) == .Ok([(2, [0], .Ok(21))])
+        let _ = one.requests()?
+
+        // Nothing is sent if one partition does not exist.
+        for partition in [3i32, -1] {
+            one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+            assert send(mut p, [to_partition(0, "a"), to_partition(partition, "b")]) == .Err(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
+            let asked = one.requests()?
+            assert asked.len() == 1 && asked[0].0 == METADATA
+        }
+    }
+}

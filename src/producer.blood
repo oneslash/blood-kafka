@@ -25,6 +25,10 @@ pub struct ProducerRecord {
     pub topic: str,
     pub key: Option<Vec<u8>>,
     pub value: Option<Vec<u8>>,
+    /// The partition for this record. With `.None`, the key selects it.
+    pub partition: Option<i32> = .None,
+    /// In milliseconds since the Unix epoch. `.None` is the time when the client makes the batch.
+    pub timestamp: Option<i64> = .None,
     /// From `encode_headers`.
     priv headers: Vec<u8>,
 }
@@ -33,6 +37,8 @@ pub struct ProducerRecord {
 /// the key is `.None`, the partitions of the topic take turns.
 ///
 /// `.None` is a Kafka null, which is different from an empty key or value.
+///
+/// To choose the partition or the time, set `partition` or `timestamp` of the new record.
 pub fn ProducerRecord.new(topic: str, key: Option<[u8]>, value: Option<[u8]>, headers: [Header]) -> ProducerRecord {
     ProducerRecord { topic: topic.clone(), key: owned(key), value: owned(value), headers: encode_headers(headers) }
 }
@@ -126,7 +132,7 @@ pub fn Producer.close(move p: Producer) needs { std.sys.Net, std.sys.Poll } {
 /// It takes at most `connection.timeout_ms`, with all connections and all new tries. Only a DNS lookup
 /// can take longer.
 ///
-/// It fails only if it did not send anything, for example if a topic does not exist.
+/// It fails only if it did not send anything, for example if a topic or a partition does not exist.
 ///
 /// After a temporary problem, for example if a broker stops, it tries again. With `acks: .All`, Kafka
 /// does not store the records two times. With `.Leader`, it tries again only if Kafka surely does not
@@ -239,13 +245,20 @@ priv fn Producer.load_topics(mut p: Producer, records: [ProducerRecord], until: 
     let names: Vec<str> = []
     for r in records {
         if names.contains(r.topic) { continue }
-        if p.topic_index(r.topic) is .Some(i) && now < p.topics[i].valid_until { continue }
+        if p.topic_index(r.topic) is .Some(i) && now < p.topics[i].valid_until
+            && has_partition_of(p.topics[i].metadata, r) { continue }
         names.push(r.topic.clone())
     }
     if names.is_empty() { return }
     p.cluster.check_peers()
     let m = p.cluster.metadata(names, until)?
     for name in names { p.use_metadata(topic_metadata(m, name)?) }
+}
+
+/// False if the topic does not have the partition of this record. It can be newer than our metadata.
+priv fn has_partition_of(t: TopicMetadata, r: ProducerRecord) -> bool {
+    let .Some(wanted) = r.partition else { return true }
+    t.partitions.find_index({ p => p.partition == wanted }) is .Some(_)
 }
 
 fn Producer.topic_index(p: Producer, name: str) -> Option<u64> {
@@ -292,7 +305,7 @@ priv fn Producer.batches(mut p: Producer, records: [ProducerRecord]) -> Vec<Batc
                 batches.len() - 1
             }
         }
-        builders[i].push_encoded(now_ms, borrowed(r.key), borrowed(r.value), r.headers)?
+        builders[i].push_encoded(r.timestamp ?? now_ms, borrowed(r.key), borrowed(r.value), r.headers)?
         batches[i].records.push(n)
     }
     for i in 0..batches.len() {
@@ -305,7 +318,7 @@ priv fn Producer.batches(mut p: Producer, records: [ProducerRecord]) -> Vec<Batc
 /// The index of the topic, and the partition.
 fn Producer.partition_of(mut p: Producer, r: ProducerRecord) -> (u64, PartitionMetadata) fails { Error } {
     let .Some(t) = p.topic_index(r.topic) else { fail .Malformed }
-    (t, p.topics[t].partition_for(r.key)?)
+    (t, p.topics[t].partition_for(r)?)
 }
 
 /// `t` is an index in `topics`.
@@ -325,10 +338,14 @@ fn Producer.new_batch(p: Producer, t: u64, to: PartitionMetadata) -> Batch {
     }
 }
 
-priv fn ProducerTopic.partition_for(mut t: ProducerTopic, key: Option<Vec<u8>>) -> PartitionMetadata fails { Error } {
+priv fn ProducerTopic.partition_for(mut t: ProducerTopic, r: ProducerRecord) -> PartitionMetadata fails { Error } {
     let all = t.metadata.partitions
     if all.is_empty() { fail .Malformed }
-    if key is .Some(k) {
+    if r.partition is .Some(partition) {
+        let .Some(i) = all.find_index { p => p.partition == partition } else { fail .Broker(UNKNOWN_TOPIC_OR_PARTITION) }
+        return all[i]
+    }
+    if r.key is .Some(k) {
         let partition = partition_for_key(k, all.len())
         let .Some(i) = all.find_index { p => p.partition == partition } else { fail .Malformed }
         return all[i]

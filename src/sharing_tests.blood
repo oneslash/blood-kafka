@@ -760,3 +760,22 @@ test "a cancelled task does not wait in poll, but it leaves the group" {
         }
     }
 }
+
+test "seek_all does not bring back a partition that is gone" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Latest, [0, 1])
+        defer c.close()
+        c.member.heartbeat_at = std.u64.MAX
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 3), (1, 0, 4)]))
+        c.seek_all(.Earliest)?
+        assert positions_of(c) == [(0, 3), (1, 4)]
+
+        // The topic is created again while we ask. Kafka shares its new partitions later.
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 5), (1, NOT_LEADER, -1)]))
+        one.answer(metadata_with(b"fedcba9876543210", [1, 1]))
+        c.seek_all(.Earliest)?
+        assert positions_of(c) == [] && c.member.heartbeat_at == 0
+    }
+}
