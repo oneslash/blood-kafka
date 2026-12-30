@@ -65,7 +65,7 @@ test "OffsetFetch v8" {
     assert decoded(OFFSET_FETCH, refused) == .Err(.Broker(16))
 
     let w = std.bytes.Bytes.new()
-    write_offset_fetch(mut w, "billing", orders([(0, 0), (1, 0)]))
+    write_offset_fetch(mut w, "billing", .None, orders([(0, 0), (1, 0)]))
     assert w.view_of() == b"\x02\x08billing\x02\x07orders\x03\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
 }
 
@@ -79,7 +79,7 @@ test "OffsetCommit v8" {
     partitions.push(PartitionOffset { topic: topic("a"), partition: 0, offset: 1 })
     partitions.push(PartitionOffset { topic: topic("orders"), partition: 2, offset: 5_000_000_000 })
     let w = std.bytes.Bytes.new()
-    write_offset_commit(mut w, 8, "billing", partitions)
+    write_offset_commit(mut w, 8, "billing", .None, partitions)
     assert w.view_of() == b"\x08billing\xff\xff\xff\xff\x01\x00\x03\x07orders\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\xff\xff\xff\xff\x00\x00\x00\x00\x00\x02\x00\x00\x00\x01\x2a\x05\xf2\x00\xff\xff\xff\xff\x00\x00\x00\x02a\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\xff\xff\xff\xff\x00\x00\x00\x00"
 }
 
@@ -90,7 +90,7 @@ test "OffsetCommit v10" {
     assert summary(results) == [(2, 100, -1)] && results[0].topic is .Id(_)
 
     let w = std.bytes.Bytes.new()
-    write_offset_commit(mut w, 10, "billing", orders([(2, 1)]))
+    write_offset_commit(mut w, 10, "billing", .None, orders([(2, 1)]))
     assert w.view_of() == b"\x08billing\xff\xff\xff\xff\x01\x00\x020123456789abcdef\x02\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x01\xff\xff\xff\xff\x00\x00\x00\x00"
 }
 

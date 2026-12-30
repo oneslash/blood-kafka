@@ -1,0 +1,267 @@
+/// The answers are from a real Kafka 4.4.0, with another topic ID.
+namespace kafka
+
+priv fn part(partition: i32) -> GroupPartition { GroupPartition { topic_id: b"0123456789abcdef", partition } }
+
+priv fn member(epoch: i32, owned: [i32], assigned: [i32]) -> Member {
+    let m = Member { id: "member-a", epoch }
+    for p in owned { m.owned.push(part(p)) }
+    for p in assigned { m.assigned.push(part(p)) }
+    m
+}
+
+/// The epoch, the interval and the partitions.
+priv fn answer_of(frame: [u8]) -> Result<(i32, i32, Option<Vec<GroupPartition>>), Error> {
+    try {
+        let h = decode_heartbeat(frame)?
+        .Ok((h.epoch, h.interval_ms, h.assigned.clone()))
+    } catch { e => .Err(e) }
+}
+
+test "the answer to a heartbeat" {
+    let all = b"\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x09member-a\x00\x00\x00\x02\x00\x00\x13\x88\x01\x020123456789abcdef\x04\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00"
+    assert answer_of(all) == .Ok((2, 5000, .Some([part(0), part(1), part(2)])))
+    // A member waits until another one gives its partitions back.
+    let none = b"\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00\x00\x09member-b\x00\x00\x00\x02\x00\x00\x13\x88\x01\x01\x00\x00"
+    assert answer_of(none) == .Ok((2, 5000, .Some([])))
+    // Kafka sends no partitions if the request does not have all fields.
+    let same = b"\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\x09member-a\x00\x00\x00\x02\x00\x00\x13\x88\xff\x00"
+    assert answer_of(same) == .Ok((2, 5000, .None))
+    let left = b"\x00\x00\x00\x1b\x00\x00\x00\x00\x00\x00\x00\x00\x09member-a\xff\xff\xff\xff\x00\x00\x00\x00\xff\x00"
+    assert answer_of(left) == .Ok((-1, 0, .None))
+    let unknown = b"\x00\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x19\x32Member member-x is not a member of group billing.\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\x00"
+    assert answer_of(unknown) == .Err(.Broker(UNKNOWN_MEMBER_ID))
+
+    for frame in [all.to_vec(), none.to_vec(), same.to_vec(), left.to_vec(), unknown.to_vec()] {
+        for n in 0..frame.len() { assert answer_of(frame[0..n]) is .Err(_) }
+        let long = frame.clone()
+        long.push(0)
+        assert answer_of(long) == .Err(.Malformed)
+    }
+    // Only 1 and -1 are possible before the partitions.
+    let wrong = same.to_vec()
+    wrong[wrong.len() - 2] = 0
+    assert answer_of(wrong) == .Err(.Malformed)
+}
+
+/// The answer to a heartbeat with this array of topics.
+priv fn answer_with_partitions(partitions: [u8]) -> Result<(i32, i32, Option<Vec<GroupPartition>>), Error> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x09member-a\x00\x00\x00\x02\x00\x00\x13\x88\x01")
+    w.push_bytes(partitions)
+    w.push_bytes(b"\x00\x00")
+    answer_of(w.view_of())
+}
+
+test "the partitions in the answer to a heartbeat" {
+    let two_topics = b"\x030123456789abcdef\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00fedcba9876543210\x02\x00\x00\x00\x01\x00"
+    let other = GroupPartition { topic_id: b"fedcba9876543210", partition: 1 }
+    assert answer_with_partitions(two_topics) == .Ok((2, 5000, .Some([part(1), part(0), other])))
+    // The same partition two times, and partition -1.
+    let twice = b"\x020123456789abcdef\x03\x00\x00\x00\x01\x00\x00\x00\x01\x00"
+    let negative = b"\x020123456789abcdef\x02\xff\xff\xff\xff\x00"
+    assert answer_with_partitions(twice) == .Err(.Malformed)
+    assert answer_with_partitions(negative) == .Err(.Malformed)
+}
+
+test "the request for a heartbeat" {
+    let w = std.bytes.Bytes.new()
+    write_heartbeat(mut w, "billing", "member-a", JOIN, ["orders"], [])
+    assert w.view_of() == b"\x08billing\x09member-a\x00\x00\x00\x00\x00\x00\x00\x04\x93\xe0\x02\x07orders\x00\x00\x01\x00"
+
+    // The epoch is after the member ID.
+    for (epoch, bytes) in [(7i32, b"\x00\x00\x00\x07"), (LEAVE, b"\xff\xff\xff\xff")] {
+        let next = std.bytes.Bytes.new()
+        write_heartbeat(mut next, "billing", "member-a", epoch, ["orders"], [])
+        assert next.view_of()[17..21] == bytes
+    }
+
+    // Two topics. The partitions of a topic do not have to be next to each other.
+    let other = GroupPartition { topic_id: b"fedcba9876543210", partition: 0 }
+    let owned = std.bytes.Bytes.new()
+    write_group_partitions(mut owned, [part(2), other, part(1)])
+    assert owned.view_of() == b"\x030123456789abcdef\x03\x00\x00\x00\x02\x00\x00\x00\x01\x00fedcba9876543210\x02\x00\x00\x00\x00\x00"
+}
+
+test "a new member has its own ID" {
+    provide { std.sys.Random.Live } {
+        let (a, b) = (Member.new()?, Member.new()?)
+        assert a.id.len() == 32 && b.id.len() == 32 && a.id != b.id
+        assert a.epoch == JOIN && a.owned.is_empty() && a.heartbeat_at == 0
+    }
+}
+
+test "a member gets partitions and gives them back" {
+    let m = member(JOIN, [], [])
+    m.use_heartbeat(Heartbeat { epoch: 2, interval_ms: 5000, assigned: .Some([part(0), part(1), part(2)]) }, 1_000)?
+    assert m.epoch == 2 && m.heartbeat_at == 5_000_001_000
+    assert m.new_partitions() == [part(0), part(1), part(2)]
+    assert !m.give_back() && m.heartbeat_at == 5_000_001_000
+    m.owned = m.new_partitions()
+    assert m.new_partitions().is_empty()
+
+    // No change.
+    m.use_heartbeat(Heartbeat { epoch: 2, interval_ms: 5000, assigned: .None }, 2_000)?
+    assert m.assigned.len() == 3 && m.heartbeat_at == 5_000_002_000
+    assert !m.give_back()
+
+    // One partition goes, and one comes. The member owns the old one until it gives it back.
+    m.use_heartbeat(Heartbeat { epoch: 3, interval_ms: 5000, assigned: .Some([part(1), part(0), part(3)]) }, 3_000)?
+    assert m.owned == [part(0), part(1), part(2)]
+    assert m.new_partitions() == [part(3)]
+    assert m.give_back()
+    assert m.owned == [part(0), part(1)] && m.heartbeat_at == 0
+    assert !m.give_back()
+}
+
+test "a wrong answer does not change the member" {
+    for (epoch, interval_ms) in [(0i32, 5000i32), (-1, 5000), (3, 0), (3, -1)] {
+        let m = member(2, [0], [0])
+        m.heartbeat_at = 999
+        let error: Option<Error> = try {
+            m.use_heartbeat(Heartbeat { epoch, interval_ms, assigned: .Some([]) }, 1_000)?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.Malformed)
+        assert m.epoch == 2 && m.assigned == [part(0)] && m.heartbeat_at == 999
+    }
+}
+
+test "a member that lost its place joins again without partitions" {
+    for (code, epoch) in [(25i16, JOIN), (69, JOIN), (110, LEAVE)] {
+        let m = member(2, [0, 1], [0, 1])
+        m.heartbeat_at = 1_000
+        assert m.lost_place(.Broker(code))
+        assert m.id == "member-a" && m.epoch == epoch && m.owned.is_empty() && m.assigned.is_empty() && m.heartbeat_at == 0
+    }
+    // After all other problems, the member can still be in the group.
+    let m = member(2, [0, 1], [0, 1])
+    for e in [Error.Broker(NOT_COORDINATOR), .Broker(113), .TimedOut, .Closed] { assert !m.lost_place(e) }
+    assert m.epoch == 2 && m.owned.len() == 2 && m.assigned.len() == 2
+    // The name belongs to another type of group.
+    let new = member(JOIN, [], [])
+    assert !new.lost_place(.Broker(GROUP_ID_NOT_FOUND)) && new.epoch == JOIN
+}
+
+test "after an old epoch, a member leaves before it joins" {
+    let m = member(LEAVE, [], [])
+    m.use_heartbeat(Heartbeat { epoch: -1, interval_ms: 0, assigned: .None }, 1_000)?
+    assert m.epoch == JOIN && m.heartbeat_at == 0
+    // The answer was lost, and Kafka does not know the member any more.
+    for code in [UNKNOWN_MEMBER_ID, GROUP_ID_NOT_FOUND] {
+        let again = member(LEAVE, [], [])
+        assert again.lost_place(.Broker(code)) && again.epoch == JOIN
+    }
+}
+
+test "OffsetFetch v9 and OffsetCommit v9 of a member" {
+    let m: Option<Member> = .Some(member(3, [], []))
+    let w = std.bytes.Bytes.new()
+    write_offset_fetch(mut w, "billing", m, orders([(0, 0), (1, 0)]))
+    assert w.view_of() == b"\x02\x08billing\x09member-a\x00\x00\x00\x03\x02\x07orders\x03\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
+    let c = std.bytes.Bytes.new()
+    write_offset_commit(mut c, 9, "billing", m, orders([(0, 5)]))
+    assert c.view_of() == b"\x08billing\x00\x00\x00\x03\x09member-a\x00\x02\x07orders\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\xff\xff\xff\xff\x00\x00\x00\x00"
+
+    // The epoch is old.
+    let fetch = b"\x00\x00\x00\x10\x00\x00\x00\x00\x00\x02\x08billing\x01\x00\x71\x00\x00"
+    assert decoded(OFFSET_FETCH, fetch) == .Err(.Broker(113))
+    let commit = b"\x00\x00\x00\x14\x00\x00\x00\x00\x00\x02\x07orders\x02\x00\x00\x00\x00\x00\x71\x00\x00\x00"
+    assert summary(decode_offset_commit(9, commit)?) == [(0, 113, -1)]
+}
+
+/// The error of each request of a member, if the broker has no newer version than `max` of these APIs.
+priv fn errors_with(max: (i16, i16, i16)) -> Vec<Option<Error>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let c = two_brokers()
+    defer c.close()
+    let b = fake_broker(mut c, 1)?
+    defer b.close()
+    c.peers[0].conn.apis = [
+        ApiRange { api_key: CONSUMER_GROUP_HEARTBEAT, min_version: 0, max_version: max.0 },
+        ApiRange { api_key: OFFSET_FETCH, min_version: 1, max_version: max.1 },
+        ApiRange { api_key: OFFSET_COMMIT, min_version: 2, max_version: max.2 },
+    ]
+    let m: Option<Member> = .Some(member(2, [], []))
+    let errors: Vec<Option<Error>> = []
+    errors.push(try {
+        let _ = c.peers[0].conn.heartbeat("g", member(2, [], []), ["t"])?
+        .None
+    } catch { e => .Some(e) })
+    errors.push(try {
+        c.peers[0].conn.leave_group("g", member(2, [], []))?
+        .None
+    } catch { e => .Some(e) })
+    errors.push(try {
+        let _ = c.peers[0].conn.offset_fetch("g", m, [])?
+        .None
+    } catch { e => .Some(e) })
+    errors.push(try {
+        let _ = c.peers[0].conn.offset_commit("g", m, [])?
+        .None
+    } catch { e => .Some(e) })
+    assert b.requests()?.is_empty()
+    errors
+}
+
+test "a broker without the new versions cannot share the partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        for e in errors_with((0, 8, 8))? { assert e == .Some(.UnsupportedVersion) }
+    }
+}
+
+test "the requests of a member" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let c = two_brokers()
+        defer c.close()
+        let b = fake_broker(mut c, 1)?
+        defer b.close()
+        // Without the correlation ID.
+        b.answer(b"\x00\x00\x00\x00\x00\x00\x00\x00\x09member-a\x00\x00\x00\x03\x00\x00\x13\x88\x01\x020123456789abcdef\x03\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00")
+        b.answer(b"\x00\x00\x00\x00\x00\x00\x00\x00\x09member-a\xff\xff\xff\xff\x00\x00\x00\x00\xff\x00")
+        b.answer(b"\x00\x00\x00\x00\x00\x02\x08billing\x02\x07orders\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07\xff\xff\xff\xff\x01\x00\x00\x00\x00\x00\x00\x01\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x00\x00\x00\x00\x00\x00\x00\x00")
+        b.answer(b"\x00\x00\x00\x00\x00\x020123456789abcdef\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+
+        let m = member(2, [0, 1], [])
+        let h = c.peers[0].conn.heartbeat("g", m, ["t", "u"])?
+        assert h.epoch == 3 && h.assigned == .Some([part(0), part(1)])
+        c.peers[0].conn.leave_group("g", m)?
+        let some: Option<Member> = .Some(m.clone())
+        assert summary(c.peers[0].conn.offset_fetch("g", some, orders([(0, 0), (1, 0)]))?) == [(0, 0, 7), (1, 0, -1)]
+        assert summary(c.peers[0].conn.offset_commit("g", some, orders([(0, 5)]))?) == [(0, 0, -1)]
+
+        let heartbeat = std.bytes.Bytes.new()
+        write_heartbeat(mut heartbeat, "g", "member-a", 2, ["t", "u"], [part(0), part(1)])
+        let leave = std.bytes.Bytes.new()
+        write_heartbeat(mut leave, "g", "member-a", LEAVE, [], [])
+        let fetch = std.bytes.Bytes.new()
+        write_offset_fetch(mut fetch, "g", some, orders([(0, 0), (1, 0)]))
+        let commit = std.bytes.Bytes.new()
+        write_offset_commit(mut commit, 10, "g", some, orders([(0, 5)]))
+        assert b.requests_with_version()? == [
+            (CONSUMER_GROUP_HEARTBEAT, 1, heartbeat.into_vec()),
+            (CONSUMER_GROUP_HEARTBEAT, 1, leave.into_vec()),
+            (OFFSET_FETCH, 9, fetch.into_vec()),
+            (OFFSET_COMMIT, 10, commit.into_vec()),
+        ]
+    }
+}
+
+test "a member commits to Kafka 4.0" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let c = two_brokers()
+        defer c.close()
+        let b = fake_broker(mut c, 1)?
+        defer b.close()
+        c.peers[0].conn.apis = [ApiRange { api_key: OFFSET_COMMIT, min_version: 2, max_version: 9 }]
+        b.answer(b"\x00\x00\x00\x00\x00\x02\x07orders\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+
+        let some: Option<Member> = .Some(member(3, [], []))
+        assert summary(c.peers[0].conn.offset_commit("g", some, orders([(0, 5)]))?) == [(0, 0, -1)]
+        let commit = std.bytes.Bytes.new()
+        write_offset_commit(mut commit, 9, "g", some, orders([(0, 5)]))
+        assert b.requests_with_version()? == [(OFFSET_COMMIT, 9, commit.into_vec())]
+    }
+}
