@@ -10,6 +10,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 - **Consumer groups:** with `ConsumerConfig.share_partitions`, Kafka shares the partitions between the consumers of a group, and moves them if a consumer comes or goes. This needs Kafka 4.0 or newer. `Consumer.keep_alive` is for programs that need long for their records. See "Share the partitions of a group" in the README.
 - **Send in the background:** `SendQueue` takes single records from many tasks, and sends them together. `push` does not wait for Kafka, `send` returns the partition and the offset, and `flush` waits for all records before it. See "Send in the background" in the README.
+- **Transactions:** with `ProducerConfig.transactional_id`, consumers get all records between two calls of `Producer.commit`, or none of them. `Producer.abort` drops them. See "Send in a transaction" in the README.
 - You can read the `topic`, `key` and `value` of a `ProducerRecord`.
 - **Start from a time:** `Start.Time` starts at the first record with this time or a later one. `Consumer.seek_all` moves all partitions to the start, to the end or to a time, also if the group has saved offsets.
 - `Consumer.partitions` returns the partitions of a consumer with their position, their end and the lag.
@@ -20,7 +21,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 ### Changed
 
 - `Start` has a new case, `Time`. If your code has a `match` for it, add this case.
-- `Consumer.close` needs `std.sys.Dns`, `std.sys.Clock` and `std.sys.Random` too, because it can leave a group.
+- `Consumer.close` needs `std.sys.Dns`, `std.sys.Clock` and `std.sys.Random` too, because it can leave a group. `Producer.close` needs them too, because it can abort a transaction.
 
 ### Fixed
 

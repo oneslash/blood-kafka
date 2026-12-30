@@ -102,7 +102,7 @@ priv fn send_case(topic: str, c: Case)
         hosts: c.hosts(), compression: c.compression, connection: c.connection()?,
     })?
     if c.tasks > 0 {
-        use_queue(move p, topic, c, bytes)
+        use_queue(move p, topic, c, bytes)?
         return
     }
     defer p.close()
@@ -125,8 +125,9 @@ priv fn Case.record(c: Case, topic: str, bytes: [u8], i: u64) -> kafka.ProducerR
 
 priv fn use_queue(move p: kafka.Producer, topic: str, c: Case, bytes: [u8])
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { kafka.Error }
 {
-    let q = kafka.SendQueue.new(move p, kafka.SendQueueConfig {})
+    let q = kafka.SendQueue.new(move p, kafka.SendQueueConfig {})?
     scope {
         let running = fork { q.run { move _, _ => {} } }
         if c.tasks == 1 {

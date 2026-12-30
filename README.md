@@ -11,15 +11,16 @@ without C libraries. It has a producer and a consumer.
 
 - **Producer**: sends to all brokers at the same time. A key goes to the same partition as with the
   Java client. After a problem, it sends the records again, and Kafka does not store them two times
-  (idempotent producer). A queue sends the records of many tasks together in the background.
+  (idempotent producer). With transactions, other consumers get all records of a group of records, or
+  none of them. A queue sends the records of many tasks together in the background.
 - **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. Kafka can share the
   partitions between the consumers of a group (Kafka 4.0 or newer), or you choose them.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
 - **Kafka versions**: CI tests it with Kafka 3.8.1, 4.0.0 and 4.4.0.
 
-Not supported: transactions in the producer, the old group protocol of Kafka 3,
-TLS 1.2, client certificates, OAuth and Kerberos.
+Not supported: offsets of a consumer in a transaction, the old group protocol of Kafka 3, TLS 1.2,
+client certificates, OAuth and Kerberos.
 
 ## Install
 
@@ -86,6 +87,55 @@ pub fn main()
 - After an error like `Closed` or `TimedOut`, Kafka can have the records. If you call `send` with them
   again, Kafka can have them two times.
 
+## Send in a transaction
+
+With a `transactional_id`, consumers get all records between two calls of `commit`, or none of them. The
+records can be in many partitions and topics.
+
+```blood
+namespace app
+
+pub fn main()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let producer = kafka.Producer.open(kafka.ProducerConfig {
+        hosts: ["localhost:9092"],
+        transactional_id: .Some("payments-1"),
+    })?
+    defer producer.close()
+
+    try {
+        // The first `send` starts the transaction.
+        for r in producer.send([
+            kafka.ProducerRecord.new("payments", .Some("alice"), .Some("-10"), []),
+            kafka.ProducerRecord.new("payments", .Some("bob"), .Some("+10"), []),
+        ])? { let _ = r.offset? }
+        producer.commit()?
+    } catch { e => {
+        // Consumers never get these records. If this works, you can send them again.
+        producer.abort()?
+        fail e
+    } }
+}
+```
+
+- Consumers must read only committed records. This is the default of our `Consumer`, but Java consumers
+  need `isolation.level=read_committed`.
+- After an error of `send`, also in one of its results, `send` and `commit` fail with the same error until
+  you call `abort`. So you cannot commit only a part of the records.
+- After an error like `Closed` or `TimedOut` from `commit`, Kafka can have the commit. Then `abort` fails
+  too. Call `commit` again, or close the producer.
+- Give each producer that works at the same time its own `transactional_id`, and use the same one after a
+  restart. A new producer aborts the open transaction of the old one. The old one then fails with
+  `Broker(47)`, `Broker(49)` or `Broker(90)`, also in `abort`, and you can only close it.
+- Kafka aborts a transaction that is open for longer than `transaction_timeout_ms`, by default 1 minute.
+  Then the producer gets the same errors, and you need a new one.
+- While a transaction is open, consumers wait with all later records of its partitions. So keep it short.
+  `close` aborts an open transaction.
+- Each `commit` needs some requests and writes to all partitions of the transaction. For many records, use
+  large transactions. `SendQueue` does not support them.
+
 ## Send in the background
 
 A `SendQueue` takes single records from many tasks. While Kafka stores some of them, the next records
@@ -100,7 +150,7 @@ pub fn main()
 {
     let producer = kafka.Producer.open(kafka.ProducerConfig { hosts: ["localhost:9092"] })?
     // By default, at most about 32 MB of records wait in the memory.
-    let queue = kafka.SendQueue.new(move producer, kafka.SendQueueConfig {})
+    let queue = kafka.SendQueue.new(move producer, kafka.SendQueueConfig {})?
     defer queue.close()
 
     provide { std.tasks.PoolTasks } {

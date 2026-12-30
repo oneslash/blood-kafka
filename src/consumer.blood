@@ -421,7 +421,10 @@ pub fn Consumer.seek_all(mut c: Consumer, start: Start)
     for p in mut c.positions { p.offset = NO_OFFSET }
     // It can be about an old position. If not, `poll` finds it again.
     c.problem = .None
-    c.find_all_offsets(start, deadline_after(c.cluster.config.timeout_ms.to_u64())) catch { e => {
+    let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
+    // The problem of a partition without a leader can be old.
+    if c.positions.find_index({ p => p.leader < 0 }) is .Some(_) { c.find_leaders(share(until, 2)) ?? () }
+    c.find_all_offsets(start, until) catch { e => {
         for p in mut c.positions {
             let key = GroupPartition { topic_id: p.topic.id, partition: p.partition }
             p.offset = match old.find_index({ o => o.0 == key }) {
@@ -891,24 +894,9 @@ priv fn Consumer.coordinator_peer(mut c: Consumer, group: str, until: u64) -> u6
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    if c.coordinator is .None { c.coordinator = .Some(c.find_coordinator(group, until)?) }
+    if c.coordinator is .None { c.coordinator = .Some(c.cluster.find_coordinator(.Group, group, until)?) }
     let .Some(a) = c.coordinator.clone() else { fail .Broker(COORDINATOR_NOT_AVAILABLE) }
     c.cluster.peer(a, until)?
-}
-
-priv fn Consumer.find_coordinator(mut c: Consumer, group: str, until: u64) -> Address
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { Error }
-{
-    let last: Error = .Broker(COORDINATOR_NOT_AVAILABLE)
-    let all = c.cluster.addresses()
-    for n in 0..all.len() {
-        try {
-            let i = c.cluster.peer(all[n], share(until, all.len() - n))?
-            return c.cluster.peers[i].conn.find_coordinator(group)?
-        } catch { e => last = e }
-    }
-    fail last
 }
 
 /// After an error of a group request. Fails with `e` if it is not useful to try again.

@@ -26,7 +26,7 @@ priv fn fake_broker(mut c: Cluster, broker: i32) -> FakeBroker
     std.sys.Poll.register_fd(mut conn.poll, conn.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable)) ?? ()
     for api in [
         PRODUCE, INIT_PRODUCER_ID, FETCH, METADATA, LIST_OFFSETS, FIND_COORDINATOR, OFFSET_FETCH, OFFSET_COMMIT,
-        CONSUMER_GROUP_HEARTBEAT,
+        CONSUMER_GROUP_HEARTBEAT, ADD_PARTITIONS_TO_TXN, END_TXN,
     ] {
         conn.apis.push(ApiRange { api_key: api, min_version: 0, max_version: 99 })
     }
@@ -1562,6 +1562,21 @@ test "after an error, seek_all leaves the old positions" {
         let before = std.sys.Clock.now()
         assert seek_all_error(mut c, .Earliest) is .Some(_)
         assert ms_since(before) <= 1000
+    }
+}
+
+test "seek_all asks for the leader of a partition with an old problem" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Earliest, .None)
+        defer c.close()
+        c.positions[1].leader = -1
+        c.positions[1].no_leader = .Broker(29)
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 3), (1, 0, 4)]))
+        assert seek_all_error(mut c, .Earliest) is .None
+        assert next_offsets(c) == (3, 4) && one.requests()?.len() == 2
     }
 }
 

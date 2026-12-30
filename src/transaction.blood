@@ -1,0 +1,276 @@
+/// Transactions of a producer (KIP-98): consumers with `ReadCommitted` get all records of a transaction, or
+/// none of them. This is the protocol of the Java client 3, which all brokers understand: Kafka must know
+/// each partition before it gets records. Kafka 4 has a newer one too (KIP-890).
+namespace kafka
+
+priv const ADD_PARTITIONS_TO_TXN: i16 = 24
+priv const END_TXN: i16 = 26
+
+/// Something failed in the broker, before or after it did the work.
+priv const UNKNOWN_SERVER_ERROR: i16 = -1
+/// There is no transaction to end.
+priv const INVALID_TXN_STATE: i16 = 48
+/// Kafka still ends the last transaction.
+priv const CONCURRENT_TRANSACTIONS: i16 = 51
+/// Another partition of the same request has the real error.
+priv const OPERATION_NOT_ATTEMPTED: i16 = 55
+
+/// Kafka usually ends a transaction in some milliseconds.
+priv const TRANSACTION_ENDS_MS: u64 = 20
+
+/// The state of the current transaction.
+struct Transaction {
+    /// Empty if the producer has no transactions.
+    id: str = "",
+    /// Kafka aborts a transaction after this time.
+    timeout_ms: u32 = 0,
+    /// The broker that keeps the state.
+    coordinator: Option<Address> = .None,
+    /// Kafka knows these partitions. `offset` has no meaning.
+    partitions: Vec<PartitionOffset> = [],
+    /// Kafka can have an open transaction.
+    open: bool = false,
+    /// Only `abort` can solve this. But if `unknown` is true, only `commit` can.
+    problem: Option<Error> = .None,
+    /// Kafka can have the `commit`, also from an earlier try. Only a `commit` without an error ends this.
+    unknown: bool = false,
+}
+
+/// A question for the coordinator.
+priv enum TransactionRequest {
+    /// Gets a new epoch, or a producer ID.
+    Init,
+    Add(Vec<PartitionOffset>),
+    /// True is a commit.
+    End(bool),
+}
+
+fn Transaction.is_used(t: Transaction) -> bool { !t.id.is_empty() }
+
+/// Fails with the error that ended the transaction.
+fn Transaction.check(t: Transaction) fails { Error } { if t.problem is .Some(e) { fail e } }
+
+/// After this, only `abort` works. The first error is the cause.
+fn Transaction.failed(mut t: Transaction, e: Error) { if t.is_used() && t.problem is .None { t.problem = .Some(e) } }
+
+/// Ends the transaction: consumers with `ReadCommitted` get all records since the last `commit` or `abort`.
+/// If there are none, it does nothing.
+///
+/// If a `send` of this transaction had an error, `commit` fails with the same error, and you must call
+/// `abort`. So Kafka never shows only a part of the records.
+///
+/// It takes at most `connection.timeout_ms`, and only a DNS lookup can take longer. After an error like
+/// `Closed` or `TimedOut`, you cannot know if Kafka did the commit. Then call `commit` again, or close the
+/// producer.
+///
+/// `Broker(47)`, `Broker(49)` and `Broker(90)` mean that a newer producer has the same `transactional_id`,
+/// that the transaction was open for longer than `transaction_timeout_ms`, or that Kafka forgot the ID because
+/// nobody used it for some days. Then this producer cannot work any more. Close it. Fails with `InvalidInput` if the producer has no `transactional_id`.
+pub fn Producer.commit(mut p: Producer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if !p.transaction.is_used() { fail .InvalidInput }
+    if !p.transaction.unknown { p.transaction.check()? }
+    if !p.transaction.open { return }
+    p.ask_coordinator(.End(true), deadline_after(p.cluster.config.timeout_ms.to_u64())) catch { e => {
+        p.transaction.problem = .Some(e)
+        fail e
+    } }
+    p.transaction.ended()
+}
+
+/// Ends the transaction: consumers with `ReadCommitted` never get the records since the last `commit` or
+/// `abort`. After this, you can send the records again, in a new transaction.
+///
+/// It has the same time limit as `commit`. After an error, you can call it again. But after `Broker(47)`,
+/// `Broker(49)` or `Broker(90)`, this producer cannot work any more, see `commit`. If you cannot know if Kafka did the last
+/// `commit`, `abort` fails with the error of this `commit`.
+pub fn Producer.abort(mut p: Producer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if !p.transaction.is_used() { fail .InvalidInput }
+    if p.transaction.unknown { p.transaction.check()? }
+    if !p.transaction.open && p.transaction.problem is .None { return }
+    let until = deadline_after(p.cluster.config.timeout_ms.to_u64())
+    try {
+        if p.transaction.open { p.end_with_abort(until)? }
+        // With a new epoch, Kafka refuses each late request of the old transaction.
+        p.ask_coordinator(.Init, until)?
+    } catch { e => {
+        p.transaction.failed(e)
+        fail e
+    } }
+    p.transaction.ended()
+}
+
+priv fn Producer.end_with_abort(mut p: Producer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    p.ask_coordinator(.End(false), until) catch { e => {
+        // If we could not add the first partition, there is no transaction.
+        if e != .Broker(INVALID_TXN_STATE) || !p.transaction.partitions.is_empty() { fail e }
+    } }
+    p.transaction.open = false
+}
+
+priv fn Transaction.ended(mut t: Transaction) {
+    t.partitions = []
+    t.open = false
+    t.problem = .None
+    t.unknown = false
+}
+
+/// The part of `open` for transactions. If an older producer with the same ID has an open transaction, Kafka
+/// aborts it, and refuses all later requests of this producer.
+fn Producer.init_transactions(mut p: Producer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    p.ask_coordinator(.Init, until)?
+}
+
+/// The part of `close` for transactions. Without it, consumers with `ReadCommitted` wait until Kafka aborts
+/// the transaction. It tries only two times, because this can also mean that no broker works.
+fn Producer.leave_transaction(mut p: Producer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    // After a `commit` with an unknown result, the caller must not get an `abort`.
+    if !p.transaction.open || p.transaction.unknown { return }
+    p.ask_once(.End(false), end_of_try(until)) catch { e => {
+        p.prepare_next_question(e, until)?
+        p.ask_once(.End(false), until)?
+    } }
+}
+
+/// Tells Kafka which partitions get records in this transaction.
+fn Producer.add_partitions(mut p: Producer, batches: [Batch], until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if !p.transaction.is_used() { return }
+    let new: Vec<PartitionOffset> = []
+    for b in batches {
+        if p.transaction.partitions.find_index({ x => x.partition == b.partition && x.topic.name == b.topic.name }) is .None {
+            new.push(PartitionOffset { topic: b.topic.clone(), partition: b.partition, offset: 0 })
+        }
+    }
+    if new.is_empty() { return }
+    // Also after an error, Kafka can have the transaction.
+    p.transaction.open = true
+    p.ask_coordinator(.Add(new.clone()), until) catch { e => {
+        // Our metadata can be old, for example if a topic was created again with fewer partitions.
+        for x in new { p.forget(x.topic.name) }
+        fail e
+    } }
+    p.transaction.partitions.append_move(move new)
+}
+
+/// Asks until there is an answer. All questions can be asked again without harm.
+priv fn Producer.ask_coordinator(mut p: Producer, question: TransactionRequest, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    while true {
+        // A coordinator that does not answer leaves time to find the new one.
+        let done: Result<(), Error> = try { .Ok(p.ask_once(question, end_of_try(until))?) } catch { e => .Err(e) }
+        let .Err(e) = done else { return }
+        if question is .End(true) && can_have_commit(e) { p.transaction.unknown = true }
+        p.prepare_next_question(e, until)?
+    }
+}
+
+/// Fails with `e` if it is not useful to ask again.
+priv fn Producer.prepare_next_question(mut p: Producer, e: Error, until: u64) needs { std.sys.Clock } fails { Error } {
+    if !can_ask_again(e) || !can_wait(until) { fail e }
+    if e == .Broker(CONCURRENT_TRANSACTIONS) {
+        std.sys.Clock.sleep(std.time.millis(TRANSACTION_ENDS_MS.to_i64()))
+        return
+    }
+    p.transaction.coordinator = .None
+    std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
+}
+
+/// Only a clear answer says that Kafka did not commit. A cancelled task or a broken answer is not one.
+priv fn can_have_commit(e: Error) -> bool {
+    !(e is .Broker(_)) || can_ask_again(e) || e == .Broker(UNKNOWN_SERVER_ERROR)
+}
+
+/// The coordinator moves or starts, or there is no answer.
+priv fn can_ask_again(e: Error) -> bool {
+    match e {
+        .Broker(COORDINATOR_LOAD_IN_PROGRESS | COORDINATOR_NOT_AVAILABLE | NOT_COORDINATOR) => true,
+        // The last one is for a new topic, which the coordinator does not know yet.
+        .Broker(CONCURRENT_TRANSACTIONS | REQUEST_TIMED_OUT | UNKNOWN_TOPIC_OR_PARTITION) => true,
+        .Broker(_) => false,
+        _ => can_retry(e),
+    }
+}
+
+priv fn Producer.ask_once(mut p: Producer, question: TransactionRequest, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    p.cluster.check_peers()
+    if p.transaction.coordinator is .None {
+        p.transaction.coordinator = .Some(p.cluster.find_coordinator(.Transaction, p.transaction.id, until)?)
+    }
+    let .Some(a) = p.transaction.coordinator.clone() else { fail .Broker(COORDINATOR_NOT_AVAILABLE) }
+    let i = p.cluster.peer(a, until)?
+    let current = p.first_sequence ?? NO_SEQUENCE
+    match question {
+        .Init => {
+            let next = p.cluster.peers[i].conn.init_producer_id(p.transaction.id, p.transaction.timeout_ms, current)?
+            p.first_sequence = .Some(next)
+            // In the new epoch, the numbers of all partitions start at 0 again.
+            for t in mut p.topics { t.sequences = [] }
+        }
+        .Add(partitions) => p.cluster.peers[i].conn.add_partitions(p.transaction.id, current, partitions)?,
+        .End(commit) => p.cluster.peers[i].conn.end_transaction(p.transaction.id, current, commit)?,
+    }
+}
+
+/// Request body, v3. `current` has the producer ID and the epoch.
+priv fn write_add_partitions(mut w: std.bytes.Bytes, id: str, current: Sequence, partitions: [PartitionOffset]) {
+    write_bytes(mut w, id)
+    write_i64(mut w, current.producer_id)
+    write_i16(mut w, current.epoch)
+    write_topics(mut w, false, partitions, { mut w, p => write_i32(mut w, p.partition) })
+    write_no_tags(mut w)
+}
+
+/// Fails with the most useful error of all partitions.
+priv fn decode_add_partitions(frame: [u8], count: u64) fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let results = read_topics(ADD_PARTITIONS_TO_TXN, false, frame, mut r)?
+    skip_tags(mut r)?
+    if !r.is_empty() || results.len() != count { fail .Malformed }
+    let last: i16 = 0
+    for p in results {
+        if p.error_code != 0 { last = p.error_code }
+        if p.error_code != 0 && p.error_code != OPERATION_NOT_ATTEMPTED { break }
+    }
+    if last != 0 { fail .Broker(last) }
+}
+
+/// Request body, v3.
+priv fn write_end_transaction(mut w: std.bytes.Bytes, id: str, current: Sequence, commit: bool) {
+    write_bytes(mut w, id)
+    write_i64(mut w, current.producer_id)
+    write_i16(mut w, current.epoch)
+    w.push_byte(if commit { 1 } else { 0 })
+    write_no_tags(mut w)
+}
+
+priv fn decode_end_transaction(frame: [u8]) fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let error_code = read_i16(mut r)?
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    if error_code != 0 { fail .Broker(error_code) }
+}

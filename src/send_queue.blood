@@ -51,7 +51,16 @@ pub struct SendQueue {
     priv first_in_line: std.sync.Semaphore,
 }
 
-pub fn SendQueue.new(move producer: Producer, config: SendQueueConfig) -> SendQueue needs { std.sys.Net, std.sys.Poll } {
+/// Fails with `InvalidInput`, and closes the producer, if it has a `transactional_id`: the queue does not know
+/// where a transaction ends.
+pub fn SendQueue.new(move producer: Producer, config: SendQueueConfig) -> SendQueue
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if producer.transaction.is_used() {
+        producer.close()
+        fail .InvalidInput
+    }
     let max_bytes = std.num.max(config.max_bytes, 1)
     let q = SendQueue {
         producer: std.sync.Channel.new(1),
@@ -69,7 +78,9 @@ pub fn SendQueue.new(move producer: Producer, config: SendQueueConfig) -> SendQu
 }
 
 /// Closes the producer. Call it after the end of `run`. Records that are still in the queue are lost.
-pub fn SendQueue.close(move q: SendQueue) needs { std.sys.Net, std.sys.Poll } {
+pub fn SendQueue.close(move q: SendQueue)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
     let SendQueue { producer, items, max_bytes: _, free: _, first_in_line: _ } = move q
     std.sync.Channel.close_drain(move items) { move item =>
         let QueueItem { record: _, bytes: _, reply } = move item
