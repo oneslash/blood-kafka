@@ -29,7 +29,7 @@ priv fn fake_broker(mut c: Cluster, broker: i32) -> FakeBroker
         CONSUMER_GROUP_HEARTBEAT, ADD_PARTITIONS_TO_TXN, ADD_OFFSETS_TO_TXN,
         END_TXN, TXN_OFFSET_COMMIT, CREATE_TOPICS, DELETE_TOPICS, CREATE_PARTITIONS,
         DESCRIBE_CONFIGS, INCREMENTAL_ALTER_CONFIGS, LIST_GROUPS, DESCRIBE_GROUPS, CONSUMER_GROUP_DESCRIBE, DELETE_GROUPS,
-        DELETE_RECORDS,
+        DELETE_RECORDS, OFFSET_DELETE,
     ] {
         conn.apis.push(ApiRange { api_key: api, min_version: 0, max_version: 99 })
     }
@@ -65,10 +65,11 @@ fn FakeBroker.requests_with_version(b: FakeBroker) -> Vec<(i16, i16, Vec<u8>)>
     let at: u64 = 0
     while at < data.len() {
         let end = at + 4 + std.bytes.load_u32_be(data, at).to_u64()
-        // The header ends after the client ID "me" and the tags.
+        // The header ends after the client ID "me" and the tags. The old format has no tags.
         let api_key = std.bytes.load_u16_be(data, at + 4).to_i16()
         let version = std.bytes.load_u16_be(data, at + 6).to_i16()
-        all.push((api_key, version, data[at + 17..end].to_vec()))
+        let start: u64 = if api_key == OFFSET_DELETE { 16 } else { 17 }
+        all.push((api_key, version, data[at + start..end].to_vec()))
         at = end
     }
     all

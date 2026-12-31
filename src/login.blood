@@ -61,8 +61,7 @@ priv fn Connection.sasl_handshake(mut c: Connection, mechanism: str)
 {
     let version = common_version(c.apis, SASL_HANDSHAKE, 1, 1)?
     let w = c.request_v1(SASL_HANDSHAKE, version)
-    write_i16(mut w, mechanism.len().to_i16())
-    w.push_str(mechanism)
+    write_classic_string(mut w, mechanism)
     let frame = c.round_trip(move w, 0)?
     let r = std.bytes.Reader.new(frame)
     let _correlation_id = read_i32(mut r)?
