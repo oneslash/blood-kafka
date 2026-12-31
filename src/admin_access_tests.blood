@@ -126,7 +126,8 @@ test "all codes of access rules" {
         assert bytes[14] == (if n == 15 { 127 } else { n.to_u8() + 2 }) && bytes[15] == (if n % 3 == 0 { 2 } else { 3 })
         let r = std.bytes.Reader.new(bytes[1..])
         let resource = read_access_resource(bytes[1..], mut r)?
-        assert read_access_rule(bytes[1..], mut r, resource)? == want
+        let copies = NameCopies {}
+        assert read_access_rule(bytes[1..], mut r, resource, mut copies)? == want
     }
 }
 

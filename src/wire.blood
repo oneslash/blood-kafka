@@ -87,9 +87,13 @@ priv fn read_len(mut r: std.bytes.Reader) -> u64 fails { Error } {
     n
 }
 
+/// Kafka does not send longer strings, and does not read them.
+priv const MAX_STRING: u64 = 32_767
+
 /// A compact string. `frame` is the buffer that `r` was made from. `.None` is null.
 priv fn read_nullable_string(frame: [u8], mut r: std.bytes.Reader) -> Option<str> fails { Error } {
     let .Some(n) = read_compact_len(mut r)? else { return .None }
+    if n > MAX_STRING { fail .Malformed }
     let s = read_span(mut r, n)?
     .Some(std.text.from_utf8_slice(frame[s.from..s.to]) catch { std.Malformed { .. } => fail Error.Malformed })
 }
@@ -106,6 +110,18 @@ priv fn read_classic_string(frame: [u8], mut r: std.bytes.Reader) -> str fails {
     if size < 0 { fail .Malformed }
     let s = read_span(mut r, size.to_u64())?
     std.text.from_utf8_slice(frame[s.from..s.to]) catch { std.Malformed { .. } => fail Error.Malformed }
+}
+
+/// Counts the copies of names from one answer. Kafka sends a name one time for many entries, for example for all
+/// partitions of a topic, and each entry gets a copy. Without a limit, a small wrong answer could need all memory.
+struct NameCopies {
+    bytes: u64 = 0,
+}
+
+fn NameCopies.copied(mut c: NameCopies, name: str) -> str fails { Error } {
+    c.bytes += name.len()
+    if c.bytes > MAX_RESPONSE.to_u64() { fail .Malformed }
+    name.clone()
 }
 
 /// The length of an array in the old format.

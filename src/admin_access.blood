@@ -307,8 +307,12 @@ priv fn read_access_resource(frame: [u8], mut r: std.bytes.Reader) -> (ResourceK
 }
 
 /// The rest of a rule.
-priv fn read_access_rule(frame: [u8], mut r: std.bytes.Reader, resource: (ResourceKind, str, NameType)) -> AccessRule
-    fails { Error }
+priv fn read_access_rule(
+    frame: [u8],
+    mut r: std.bytes.Reader,
+    resource: (ResourceKind, str, NameType),
+    mut copies: NameCopies,
+) -> AccessRule fails { Error }
 {
     let user = read_string(frame, mut r)?
     let host = read_string(frame, mut r)?
@@ -317,7 +321,7 @@ priv fn read_access_rule(frame: [u8], mut r: std.bytes.Reader, resource: (Resour
     skip_tags(mut r)?
     AccessRule {
         kind: resource.0,
-        name: resource.1.clone(),
+        name: copies.copied(resource.1)?,
         name_type: resource.2,
         user: move user,
         host: move host,
@@ -337,9 +341,10 @@ priv fn decode_access_rules(frame: [u8]) -> Vec<AccessRule> fails { Error } {
     skip_header(mut r)?
     if read_admin_error(frame, mut r)? is .Some(e) { fail .Broker(e.code) }
     let rules: Vec<AccessRule> = []
+    let copies = NameCopies {}
     for _ in 0..read_len(mut r)? {
         let resource = read_access_resource(frame, mut r)?
-        for _ in 0..read_len(mut r)? { rules.push(read_access_rule(frame, mut r, resource)?) }
+        for _ in 0..read_len(mut r)? { rules.push(read_access_rule(frame, mut r, resource, mut copies)?) }
         skip_tags(mut r)?
     }
     skip_tags(mut r)?
@@ -368,6 +373,7 @@ priv fn decode_deleted_rules(rules: [AccessRule], frame: [u8]) -> Vec<DeletedRul
     skip_header(mut r)?
     if read_len(mut r)? != rules.len() { fail .Malformed }
     let results: Vec<DeletedRule> = []
+    let copies = NameCopies {}
     for rule in rules {
         let error = read_admin_error(frame, mut r)?
         let existed = false
@@ -376,7 +382,7 @@ priv fn decode_deleted_rules(rules: [AccessRule], frame: [u8]) -> Vec<DeletedRul
             let problem = read_admin_error(frame, mut r)?
             if error is .None { error = move problem }
             let resource = read_access_resource(frame, mut r)?
-            let _ = read_access_rule(frame, mut r, resource)?
+            let _ = read_access_rule(frame, mut r, resource, mut copies)?
         }
         skip_tags(mut r)?
         results.push(DeletedRule { rule: rule.clone(), existed, error: move error })
