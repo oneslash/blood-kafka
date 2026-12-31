@@ -433,3 +433,42 @@ test "a broker does not know the request to delete records" {
         assert one.requests()?.len() == 2 && two.requests()?.is_empty()
     }
 }
+
+test "the last error says why the records are not deleted" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // The first error is temporary, and the second one is final.
+        for (first, second) in [
+            (COORDINATOR_NOT_AVAILABLE, UNKNOWN_TOPIC_OR_PARTITION), (LEADER_NOT_AVAILABLE, 29i16),
+        ] {
+            one.answer(metadata_with_error(first))
+            one.answer(metadata_with_error(second))
+            assert a.delete_records([before(0, .None)])? == [refused_records(0, second)]
+            assert one.requests()?.len() == 2
+        }
+        // The new metadata does not have the topic.
+        let u = RecordsBefore { topic: "u", partition: 0, offset: .None }
+        one.answer(metadata_of_two_topics())
+        one.answer(b"\x00\x00\x00\x00\x00\x02\x02u\x02\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x00\x06\x00\x00\x00")
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        let results = a.delete_records([u])?
+        assert results.len() == 1 && results[0].error == .Some(.Malformed) && one.requests()?.len() == 3
+
+        // The leader moves, and then there is no leader.
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(records_deleted([(0, -1, NOT_LEADER)]))
+        for _ in 0..9 { one.answer(metadata_with(TOPIC_ID, [-1])) }
+        assert a.delete_records([before(0, .None)])? == [refused_records(0, LEADER_NOT_AVAILABLE)]
+        let _ = one.requests()?
+
+        // The new leader does not answer, so it can have deleted the records.
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(records_deleted([(0, -1, NOT_LEADER)]))
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        assert a.delete_records([before(0, .None)])? == [no_answer(0, .TimedOut)]
+        assert one.requests()?.len() == 4
+    }
+}

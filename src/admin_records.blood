@@ -24,7 +24,8 @@ pub struct DeletedRecords {
     /// allow it, because its `cleanup.policy` is only "compact".
     ///
     /// After `Broker(7)`, and after an error that is not `Broker`, for example `TimedOut` or `Closed`, Kafka can have
-    /// deleted the records.
+    /// deleted the records. In rare cases, this is also true after `Broker(3)`, `Broker(6)` and `Broker(56)`: if the
+    /// leader changes or fails while it waits for the other brokers with a copy.
     pub error: Option<Error>,
 }
 
@@ -69,8 +70,12 @@ pub fn Admin.delete_records(mut a: Admin, partitions: [RecordsBefore]) -> Vec<De
     results
 }
 
-/// Kafka did nothing for this partition. A broken connection does not hide an earlier error code.
-priv fn DeletedRecords.not_done(mut d: DeletedRecords, e: Error) { d.error = .Some(clearer(d.error, e)) }
+/// Kafka did nothing for this partition in this try. An error code of Kafka says more than a later broken connection,
+/// but an error that ends the tries is always the result.
+priv fn DeletedRecords.not_done(mut d: DeletedRecords, e: Error) {
+    let is_broken = !(e is .Broker(_)) && can_help(e)
+    if !is_broken || !(d.error is .Some(.Broker(_))) { d.error = .Some(e) }
+}
 
 /// The leaders of the partitions in `left`, as the index of their connection and the indexes of their partitions.
 /// The partitions in `next` need a new try.
