@@ -59,6 +59,14 @@ test "PLAIN sends the user name and the password" {
     }
 }
 
+test "the answer to a login can be longer than a string" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let long = accepted(std.text.repeat("x", MAX_STRING + 1))
+        let (error, _) = log_in_with(login(.Plain, "pw"), [LOGIN_APIS.to_vec(), HANDSHAKE_OK.to_vec(), move long])?
+        assert error is .None
+    }
+}
+
 test "the connection is not usable after 90% of the login time" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let day: i64 = 86_400_000

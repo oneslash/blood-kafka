@@ -183,6 +183,7 @@ priv fn decode_partition_results(partitions: [(str, i32)], has_text: bool, frame
     let code = read_i16(mut r)?
     let message = if has_text { read_nullable_string(frame, mut r)? ?? "" } else { "" }
     let all: Vec<PartitionResult> = []
+    let left = copy_limit(frame)
     for _ in 0..read_len(mut r)? {
         let topic = read_string(frame, mut r)?
         for _ in 0..read_len(mut r)? {
@@ -190,7 +191,8 @@ priv fn decode_partition_results(partitions: [(str, i32)], has_text: bool, frame
             let error_code = read_i16(mut r)?
             let text = read_nullable_string(frame, mut r)? ?? ""
             skip_tags(mut r)?
-            all.push(PartitionResult { topic: topic.clone(), partition, error: admin_error(error_code, move text) })
+            let error = admin_error(error_code, move text)
+            all.push(PartitionResult { topic: copy_name(mut left, topic)?, partition, error: move error })
         }
         skip_tags(mut r)?
     }
@@ -199,14 +201,15 @@ priv fn decode_partition_results(partitions: [(str, i32)], has_text: bool, frame
     let results: Vec<PartitionResult> = []
     let used = 0u64
     for (topic, partition) in partitions {
-        let error = admin_error(code, message.clone())
+        let error: Option<AdminError> = .None
         match all.find_index({ x => x.partition == partition && x.topic == topic }) {
             .Some(i) => {
                 used += 1
-                if all[i].error is .Some(e) { error = .Some(e.clone()) }
+                error = all[i].error.clone()
             }
             .None => if code == 0 { fail .Malformed },
         }
+        if error is .None && code != 0 { error = admin_error(code, copy_name(mut left, message)?) }
         results.push(PartitionResult { topic: topic.clone(), partition, error: move error })
     }
     // All partitions are different, so nothing can be there two times.
@@ -222,6 +225,7 @@ priv fn decode_running_moves(frame: [u8]) -> Vec<RunningMove> fails { Error } {
     skip_nullable(mut r)? // message
     if code != 0 { fail .Broker(code) }
     let moves: Vec<RunningMove> = []
+    let left = copy_limit(frame)
     for _ in 0..read_len(mut r)? {
         let topic = read_string(frame, mut r)?
         for _ in 0..read_len(mut r)? {
@@ -230,7 +234,7 @@ priv fn decode_running_moves(frame: [u8]) -> Vec<RunningMove> fails { Error } {
             let adding = read_brokers(mut r)?
             let removing = read_brokers(mut r)?
             skip_tags(mut r)?
-            moves.push(RunningMove { topic: topic.clone(), partition, brokers, adding, removing })
+            moves.push(RunningMove { topic: copy_name(mut left, topic)?, partition, brokers, adding, removing })
         }
         skip_tags(mut r)?
     }

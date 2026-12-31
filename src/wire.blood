@@ -87,8 +87,18 @@ priv fn read_len(mut r: std.bytes.Reader) -> u64 fails { Error } {
     n
 }
 
+/// Kafka does not send longer strings, and does not read them.
+priv const MAX_STRING: u64 = 32_767
+
 /// A compact string. `frame` is the buffer that `r` was made from. `.None` is null.
 priv fn read_nullable_string(frame: [u8], mut r: std.bytes.Reader) -> Option<str> fails { Error } {
+    let .Some(text) = read_nullable_text(frame, mut r)? else { return .None }
+    if text.len() > MAX_STRING { fail .Malformed }
+    .Some(text)
+}
+
+/// The same for a field that Kafka calls `bytes`. It can be longer.
+priv fn read_nullable_text(frame: [u8], mut r: std.bytes.Reader) -> Option<str> fails { Error } {
     let .Some(n) = read_compact_len(mut r)? else { return .None }
     let s = read_span(mut r, n)?
     .Some(std.text.from_utf8_slice(frame[s.from..s.to]) catch { std.Malformed { .. } => fail Error.Malformed })
@@ -106,6 +116,20 @@ priv fn read_classic_string(frame: [u8], mut r: std.bytes.Reader) -> str fails {
     if size < 0 { fail .Malformed }
     let s = read_span(mut r, size.to_u64())?
     std.text.from_utf8_slice(frame[s.from..s.to]) catch { std.Malformed { .. } => fail Error.Malformed }
+}
+
+/// How many bytes the copies of names from this answer can need, for `copy_name`.
+///
+/// Kafka sends a name one time for many entries, for example for all partitions of a topic, and each entry gets a copy.
+/// Without a limit, a small wrong answer could need all memory. But a topic name has at most 249 bytes, and an entry at
+/// least 6, so the copies of a right answer never need 50 times its size.
+priv fn copy_limit(frame: [u8]) -> u64 { std.num.max(MAX_RESPONSE.to_u64(), frame.len() * 50) }
+
+/// A copy of a name from an answer. `left` is the rest of `copy_limit`.
+priv fn copy_name(mut left: u64, name: str) -> str fails { Error } {
+    if name.len() > left { fail .Malformed }
+    left -= name.len()
+    name.clone()
 }
 
 /// The length of an array in the old format.
