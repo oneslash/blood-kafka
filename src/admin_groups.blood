@@ -125,8 +125,8 @@ pub fn Admin.describe_groups(mut a: Admin, names: [str]) -> Vec<GroupDescription
 /// If you do not know if Kafka deleted a group, you can call it again. Then `Broker(69)` means that the group is gone.
 /// But if another program created the group again, this deletes the new one.
 ///
-/// If the group moves to another broker during the call, the result can in rare cases be `Broker(69)` although this
-/// call deleted the group.
+/// If the group moves to another broker during the call, there is a new try, although in rare cases the first broker
+/// already deleted the group. Then the result is `Broker(69)`, or a group that was created again is deleted too.
 pub fn Admin.delete_groups(mut a: Admin, names: [str]) -> Vec<GroupResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {

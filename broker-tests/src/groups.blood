@@ -149,6 +149,8 @@ priv fn our_group(mut a: kafka.Admin)
     assert all[0].state == "Stable" && all[1] == ours && all[2].state == "Empty"
     assert all[3].error is .Some(e) && e.code == GROUP_ID_NOT_FOUND
     check_groups(a.delete_groups(["admin-new"]), [(NON_EMPTY_GROUP, "admin-new")])
+    let start = [kafka.GroupOffset { topic: "admin-h", partition: 2, offset: 4 }]
+    check_offsets(a.set_group_offsets("admin-new", start)?, [25])
 }
 
 /// Waits until the members of the group have this number of partitions.

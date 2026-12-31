@@ -602,6 +602,13 @@ test "error codes for deleted groups" {
             assert a.delete_groups(["a"]) == [deletion("a", code)]
             assert one.requests()?.len() == 2
         }
+        // Only the second group gets a new try.
+        one.answer(coordinators([("a", 1, 0), ("b", 1, 0)]))
+        one.answer(deleted([("a", COORDINATOR_NOT_AVAILABLE), ("b", NOT_COORDINATOR)]))
+        one.answer(coordinators([("b", 1, 0)]))
+        one.answer(deleted([("b", 0)]))
+        assert a.delete_groups(["a", "b"]) == [deletion("a", COORDINATOR_NOT_AVAILABLE), deletion("b", 0)]
+        assert one.requests()?[3] == (DELETE_GROUPS, names_body(["b"], false))
         one.answer(coordinators([("a", 0, LEADER_NOT_AVAILABLE)]))
         assert a.describe_groups(["a"])? == [refused_group("a", LEADER_NOT_AVAILABLE, "why")]
         assert one.requests()?.len() == 1

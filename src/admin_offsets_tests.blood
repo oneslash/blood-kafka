@@ -168,7 +168,7 @@ test "new tries for the offsets of a group" {
         defer one.close()
         let two = fake_broker(mut a.cluster, 2)?
         defer two.close()
-        for code in [COORDINATOR_LOAD_IN_PROGRESS, COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR] {
+        for code in [COORDINATOR_LOAD_IN_PROGRESS, NOT_COORDINATOR] {
             one.answer(coordinators([("g", 1, 0)]))
             // Kafka finds the wrong topic before it asks the coordinator.
             one.answer(offsets_set([("x", 0, 3), ("t", 0, code)]))
@@ -178,6 +178,30 @@ test "new tries for the offsets of a group" {
             assert a.set_group_offsets("g", [at("t", 0, 5), at("x", 0, 5)])? == [change("t", 0, 0), change("x", 0, 3)]
             assert std.sys.Clock.now() - start >= 100_000_000
             assert one.requests()?.len() == 3 && two.requests()?.len() == 1
+        }
+        // Kafka uses these codes if it needed too much time, and it can still save the offsets.
+        for code in [REQUEST_TIMED_OUT, COORDINATOR_NOT_AVAILABLE] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(offsets_set([("t", 0, code)]))
+            assert a.set_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, code)]
+            assert one.requests()?.len() == 2
+        }
+        // No broker knows the coordinator yet.
+        one.answer(coordinators([("g", 0, COORDINATOR_NOT_AVAILABLE)]))
+        two.answer(coordinators([("g", 0, COORDINATOR_NOT_AVAILABLE)]))
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(offsets_set([("t", 0, 0)]))
+        assert a.set_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, 0)]
+        assert one.requests()?.len() == 3 && two.requests()?.len() == 1
+        // To read is always safe.
+        for code in [COORDINATOR_LOAD_IN_PROGRESS, COORDINATOR_NOT_AVAILABLE] {
+            one.answer(coordinators([("g", 0, COORDINATOR_NOT_AVAILABLE)]))
+            two.answer(coordinators([("g", 1, 0)]))
+            one.answer(all_saved([], code))
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(all_saved([("t", 0, 5, 0)], 0))
+            assert a.group_offsets("g")? == [at("t", 0, 5)]
+            assert one.requests()?.len() == 4 && two.requests()?.len() == 1
         }
         // Without time for a new try, the results say why.
         a.cluster.config.timeout_ms = 90
@@ -190,35 +214,44 @@ test "new tries for the offsets of a group" {
 
 test "a lost answer for the offsets of a group" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        let a = admin()
-        defer a.close()
-        let one = fake_broker(mut a.cluster, 1)?
-        defer one.close()
-        let two = fake_broker(mut a.cluster, 2)?
-        defer two.close()
-        // Broker 1 gets the request but does not answer. Then the group moves to broker 2.
-        one.answer(coordinators([("g", 1, 0)]))
-        two.answer(coordinators([("g", 2, 0)]))
-        two.answer(offsets_set([("t", 0, 0)]))
-        assert a.set_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, 0)]
-        let first = one.requests()?
-        let second = two.requests()?
-        assert first.len() == 2 && second.len() == 2 && first[1].0 == OFFSET_COMMIT && first[1] == second[1]
-    }
-}
-
-test "the time for the offsets of a group" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         for sets in [true, false] {
             let a = admin()
             defer a.close()
             let one = fake_broker(mut a.cluster, 1)?
             defer one.close()
-            // The question for the coordinator needs 200 ms, and the next answer comes at 550 ms. The first try would
-            // end at 500 ms, but this request has its own time.
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            // Broker 1 gets the request but does not answer, and there is time for a new try.
+            a.cluster.peers[0].conn.timeout_ms = 200
+            one.answer(coordinators([("g", 1, 0)]))
+            two.answer(coordinators([("g", 2, 0)]))
+            if sets {
+                two.answer(offsets_set([("t", 0, 0)]))
+                // Kafka can have saved them, so they are not sent again.
+                assert set_error_of(mut a, [at("t", 0, 5)]) == .Some(.TimedOut)
+                assert two.requests()?.is_empty()
+            } else {
+                two.answer(all_saved([("t", 0, 5, 0)], 0))
+                assert a.group_offsets("g")? == [at("t", 0, 5)]
+                assert two.requests()?.len() == 2
+            }
+            assert one.requests()?.len() == 2
+        }
+    }
+}
+
+test "the time for the offsets of a group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (sets, ms) in [(true, 900u64), (false, 550)] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            // The question for the coordinator needs 200 ms of the 500 ms of the first try. To set the offsets, the next
+            // request has all the time that is left. To read them, it has the time of one try.
             std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 200_000_000 })
             one.answer(coordinators([("g", 1, 0)]))
-            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 550_000_000 })
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: ms * 1_000_000 })
             one.answer(if sets { offsets_set([("t", 0, 0)]) } else { all_saved([("t", 0, 5, 0)], 0) })
             std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
             if sets {
@@ -272,5 +305,32 @@ test "a broker that cannot say where the group is" {
             assert used <= 250_000_000 && (used > 0) == is_silent
             assert one.requests()?.len() == (if is_silent { 1 } else { 0 }) && two.requests()?.len() == 2
         }
+    }
+}
+
+test "the versions for the offsets of a group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        for (newest, want) in [(8i16, 8i16), (9, 9), (10, 9)] {
+            for api in mut a.cluster.peers[0].conn.apis { if api.api_key == OFFSET_COMMIT { api.max_version = newest } }
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(offsets_set([("t", 0, 0)]))
+            assert a.set_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, 0)]
+            assert one.requests_with_version()?[1].1 == want
+        }
+        // One topic without an ID is enough.
+        let with_id = PartitionOffset { topic: Topic { name: "t", id: TOPIC_ID }, partition: 0, offset: 5 }
+        let without = PartitionOffset { topic: Topic { name: "u", id: NO_TOPIC_ID }, partition: 0, offset: 5 }
+        one.answer(offsets_set([("t", 0, 0), ("u", 0, 0)]))
+        assert a.cluster.peers[0].conn.offset_commit("g", .None, [with_id, without])?.len() == 2
+        assert one.requests_with_version()?[0].1 == 9
+
+        for api in mut a.cluster.peers[0].conn.apis { if api.api_key == OFFSET_FETCH { api.max_version = 7 } }
+        one.answer(coordinators([("g", 1, 0)]))
+        assert read_error(mut a) == .Some(.UnsupportedVersion)
+        assert one.requests()?.len() == 1
     }
 }

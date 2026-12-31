@@ -435,7 +435,9 @@ for r in admin.set_group_offsets("billing", [start])? {
 - Stop all consumers of the group before you change its offsets. If the group has members, the error is `Broker(25)`.
   But Kafka does not know the consumers without `share_partitions`, and their next commit replaces your change.
 - The other partitions stay as they are. A group that does not exist is created.
-- By default, Kafka deletes the offsets of a group 7 days after its last consumer stopped.
+- After an error like `TimedOut` or `Closed`, Kafka can have saved the offsets. Look at `group_offsets` to see it.
+- By default, Kafka deletes offsets that were saved more than 7 days ago, if no member of the group reads the topic.
+  This can also happen to consumers without `share_partitions` that have nothing new to commit for so long.
 
 ## Monitoring
 
