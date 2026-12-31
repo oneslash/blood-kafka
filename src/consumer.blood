@@ -915,14 +915,33 @@ priv fn Consumer.fetch_topics(c: Consumer, leader: i32) -> Vec<FetchTopicRequest
     topics
 }
 
-/// Adds the new records to `records` and moves the positions.
+/// The index in `positions` of each partition in the answer. Fails if one is unknown, or is there two times. Kafka
+/// can split the partitions of a topic, so the same topic can be there more than one time.
+priv fn answered_positions(positions: [Position], f: FetchResponse) -> Vec<u64> fails { Error } {
+    let seen = Vec.filled<bool>(positions.len(), false)
+    let all: Vec<u64> = []
+    for t in f.topics {
+        for p in t.partitions {
+            let .Some(i) = positions.find_index { x => x.partition == p.partition && t.key.matches(x.topic) } else {
+                fail .Malformed
+            }
+            if seen[i] { fail .Malformed }
+            seen[i] = true
+            all.push(i)
+        }
+    }
+    all
+}
+
+/// Adds the new records to `records` and moves the positions. After an error, nothing has changed.
 priv fn Consumer.use_response(mut c: Consumer, f: FetchResponse, mut records: Vec<PartitionRecords>) fails { Error } {
+    let answered = answered_positions(c.positions, f)?
+    let next: u64 = 0
     for t in 0..f.topics.len() {
         for n in 0..f.topics[t].partitions.len() {
             let p = f.topics[t].partitions[n]
-            let .Some(i) = c.positions.find_index { x => x.partition == p.partition && f.topics[t].key.matches(x.topic) } else {
-                fail .Malformed
-            }
+            let i = answered[next]
+            next += 1
             if p.error_code != 0 {
                 // The next try uses `start`.
                 if p.error_code == OFFSET_OUT_OF_RANGE { c.positions[i].offset = NO_OFFSET }

@@ -1342,6 +1342,58 @@ test "wrong answers are errors" {
     }
 }
 
+/// An answer with the topics of both answers.
+priv fn fetched_in_two_parts(first: [u8], second: [u8]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(first[0..11])
+    write_len(mut w, 2)
+    for part in [first, second] { w.push_bytes(part[12..part.len() - 1]) }
+    write_no_tags(mut w)
+    w.into_vec()
+}
+
+test "after an answer with a wrong partition, the consumer has no records of this answer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let set = records_from(10, 2)?
+        let other = fetched([(1, 0, records_from(20, 1)?)])
+        let wrong_topic = fetched([(0, 0, set.clone())])
+        wrong_topic[12] = 255
+        let answers: Vec<Vec<u8>> = [
+            // Partition 0 is there two times, also in two parts of the topic.
+            fetched([(0, 0, set.clone()), (0, 0, set.clone())]),
+            fetched([(0, 0, set.clone()), (1, 0, []), (0, 0, [])]),
+            fetched([(0, 0, set.clone()), (0, 29, [])]),
+            fetched_in_two_parts(fetched([(0, 0, set.clone())]), fetched([(0, 0, set.clone())])),
+            // Nobody asked for partition 2.
+            fetched([(0, 0, set.clone()), (2, 0, [])]),
+            fetched([(0, OFFSET_OUT_OF_RANGE, []), (2, 0, [])]),
+            // Nobody asked for this topic.
+            fetched_in_two_parts(other, wrong_topic),
+        ]
+        for answer in answers {
+            let c = consumer(.Fail, .None)
+            defer c.close()
+            c.positions[1].leader = 1
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(answer)
+            assert poll_summary(mut c) == .Err(.Malformed)
+            assert next_offsets(c) == (10, 20) && c.order == [0, 1] && !c.busy
+            assert c.positions[0].end == NO_OFFSET && !c.positions[0].used && c.stats().records == 0
+        }
+
+        // The topic can be there two times with different partitions.
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        c.positions[1].leader = 1
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(fetched_in_two_parts(other, fetched([(0, 0, set)])))
+        assert poll_summary(mut c) == .Ok([(1, 20, 1), (0, 10, 2)])
+        assert next_offsets(c) == (12, 21)
+    }
+}
+
 test "wrong input" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .None)
