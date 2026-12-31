@@ -45,6 +45,8 @@ pub struct MorePartitions {
 }
 
 /// For `Admin.change_settings`. The settings that are not here stay as they are.
+///
+/// Kafka makes all changes of a topic, or none of them if one is wrong. A setting can be here only one time.
 pub struct TopicChange {
     pub topic: str,
     /// The name and the new value of each setting, for example `("retention.ms", "86400000")`.
@@ -71,7 +73,7 @@ pub struct TopicSettings {
     pub error: Option<TopicError>,
 }
 
-/// The value of the setting with this name.
+/// The value of the setting with this name. It is also `.None` if there is no such setting.
 pub fn TopicSettings.value(t: TopicSettings, name: str) -> Option<str> {
     let .Some(i) = t.settings.find_index { s => s.name == name } else { return .None }
     t.settings[i].value.clone()
@@ -85,7 +87,7 @@ pub enum AdminMode {
     OnlyCheck,
 }
 
-/// Why Kafka did not change a topic.
+/// Why Kafka did not change a topic, or why it does not show its settings.
 @derive(Eq, Show)
 pub struct TopicError {
     /// The error code of Kafka, for example 36 if the topic exists, or 3 if it does not exist.
@@ -125,10 +127,11 @@ pub fn Admin.open(move config: AdminConfig) -> Admin
 {
     let AdminConfig { hosts, connection } = move config
     let a = Admin { cluster: Cluster.new(hosts, move connection)? }
-    a.cluster.connect(a.until()) catch { e => {
+    let connected: Result<u64, Error> = try { .Ok(a.cluster.any(a.until())?) } catch { e => .Err(e) }
+    if connected is .Err(e) {
         a.close()
         fail e
-    } }
+    }
     a
 }
 
@@ -194,7 +197,7 @@ pub fn Admin.add_partitions(mut a: Admin, topics: [MorePartitions], mode: AdminM
 }
 
 /// Gets all settings of these topics, also those with the default of the brokers. The order is the same as in
-/// `names`.
+/// `names`, and each topic has its own error.
 pub fn Admin.topic_settings(mut a: Admin, names: [str]) -> Vec<TopicSettings>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -202,15 +205,17 @@ pub fn Admin.topic_settings(mut a: Admin, names: [str]) -> Vec<TopicSettings>
     if names.is_empty() { return [] }
     let until = a.until()
     loop {
+        a.cluster.check_peers()
         try {
-            // Each broker knows the settings.
-            let i = a.cluster.controller(end_of_try(until))?
+            let i = a.cluster.any(end_of_try(until))?
+            // Not only for the rest of the time to connect.
+            a.cluster.peers[i].conn.until = end_of_try(until)
             return a.cluster.peers[i].conn.topic_settings(names)?
         } catch { e => wait_after(e, until)? }
     }
 }
 
-/// Changes some settings of topics.
+/// Changes some settings of topics. Each topic can be in `topics` only one time.
 pub fn Admin.change_settings(mut a: Admin, topics: [TopicChange], mode: AdminMode = .Apply) -> Vec<TopicResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }

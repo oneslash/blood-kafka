@@ -139,7 +139,7 @@ fn Producer.connect(mut p: Producer, until: u64)
 {
     // This also finds a working broker.
     if p.transaction.is_used() && !p.cluster.addresses().is_empty() { return p.init_transactions(until)? }
-    p.cluster.connect(until)?
+    let _ = p.cluster.any(until)?
 }
 
 /// There is nothing to flush, because `send` waits for Kafka.

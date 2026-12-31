@@ -316,7 +316,7 @@ test "the admin client does not send a change without time for it" {
 
 test "a wrong password is a clearer error than a broker that is down" {
     for clear in [Error.Broker(58), Error.UnsupportedVersion, Error.UnverifiedBroker, Error.Certificate(.Expired)] {
-        for down in [Error.TimedOut, Error.HostNotFound, Error.Closed, Error.Malformed] {
+        for down in [Error.TimedOut, Error.HostNotFound, Error.Closed, Error.Malformed, Error.TlsAlert(80)] {
             assert clearer(.Some(clear), down) == clear && clearer(.Some(down), clear) == clear
         }
         assert clearer(.None, clear) == clear && clearer(.Some(clear), .Broker(33)) == .Broker(33)
@@ -385,29 +385,74 @@ test "the settings in an answer" {
     assert t.value("a") == .Some("1") && t.value("c") is .None && t.value("b") is .None
 }
 
-test "read and change the settings of topics" {
+test "read the settings of topics" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let a = admin()
         defer a.close()
+        // Any broker can answer, and it stays with the same one.
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
         let one = fake_broker(mut a.cluster, 1)?
         defer one.close()
         assert a.topic_settings([])?.is_empty() && a.change_settings([])?.is_empty()
 
-        one.answer(metadata_with(TOPIC_ID, [1, 1]))
-        one.answer(settings_answer([("t", 0, "")]))
-        assert a.topic_settings(["t"])? == [settings_of("t")]
-        let sent = one.requests_with_version()?
+        for _ in 0..2 {
+            two.answer(settings_answer([("t", 0, "")]))
+            assert a.topic_settings(["t"])? == [settings_of("t")]
+        }
+        let sent = two.requests_with_version()?
         assert sent.len() == 2 && sent[1] == (DESCRIBE_CONFIGS, 4, b"\x02\x02\x02t\x00\x00\x00\x00\x00".to_vec())
 
+        // Broker 2 closed its connection, so it does not get the request.
+        std.sys.Net.shutdown_write(two.fd)?
+        one.answer(settings_answer([("t", 0, "")]))
+        assert a.topic_settings(["t"])? == [settings_of("t")] && two.requests()?.is_empty()
+
         // It is safe to ask again. Without an answer, it needs a new connection, which is not possible here.
-        a.cluster.nodes.truncate(1)
-        one.answer(without_controller())
-        one.answer(metadata_with(TOPIC_ID, [1, 1]))
         let error: Option<Error> = try {
             let _ = a.topic_settings(["t"])?
             .None
         } catch { e => .Some(e) }
-        assert error == .Some(.HostNotFound) && one.requests()?.len() == 3
+        assert error == .Some(.HostNotFound) && one.requests()?.len() == 2
+    }
+}
+
+test "a clear error of one broker, and another broker is down" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The simulation does not find broker 2.
+        let c = two_brokers()
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let until = deadline_after(1000)
+
+        // TRANSACTIONAL_ID_AUTHORIZATION_FAILED.
+        let refused = coordinator_is(1)
+        refused[refused.len() - 4] = 53
+        one.answer(refused)
+        let coordinator: Option<Error> = try {
+            let _ = c.find_coordinator(.Transaction, "g", until)?
+            .None
+        } catch { e => .Some(e) }
+        assert coordinator == .Some(.Broker(53))
+
+        // The broker does not have the request.
+        c.peers[0].conn.apis = []
+        let id: Option<Error> = try {
+            let _ = c.init_producer_id(until)?
+            .None
+        } catch { e => .Some(e) }
+        assert id == .Some(.UnsupportedVersion)
+
+        // Without any broker.
+        c.nodes = []
+        std.sys.Net.shutdown_write(one.fd)?
+        c.check_peers()
+        let nobody: Option<Error> = try {
+            let _ = c.find_coordinator(.Transaction, "g", until)?
+            .None
+        } catch { e => .Some(e) }
+        assert nobody == .Some(.Broker(COORDINATOR_NOT_AVAILABLE))
     }
 }
 

@@ -48,6 +48,7 @@ priv fn test_admin()
     let m = a.metadata(["admin-a"])?
     for p in m.topics[0].partitions {
         assert p.replicas.len() == 2 && p.replicas[0] == p.leader && p.replicas[0] != p.replicas[1]
+        assert p.in_sync.contains(p.leader)
     }
     test_settings(mut a)?
     let settings = in_container("${TOOLS}/kafka-topics.sh ${SERVER} --describe --topic admin-a")?
@@ -86,6 +87,9 @@ priv fn test_settings(mut a: kafka.Admin)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { kafka.Error }
 {
+    for (name, own) in [("admin-a", ["cleanup.policy", "retention.ms"].to_vec()), ("admin-d", [])] {
+        let _ = settings_after(mut a, name, own)?
+    }
     let all = a.topic_settings(["admin-x", "admin-a", "admin-d"])?
     assert all[0].topic == "admin-x" && all[0].error is .Some(e) && e.code == UNKNOWN_TOPIC && all[0].settings.is_empty()
     assert all[1].topic == "admin-a" && all[1].error is .None && own_settings(all[1]) == ["cleanup.policy", "retention.ms"]
@@ -102,14 +106,13 @@ priv fn test_settings(mut a: kafka.Admin)
     check_results(a.change_settings(changes, .OnlyCheck)?, want)
     assert own_settings(a.topic_settings(["admin-d"])?[0]).is_empty()
     check_results(a.change_settings(changes)?, want)
-    settings_after(mut a, "admin-d", ["max.message.bytes", "retention.ms"])?
-    let changed = a.topic_settings(["admin-d", "admin-a"])?
-    assert changed[0].value("retention.ms") == .Some("1000") && changed[0].value("max.message.bytes") == .Some("2000")
-    assert changed[1].value("retention.ms") == .Some("86400000")
+    let changed = settings_after(mut a, "admin-d", ["max.message.bytes", "retention.ms"])?
+    assert changed.value("retention.ms") == .Some("1000") && changed.value("max.message.bytes") == .Some("2000")
+    assert a.topic_settings(["admin-a"])?[0].value("retention.ms") == .Some("86400000")
 
     let back = [kafka.TopicChange { topic: "admin-d", reset: ["retention.ms"] }]
     check_results(a.change_settings(back)?, [(0, "admin-d")])
-    settings_after(mut a, "admin-d", ["max.message.bytes"])?
+    assert settings_after(mut a, "admin-d", ["max.message.bytes"])?.value("retention.ms") == .Some("-1")
 }
 
 /// The names of the settings with a value of the topic, sorted.
@@ -120,13 +123,15 @@ priv fn own_settings(t: kafka.TopicSettings) -> Vec<str> {
     names
 }
 
-/// Waits until a broker knows these settings of the topic.
-priv fn settings_after(mut a: kafka.Admin, topic: str, names: [str])
+/// Waits until a broker knows that these settings of the topic are its own. The next call can ask another broker.
+priv fn settings_after(mut a: kafka.Admin, topic: str, names: [str]) -> kafka.TopicSettings
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error }
 {
     for _ in 0..100 {
-        if own_settings(a.topic_settings([topic.clone()])?[0]) == names { return }
+        for t in move a.topic_settings([topic.clone()])? {
+            if t.error is .None && own_settings(t) == names { return t }
+        }
         std.sys.Clock.sleep(std.time.millis(100))
     }
     fail .TimedOut

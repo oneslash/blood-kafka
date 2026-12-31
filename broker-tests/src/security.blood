@@ -77,6 +77,16 @@ priv fn connect_error(host: str, config: kafka.Config) -> Option<kafka.Error>
     } catch { e => .Some(e) }
 }
 
+priv fn open_error(move hosts: Vec<str>, move config: kafka.Config) -> Option<kafka.Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let a = kafka.Admin.open(kafka.AdminConfig { hosts, connection: config })?
+        a.close()
+        .None
+    } catch { e => .Some(e) }
+}
+
 priv fn refused_connections(trusted: kafka.Tls)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { kafka.Error }
@@ -91,6 +101,10 @@ priv fn refused_connections(trusted: kafka.Tls)
     // The broker expects TLS.
     config.tls = .None
     assert connect_error(HOST, config) is .Some(_)
+
+    // No broker listens on port 1. The wrong password is the more useful error.
+    let hosts: Vec<str> = ["${HOST}:${SECURE_PORT}", "${HOST}:1"]
+    assert open_error(move hosts, secure(trusted, .Plain, "alice", "wrong")) == .Some(.Broker(LOGIN_FAILED))
 }
 
 /// Kafka closes a connection if it gets a request more than 2 seconds after the login.
