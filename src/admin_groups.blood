@@ -75,9 +75,10 @@ pub fn Admin.groups(mut a: Admin) -> Vec<GroupListing>
     fails { Error }
 {
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
         a.cluster.check_peers()
-        try { return a.cluster.groups(end_of_try(until))? } catch { e => wait_after(e, until)? }
+        try { return a.cluster.groups(end_of_try(until))? } catch { e => wait_after(mut last, e, until)? }
     }
 }
 
@@ -90,6 +91,7 @@ pub fn Admin.describe_groups(mut a: Admin, names: [str]) -> Vec<GroupDescription
     let done: Vec<GroupDescription> = []
     let left = without_copies(names)
     let until = a.until()
+    let last: Option<Error> = .None
     while !left.is_empty() {
         let (answers, problem) = a.ask_coordinators(left, end_of_try(until))
         // A group moves to another broker, and a later try can help.
@@ -100,7 +102,7 @@ pub fn Admin.describe_groups(mut a: Admin, names: [str]) -> Vec<GroupDescription
         left.retain { name => done.find_index({ d => d.group == name }) is .None }
         if left.is_empty() { break }
         if problem is .Some(e) {
-            wait_after(e, until)?
+            wait_after(mut last, e, until)?
         } else if can_wait(until) {
             sleep_until(deadline_after(TRY_AGAIN_MS))
         } else {

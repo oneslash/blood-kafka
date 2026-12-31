@@ -40,11 +40,12 @@ priv fn Admin.group_offsets_until(mut a: Admin, group: str, until: u64) -> Vec<G
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    let last: Option<Error> = .None
     loop {
         try {
             let i = a.coordinator_peer(group, until)?
             return group_offsets_in(a.cluster.peers[i].conn.all_offsets(group)?)?
-        } catch { e => wait_after(e, until)? }
+        } catch { e => wait_after(mut last, e, until)? }
     }
 }
 
@@ -130,6 +131,7 @@ priv fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset]
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    let last: Option<Error> = .None
     loop {
         // Kafka did nothing until now, so all errors here are safe for a new try.
         let found: Result<u64, Error> = try { .Ok(a.coordinator_peer(group, until)?) } catch { e => .Err(e) }
@@ -148,7 +150,7 @@ priv fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset]
                 if !moving || !can_wait(until) { return results }
                 sleep_until(deadline_after(TRY_AGAIN_MS))
             }
-            .Err(e) => wait_after(e, until)?
+            .Err(e) => wait_after(mut last, e, until)?
         }
     }
 }
@@ -178,13 +180,15 @@ pub fn Admin.find_offsets(mut a: Admin, topics: [str], start: Start, isolation: 
     // No names would mean all topics.
     if names.is_empty() { return [] }
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
         try {
             let (found, problem) = a.try_find_offsets(names, time, isolation, end_of_try(until))?
             let .Some(e) = problem else { return found }
+            last = error_after(last, e)
             if !can_wait(until) { fail e }
             sleep_until(deadline_after(TRY_AGAIN_MS))
-        } catch { e => wait_after(e, until)? }
+        } catch { e => wait_after(mut last, e, until)? }
     }
 }
 

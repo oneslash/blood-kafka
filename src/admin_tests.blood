@@ -262,7 +262,9 @@ test "the login of the controller ends while the client asks for it" {
             a.cluster.peers[2].conn.login_until = deadline_after(50)
             if !slow { three.answer(without_controller()) }
             for _ in 0..20 { two.answer(metadata_with(TOPIC_ID, [1, 1])) }
-            assert delete(mut a, ["a"]) == .Err(.HostNotFound)
+            // The code of the first try says more than the lost connections after it.
+            let want: Error = if slow { .HostNotFound } else { .Broker(LEADER_NOT_AVAILABLE) }
+            assert delete(mut a, ["a"]) == .Err(want)
             assert one.requests()?.is_empty()
         }
     }

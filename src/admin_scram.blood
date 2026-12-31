@@ -82,11 +82,12 @@ pub fn Admin.scram_passwords(mut a: Admin, user: Option<str> = .None) -> Vec<Scr
     }
     write_no_tags(mut w)
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
         try {
             let i = a.open_peer(until)?
             return decode_scram_passwords(user, a.cluster.peers[i].conn.ask(DESCRIBE_SCRAM, 0, 0, w.view_of())?)?
-        } catch { e => wait_after(e, until)? }
+        } catch { e => wait_after(mut last, e, until)? }
     }
 }
 

@@ -95,11 +95,12 @@ pub fn Admin.quotas(mut a: Admin, filter: QuotaFilter = QuotaFilter {}) -> Vec<Q
     let w = std.bytes.Bytes.new()
     write_quota_filter(mut w, filter)?
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
         try {
             let i = a.open_peer(until)?
             return decode_quotas(a.cluster.peers[i].conn.ask(DESCRIBE_QUOTAS, 1, 1, w.view_of())?)?
-        } catch { e => wait_after(e, until)? }
+        } catch { e => wait_after(mut last, e, until)? }
     }
 }
 

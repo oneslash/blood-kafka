@@ -128,11 +128,12 @@ pub fn Admin.access_rules(mut a: Admin, filter: AccessFilter = AccessFilter {}) 
     write_access_filter(mut w, filter)?
     let version: i16 = match filter.kind { .Some(k) => k.first_version(), .None => 2 }
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
         try {
             let i = a.open_peer(until)?
             return decode_access_rules(a.cluster.peers[i].conn.ask(DESCRIBE_ACLS, version, 3, w.view_of())?)?
-        } catch { e => wait_after(e, until)? }
+        } catch { e => wait_after(mut last, e, until)? }
     }
 }
 

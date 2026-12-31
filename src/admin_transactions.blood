@@ -70,13 +70,14 @@ pub fn Admin.transactions(mut a: Admin) -> Vec<TransactionListing>
     fails { Error }
 {
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
         a.cluster.check_peers()
         try {
             let end = end_of_try(until)
             let brokers = a.cluster.broker_ids(end)?
             return a.cluster.transactions(brokers, [], end)?
-        } catch { e => wait_after(e, until)? }
+        } catch { e => wait_after(mut last, e, until)? }
     }
 }
 
@@ -88,6 +89,7 @@ pub fn Admin.describe_transactions(mut a: Admin, ids: [str]) -> Vec<TransactionD
     let names = without_copies(ids)
     if names.is_empty() { return [] }
     let until = a.until()
+    let last: Option<Error> = .None
     let all: Vec<TransactionDescription> = loop {
         try {
             let found = a.try_describe_transactions(names, end_of_try(until))?
@@ -95,7 +97,7 @@ pub fn Admin.describe_transactions(mut a: Admin, ids: [str]) -> Vec<TransactionD
             let moves = found.find_index({ d => d.error is .Some(e) && is_moving(.Broker(e.code)) }) is .Some(_)
             if !moves || !can_wait(until) { break move found }
             sleep_until(deadline_after(TRY_AGAIN_MS))
-        } catch { e => wait_after(e, until)? }
+        } catch { e => wait_after(mut last, e, until)? }
     }
     let results: Vec<TransactionDescription> = []
     for id in ids {
@@ -120,8 +122,11 @@ pub fn Admin.open_transactions(mut a: Admin, topics: [str]) -> Vec<OpenTransacti
     // No names would mean all topics.
     if names.is_empty() { return [] }
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
-        try { return a.try_open_transactions(names, end_of_try(until))? } catch { e => wait_for_leader(e, until)? }
+        try { return a.try_open_transactions(names, end_of_try(until))? } catch {
+            e => wait_for_leader(mut last, e, until)?
+        }
     }
 }
 
@@ -150,9 +155,10 @@ pub fn Admin.hanging_transactions(mut a: Admin, topics: [str], min_age_ms: u64 =
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
     let newest = now_ms - std.num.min(min_age_ms, std.i64.MAX.to_u64()).to_i64()
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
         try { return a.try_hanging_transactions(names, newest, end_of_try(until))? } catch {
-            e => wait_for_leader(e, until)?
+            e => wait_for_leader(mut last, e, until)?
         }
     }
 }
@@ -178,9 +184,10 @@ pub fn Admin.abort_transaction(mut a: Admin, t: OpenTransaction) -> bool
     fails { Error }
 {
     let until = a.until()
+    let last: Option<Error> = .None
     let found: Option<(u64, OpenTransaction)> = loop {
         // This changes nothing, so all errors here are safe for a new try.
-        try { break a.leader_with(t, end_of_try(until))? } catch { e => wait_for_leader(e, until)? }
+        try { break a.leader_with(t, end_of_try(until))? } catch { e => wait_for_leader(mut last, e, until)? }
     }
     let .Some((i, now)) = found else { return false }
     a.cluster.peers[i].conn.until = until
@@ -191,9 +198,10 @@ pub fn Admin.abort_transaction(mut a: Admin, t: OpenTransaction) -> bool
 }
 
 /// Same as `wait_after`, but also waits for a new leader of a partition. Without 3 (unknown topic), which can be final.
-priv fn wait_for_leader(e: Error, until: u64) needs { std.sys.Clock } fails { Error } {
+priv fn wait_for_leader(mut last: Option<Error>, e: Error, until: u64) needs { std.sys.Clock } fails { Error } {
     let is_new_leader = is_partition_moving(e) && e != .Broker(UNKNOWN_TOPIC_OR_PARTITION)
-    if !can_help(e) && !is_new_leader || !can_wait(until) { fail e }
+    last = error_after(last, e)
+    if !can_help(e) && !is_new_leader || !can_wait(until) { fail last ?? e }
     sleep_until(deadline_after(TRY_AGAIN_MS))
 }
 

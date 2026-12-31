@@ -78,11 +78,12 @@ pub fn Admin.cluster_info(mut a: Admin) -> ClusterInfo
     fails { Error }
 {
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
         try {
             let i = a.open_peer(until)?
             return a.cluster.peers[i].conn.cluster_info()?
-        } catch { e => wait_after(e, until)? }
+        } catch { e => wait_after(mut last, e, until)? }
     }
 }
 
@@ -99,11 +100,12 @@ pub fn Admin.broker_settings(mut a: Admin, broker: Option<i32>) -> Vec<BrokerSet
     let w = std.bytes.Bytes.new()
     write_describe_settings(mut w, BROKER_RESOURCE, [name.clone()])
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
         try {
             let i = a.open_broker(broker, until)?
             return decode_broker_settings(name, a.cluster.peers[i].conn.ask(DESCRIBE_CONFIGS, 4, 4, w.view_of())?)?
-        } catch { e => wait_after(e, until)? }
+        } catch { e => wait_after(mut last, e, until)? }
     }
 }
 
@@ -130,6 +132,7 @@ pub fn Admin.change_broker_settings(mut a: Admin, change: BrokerChange, mode: Ad
     w.push_byte(if mode == .OnlyCheck { 1 } else { 0 })
     write_no_tags(mut w)
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
         // Kafka did nothing until now, so all errors here are safe for a new try.
         let found: Result<u64, Error> = try { .Ok(a.open_broker(change.broker, until)?) } catch { e => .Err(e) }
@@ -139,7 +142,7 @@ pub fn Admin.change_broker_settings(mut a: Admin, change: BrokerChange, mode: Ad
                 let frame = a.cluster.peers[i].conn.ask(INCREMENTAL_ALTER_CONFIGS, 1, 1, w.view_of())?
                 return decode_broker_change(name, frame)?
             }
-            .Err(e) => wait_after(e, until)?
+            .Err(e) => wait_after(mut last, e, until)?
         }
     }
 }
