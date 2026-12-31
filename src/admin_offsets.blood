@@ -132,8 +132,9 @@ priv fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset]
     fails { Error }
 {
     let last: Option<Error> = .None
+    let answered: Vec<GroupOffsetResult> = []
     loop {
-        // Kafka did nothing until now, so all errors here are safe for a new try.
+        // All errors here come before the request, so they are safe for a new try.
         let found: Result<u64, Error> = try { .Ok(a.coordinator_peer(group, until)?) } catch { e => .Err(e) }
         match found {
             .Ok(i) => {
@@ -143,14 +144,25 @@ priv fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset]
                     .Delete => a.cluster.peers[i].conn.offset_delete(group, wanted)?,
                 }
                 let results = offset_results(wanted, answers)?
+                // Kafka did nothing this time, but it can have made the change in an earlier try.
+                for n in 0..answered.len() {
+                    if results[n].error == .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS)) {
+                        results[n].error = answered[n].error
+                    }
+                }
                 // Not after 7 and 15: Kafka uses them if it needed too much time, and it can still make the change.
                 let moving = results.find_index({ r =>
                     r.error is .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS | NOT_COORDINATOR))
                 }) is .Some(_)
                 if !moving || !can_wait(until) { return results }
+                answered = move results
                 sleep_until(deadline_after(TRY_AGAIN_MS))
             }
-            .Err(e) => wait_after(mut last, e, until)?
+            .Err(e) => wait_after(mut last, e, until) catch { e => {
+                // Kafka can have made the change, and only the answer to the last request says it.
+                if answered.is_empty() { fail e }
+                return answered
+            } }
         }
     }
 }
@@ -226,7 +238,7 @@ priv fn Admin.try_find_offsets(mut a: Admin, names: [str], time: i64, isolation:
                     fail e
                 }
             }
-        } catch { e => problem = .Some(temporary(e)?) }
+        } catch { e => problem = error_after(problem, temporary(e)?) }
     }
     sort_offsets(mut all)
     (move all, move problem)

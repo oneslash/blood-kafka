@@ -90,14 +90,20 @@ pub fn Admin.describe_transactions(mut a: Admin, ids: [str]) -> Vec<TransactionD
     if names.is_empty() { return [] }
     let until = a.until()
     let last: Option<Error> = .None
+    let moving: Vec<TransactionDescription> = []
     let all: Vec<TransactionDescription> = loop {
         try {
             let found = a.try_describe_transactions(names, end_of_try(until))?
             // An ID moves to another broker, and a later try can help. If not, the error code says why.
             let moves = found.find_index({ d => d.error is .Some(e) && is_moving(.Broker(e.code)) }) is .Some(_)
             if !moves || !can_wait(until) { break move found }
+            moving = move found
             sleep_until(deadline_after(TRY_AGAIN_MS))
-        } catch { e => wait_after(mut last, e, until)? }
+        } catch { e => wait_after(mut last, e, until) catch { e => {
+            // The codes of the last answer say why.
+            if moving.is_empty() || !can_help(e) { fail e }
+            break move moving
+        } } }
     }
     let results: Vec<TransactionDescription> = []
     for id in ids {

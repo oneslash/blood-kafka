@@ -1,0 +1,248 @@
+/// The functions of the admin client try again until the time limit. These tests check which error is the result.
+namespace kafka
+
+test "a clear error, and no answer after it" {
+    // After 3 answers, the last tries find no broker. After 9 answers, the last try has no time.
+    for (answers, changes) in [(3u64, false), (3, true), (9, false), (9, true)] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            // The brokers do not know broker 3.
+            for _ in 0..answers { one.answer(metadata_with(TOPIC_ID, [1, 1])) }
+            if changes {
+                assert change_result(mut a, .Some(3)) == .Err(.Broker(LEADER_NOT_AVAILABLE))
+            } else {
+                assert settings_result(mut a, .Some(3)) == .Err(.Broker(LEADER_NOT_AVAILABLE))
+            }
+            // It did not stop at the first error.
+            assert one.requests()?.len() == answers + 1
+        }
+    }
+}
+
+test "a partition without a leader, and no answer after it" {
+    for transactions in [false, true] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            for _ in 0..3 { one.answer(metadata_with(TOPIC_ID, [-1])) }
+            let error = if transactions { open_transactions_error(mut a) } else { find_error(mut a, ["t"], .Latest) }
+            assert error == .Some(.Broker(LEADER_NOT_AVAILABLE))
+            assert one.requests()?.len() == 4
+        }
+    }
+}
+
+test "a partition with a new leader, and no answer after it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(producers_in([(0, NOT_LEADER, [])]))
+        assert open_transactions_error(mut a) == .Some(.Broker(NOT_LEADER))
+        assert one.requests()?.len() == 3
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // The leader of the other partition does not answer in the same try.
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        one.answer(found([(0, NOT_LEADER, -1)]))
+        assert find_error(mut a, ["t"], .Latest) == .Some(.Broker(NOT_LEADER))
+        assert two.requests()?.len() == 1
+    }
+}
+
+test "an error that ends the tries is the result" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        one.answer(metadata_with(TOPIC_ID, [-1]))
+        // Another topic.
+        one.answer(metadata_with(TOPIC_ID, [1], "u"))
+        assert open_transactions_error(mut a) == .Some(.Malformed)
+        assert one.requests()?.len() == 2
+        one.answer(without_controller())
+        // The controller is not in the answers, so they are too short.
+        let short = b"\x00\x00\x00\x00\x00\x01\x00"
+        one.answer(short)
+        two.answer(short)
+        assert delete(mut a, ["a"]) == .Err(.UnexpectedEof)
+        assert one.requests()?.len() == 2
+
+        // Also after an answer that says to try again.
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(changed(DELETE_TOPICS, [("a", NOT_CONTROLLER, "")]))
+        one.answer(short)
+        two.answer(short)
+        assert delete(mut a, ["a"]) == .Err(.UnexpectedEof)
+        one.answer(coordinators([("a", 0, COORDINATOR_NOT_AVAILABLE)]))
+        one.answer(coordinators([("b", 1, 0)]))
+        assert describe_error(mut a, ["a"]) == .Some(.Malformed)
+        one.answer(coordinators([("a", 0, COORDINATOR_NOT_AVAILABLE)]))
+        one.answer(coordinators([("b", 1, 0)]))
+        let error: Option<Error> = try {
+            let _ = a.describe_transactions(["a"])?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.Malformed)
+        assert one.requests()?.len() == 7
+    }
+}
+
+test "a change without an answer, after a clear error" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // The first try did not send the change, but the second one did. So Kafka can have made it.
+        one.answer(without_controller())
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        assert delete(mut a, ["a"]) == .Err(.TimedOut)
+        let sent = one.requests()?
+        assert sent.len() == 3 && sent[2].0 == DELETE_TOPICS
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(coordinators([("g", 0, COORDINATOR_NOT_AVAILABLE)]))
+        one.answer(coordinators([("g", 1, 0)]))
+        assert set_error_of(mut a, [at("t", 0, 5)]) == .Some(.TimedOut)
+        let sent = one.requests()?
+        assert sent.len() == 3 && sent[2].0 == OFFSET_COMMIT
+    }
+}
+
+test "the controller moves, and no answer after it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // An older error is not the result either.
+        one.answer(without_controller())
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(changed(DELETE_TOPICS, [("a", NOT_CONTROLLER, "")]))
+        assert delete(mut a, ["a"]) == .Ok([refused_topic("a", NOT_CONTROLLER, "")])
+        assert one.requests()?.len() == 4
+    }
+}
+
+test "Kafka can have changed the offsets, and no answer after it" {
+    // The codes for two partitions in the answers, and the codes of the result.
+    let cases: Vec<(Vec<(i16, i16)>, (i16, i16))> = [
+        ([(NOT_COORDINATOR, NOT_COORDINATOR)], (NOT_COORDINATOR, NOT_COORDINATOR)),
+        ([(0, COORDINATOR_LOAD_IN_PROGRESS)], (0, COORDINATOR_LOAD_IN_PROGRESS)),
+        // The new coordinator does nothing while it loads, but the old one can have made the change.
+        (
+            [(0, NOT_COORDINATOR), (COORDINATOR_LOAD_IN_PROGRESS, COORDINATOR_LOAD_IN_PROGRESS)],
+            (0, NOT_COORDINATOR),
+        ),
+        ([(NOT_COORDINATOR, NOT_COORDINATOR), (0, COORDINATOR_LOAD_IN_PROGRESS)], (0, NOT_COORDINATOR)),
+    ]
+    for (answers, want) in cases {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            // This error is older than the change.
+            one.answer(coordinators([("g", 0, COORDINATOR_LOAD_IN_PROGRESS)]))
+            for (first, second) in answers {
+                one.answer(coordinators([("g", 1, 0)]))
+                one.answer(offsets_set([("t", 0, first), ("t", 1, second)]))
+            }
+            let results = a.set_group_offsets("g", [at("t", 0, 5), at("t", 1, 6)])?
+            assert results == [change("t", 0, want.0), change("t", 1, want.1)]
+            assert one.requests()?.len() == 1 + 2 * answers.len() + 1
+        }
+    }
+}
+
+test "a coordinator moves, and no answer after it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // "b" has its answer in the first try.
+        one.answer(coordinators([("a", 0, COORDINATOR_NOT_AVAILABLE), ("b", 1, 0)]))
+        one.answer(new_groups(1, [("b", 0)]))
+        assert a.describe_groups(["a", "b"])? == [refused_group("a", COORDINATOR_NOT_AVAILABLE, "why"), new_group("b")]
+        assert one.requests()?.len() == 3
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // Without an answer for "b", some groups would be missing.
+        one.answer(coordinators([("a", 0, COORDINATOR_NOT_AVAILABLE), ("b", 1, 0)]))
+        assert describe_error(mut a, ["a", "b"]) is .Some(.TimedOut | .HostNotFound)
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(coordinators([("a", 1, 0)]))
+        one.answer(transactions_described([("a", NOT_COORDINATOR, 0, [])]))
+        assert a.describe_transactions(["a"])? == [no_description("a", NOT_COORDINATOR)]
+        assert one.requests()?.len() == 3
+    }
+}
+
+test "only the newest code of a group that moves" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(coordinators([("a", 0, COORDINATOR_NOT_AVAILABLE)]))
+        one.answer(coordinators([("a", 0, COORDINATOR_LOAD_IN_PROGRESS)]))
+        assert a.describe_groups(["a"])? == [refused_group("a", COORDINATOR_LOAD_IN_PROGRESS, "why")]
+        assert one.requests()?.len() == 3
+    }
+}
+
+test "nobody says where the coordinator is" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        for _ in 0..3 { one.answer(coordinators([("g", 0, COORDINATOR_NOT_AVAILABLE)])) }
+        assert set_error_of(mut a, [at("t", 0, 5)]) == .Some(.Broker(COORDINATOR_NOT_AVAILABLE))
+        assert one.requests()?.len() == 4
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let error: Option<Error> = try {
+            let _ = a.describe_transactions(["a"])?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.HostNotFound)
+    }
+}

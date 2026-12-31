@@ -283,6 +283,7 @@ priv fn Admin.change(mut a: Admin, api_key: i16, names: [str], topics: [u8], mod
     if names.is_empty() { return [] }
     let until = a.until()
     let last: Option<Error> = .None
+    let answered: Vec<TopicResult> = []
     loop {
         // Kafka did nothing until now, so all errors here are safe for a new try.
         let found: Result<u64, Error> = try { .Ok(a.cluster.controller(end_of_try(until))?) } catch { e => .Err(e) }
@@ -294,9 +295,14 @@ priv fn Admin.change(mut a: Admin, api_key: i16, names: [str], topics: [u8], mod
                 // The controller moved to another broker, which did not get the request.
                 let moved = results.find_index({ r => !(r.error is .Some(e) && e.code == NOT_CONTROLLER) }) is .None
                 if !moved || !can_wait(until) { return results }
+                answered = move results
                 sleep_until(deadline_after(TRY_AGAIN_MS))
             }
-            .Err(e) => wait_after(mut last, e, until)?
+            .Err(e) => wait_after(mut last, e, until) catch { e => {
+                // The answer to the last request says more.
+                if answered.is_empty() || !can_help(e) { fail e }
+                return answered
+            } }
         }
     }
 }

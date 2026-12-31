@@ -328,38 +328,3 @@ test "a slow or an old connection before the settings of a broker" {
         assert change_result(mut d, .Some(2)) is .Err(_) && second.requests()?.is_empty()
     }
 }
-
-test "a clear error, and no answer after it" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        for changes in [false, true] {
-            let a = admin()
-            defer a.close()
-            let one = fake_broker(mut a.cluster, 1)?
-            defer one.close()
-            // The brokers do not know broker 3. After this, nobody answers until the time limit. The code says more.
-            for _ in 0..3 { one.answer(metadata_with(TOPIC_ID, [1, 1])) }
-            if changes {
-                assert change_result(mut a, .Some(3)) == .Err(.Broker(LEADER_NOT_AVAILABLE))
-            } else {
-                assert settings_result(mut a, .Some(3)) == .Err(.Broker(LEADER_NOT_AVAILABLE))
-            }
-            // It did not stop at the first error.
-            assert one.requests()?.len() == 4
-        }
-    }
-}
-
-test "a partition without a leader, and no answer after it" {
-    for transactions in [false, true] {
-        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-            let a = admin()
-            defer a.close()
-            let one = fake_broker(mut a.cluster, 1)?
-            defer one.close()
-            for _ in 0..3 { one.answer(metadata_with(TOPIC_ID, [-1])) }
-            let error = if transactions { open_transactions_error(mut a) } else { find_error(mut a, ["t"], .Latest) }
-            assert error == .Some(.Broker(LEADER_NOT_AVAILABLE))
-            assert one.requests()?.len() == 4
-        }
-    }
-}
