@@ -1,7 +1,7 @@
 # blood-kafka
 
 A client for [Apache Kafka](https://kafka.apache.org/) in pure [Blood](https://github.com/anomalyco/blood),
-without C libraries. It has a producer, a consumer and an admin client for topics.
+without C libraries. It has a producer, a consumer and an admin client.
 
 > [!WARNING]
 > **Do not use this in production yet.** Blood is a very new language and still changes, its TLS
@@ -17,7 +17,8 @@ without C libraries. It has a producer, a consumer and an admin client for topic
   transaction.
 - **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. Kafka can share the
   partitions between the consumers of a group (Kafka 4.0 or newer), or you choose them.
-- **Topics**: an admin client creates and deletes topics, adds partitions, and reads and changes settings.
+- **Admin client**: creates and deletes topics, adds partitions, reads and changes settings, and lists, describes and
+  deletes groups.
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
@@ -384,6 +385,29 @@ pub fn main()
 - If a call fails with an error like `TimedOut` or `Closed`, Kafka can have done the work. Then the same call again
   can say that a topic exists (36), or that it does not exist (3) after `delete_topics`.
 - After a change, it can take a moment until all brokers know it.
+
+## List and delete groups
+
+The admin client of the last example also shows who reads your topics:
+
+```blood
+for g in admin.groups()? { std.sys.Stdio.eprintln("${g.name}: ${g.kind}, ${g.state}") }
+
+for d in admin.describe_groups(["billing"])? {
+    if d.error is .Some(e) { std.sys.Stdio.eprintln("${d.group}: ${e.message} (${e.code})") }
+    for m in d.members {
+        for t in m.topics { std.sys.Stdio.eprintln("${m.client_id} at ${m.host} reads ${t.topic} ${t.partitions}") }
+    }
+}
+
+let results = admin.delete_groups(["old-billing"])?
+```
+
+- `groups()` asks all brokers, and fails if one of them does not answer. If not, some groups would be missing.
+- `describe_groups` works for our consumers, for Java consumers, and for groups that only save offsets. Such a group
+  has no members, also while a consumer without `share_partitions` uses it.
+- `delete_groups` also deletes the saved offsets, and this cannot be undone. Kafka refuses it with the error code 68
+  if the group has members, and with 69 if the group does not exist.
 
 ## Monitoring
 

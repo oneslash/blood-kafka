@@ -61,6 +61,8 @@ pub fn broker_tests.main()
     test_exactly_once(can_share)?
     test_admin()?
     passed("our admin client creates, changes and deletes topics")
+    test_groups(can_share)?
+    passed("our admin client lists, describes and deletes groups")
     answer_is_late()?
     passed("the answer is late, and Kafka does not store the same record two times")
     broker_freezes(mut c)?

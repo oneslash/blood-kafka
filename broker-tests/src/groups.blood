@@ -1,0 +1,136 @@
+/// Our admin client lists, describes and deletes groups.
+namespace broker_tests
+
+priv const NON_EMPTY_GROUP: i16 = 68
+priv const GROUP_ID_NOT_FOUND: i16 = 69
+
+/// Three groups on one topic: one only saves offsets, one has a Java consumer, and one has our consumer.
+priv fn test_groups(can_share: bool)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
+    defer a.close()
+    let topic = kafka.NewTopic { name: "admin-h", partitions: .Some(3), replicas: .Some(2) }
+    check_results(a.create_topics([topic])?, [(0, "admin-h")])
+    // The next clients can ask any broker, so both must know the topic.
+    for host in ["localhost:19092", "localhost:19093"] {
+        let b = kafka.Admin.open(kafka.AdminConfig { hosts: [host.clone()] })?
+        defer b.close()
+        let _ = leaders_after(mut b, "admin-h", 3)?
+    }
+    {
+        let p = open_producer()?
+        defer p.close()
+        let _ = send_numbers(mut p, "admin-h", 1, 30)?
+        let c = open("admin-h", "admin-saved", .Earliest, kafka.FetchLimits {})?
+        defer c.close()
+        let _ = read(mut c, 30)?
+        c.commit()?
+    }
+    // The file has the process ID, so that we can stop the consumer.
+    let java = "${TOOLS}/kafka-console-consumer.sh ${SERVER} --topic admin-h --group admin-java"
+    let _ = in_container("nohup ${java} >/dev/null 2>&1 & echo $$! >/tmp/admin-java")?
+
+    let d = group_after(mut a, "admin-java", 3)?
+    assert d.members.len() == 1 && d.members[0].id.contains("console-consumer") && d.members[0].host.contains("/")
+    assert d.members[0].client_id == "console-consumer" && d.members[0].topics.len() == 1
+    let all = a.describe_groups(["admin-x", "admin-saved", "admin-java"])?
+    assert all[0].group == "admin-x" && all[0].error is .Some(e) && e.code == GROUP_ID_NOT_FOUND
+    assert all[1].group == "admin-saved" && all[1].error is .None && all[1].state == "Empty" && all[1].members.is_empty()
+    assert all[2] == d
+
+    let names = ["admin-java", "admin-saved"].to_vec()
+    if can_share {
+        our_group(mut a)?
+        let _ = group_after(mut a, "admin-new", 0)?
+        names = ["admin-java", "admin-new", "admin-saved"].to_vec()
+    }
+    let listed: Vec<str> = []
+    for g in a.groups()? {
+        if !std.text.starts_with(g.name, "admin-") { continue }
+        listed.push(g.name.clone())
+        // Our consumer left its group.
+        let want = if g.name == "admin-java" { "classic consumer Stable" } else if g.name == "admin-new" {
+            "consumer consumer Empty"
+        } else {
+            "classic  Empty"
+        }
+        let got = "${g.kind} ${g.protocol} ${g.state}"
+        if got != want { std.sys.Stdio.eprintln("${g}") }
+        assert got == want
+    }
+    assert listed == names
+
+    let want = [(NON_EMPTY_GROUP, "admin-java"), (GROUP_ID_NOT_FOUND, "admin-x"), (0i16, "admin-saved")]
+    check_groups(a.delete_groups(["admin-java", "admin-x", "admin-saved"])?, want)
+    // The consumer leaves the group before it ends.
+    let _ = in_container("kill $$(cat /tmp/admin-java)")?
+    let _ = group_after(mut a, "admin-java", 0)?
+    check_groups(a.delete_groups(["admin-java"])?, [(0, "admin-java")])
+    if can_share { check_groups(a.delete_groups(["admin-new"])?, [(0, "admin-new")]) }
+    for d in a.describe_groups(names)? { assert d.error is .Some(e) && e.code == GROUP_ID_NOT_FOUND }
+    for g in a.groups()? { assert !std.text.starts_with(g.name, "admin-") }
+    check_results(a.delete_topics(["admin-h"])?, [(0, "admin-h")])
+}
+
+/// Kafka shares the partitions of this group.
+priv fn our_group(mut a: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { kafka.Error }
+{
+    let c = kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:19092"],
+        topics: [kafka.ConsumerTopic { name: "admin-h" }],
+        start: .Earliest,
+        group: .Some("admin-new"),
+        share_partitions: true,
+        connection: kafka.Config { client_id: "our consumer" },
+    })?
+    defer c.close()
+    let ours = group_after(mut a, "admin-new", 3)?
+    // Kafka removes a silent consumer after 8 seconds.
+    c.keep_alive()?
+    assert ours.members.len() == 1 && ours.members[0].client_id == "our consumer"
+    // All kinds in one call. Kafka 4.0.0 can have a group two times in this answer.
+    let all = a.describe_groups(["admin-java", "admin-new", "admin-saved", "admin-x"])?
+    assert all[0].state == "Stable" && all[1] == ours && all[2].state == "Empty"
+    assert all[3].error is .Some(e) && e.code == GROUP_ID_NOT_FOUND
+    check_groups(a.delete_groups(["admin-new"])?, [(NON_EMPTY_GROUP, "admin-new")])
+}
+
+/// Waits until the members of the group have this number of partitions.
+priv fn group_after(mut a: kafka.Admin, name: str, count: u64) -> kafka.GroupDescription
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let state = if count == 0 { "Empty" } else { "Stable" }
+    for _ in 0..200 {
+        for d in move a.describe_groups([name.clone()])? {
+            let partitions: Vec<i32> = []
+            for m in d.members {
+                for t in m.topics {
+                    assert t.topic == "admin-h"
+                    for p in t.partitions { partitions.push(p) }
+                }
+            }
+            partitions.sort()
+            if d.error is .None && d.state == state && partitions.len() == count {
+                for i in 0..count { assert partitions[i] == i.to_i32() }
+                return d
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}
+
+priv fn check_groups(results: Vec<kafka.GroupResult>, want: [(i16, str)]) needs { std.sys.Stdio } {
+    let same = results.len() == want.len()
+    for i in 0..std.num.min(results.len(), want.len()) {
+        let code = if results[i].error is .Some(e) { e.code } else { 0 }
+        same = same && results[i].group == want[i].1 && code == want[i].0
+    }
+    if !same { for r in results { std.sys.Stdio.eprintln("${r}") } }
+    assert same
+}

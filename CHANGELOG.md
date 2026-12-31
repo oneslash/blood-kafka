@@ -13,6 +13,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 - **Transactions:** with `ProducerConfig.transactional_id`, consumers get all records between two calls of `Producer.commit`, or none of them. `Producer.abort` drops them. See "Send in a transaction" in the README.
 - **Exactly once:** `Producer.commit_with_offsets` saves the position of a consumer in the transaction with the results. See "Read, process and write exactly once" in the README.
 - **Topics:** `Admin` creates and deletes topics, adds partitions, and reads and changes the settings of topics. `Admin.stats` counts its connections, requests and bytes. See "Create and delete topics" in the README.
+- **Groups:** `Admin.groups` lists all groups, `Admin.describe_groups` returns the members of a group with their partitions, and `Admin.delete_groups` deletes groups with their saved offsets. See "List and delete groups" in the README.
 - **Monitoring:** `Producer.stats`, `SendQueue.stats` and `Consumer.stats` return counters for records, bytes, new tries, problems and connections. See "Monitoring" in the README.
 - `Consumer.seek_to_last_commit` goes back to the last commit, to read the same records again.
 - `PartitionMetadata.replicas` and `PartitionMetadata.in_sync` are the brokers with a copy of a partition.
@@ -36,6 +37,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 - The consumer does not return the records of aborted transactions any more. While a transaction is open, it waits with all later records of the partition, also with `Start.Latest`. For the old behaviour, use `isolation: .ReadUncommitted`. `Connection.fetch` still returns all records.
 - `Consumer.open` waits, for at most `connection.timeout_ms`, if a broker still creates the partitions of a new topic or if a partition gets a new leader. Before, it could fail at once with `Broker(6)`.
 - `Producer.send` tries again if the metadata says that a topic has no leader (`Broker(5)`), for example for a new topic. Before, it stopped at once with this error.
+- If one broker refuses the login, `Producer.send` asks the other brokers for a producer ID. Before, it could stop at once.
 - If a task is cancelled, for example with `with_timeout`, requests to Kafka end soon with `Closed`. Before, they waited until their time limit.
 
 ## [0.3.1] - 2026-12-30

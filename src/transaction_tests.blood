@@ -75,7 +75,7 @@ priv fn inits(current: Sequence) -> (i16, Vec<u8>) {
 
 priv fn finds() -> (i16, Vec<u8>) {
     let w = std.bytes.Bytes.new()
-    write_find_coordinator(mut w, .Transaction, "tx")
+    write_find_coordinators(mut w, .Transaction, ["tx"])
     (FIND_COORDINATOR, w.into_vec())
 }
 
@@ -159,7 +159,7 @@ test "the requests of a transaction" {
     write_init_producer_id(mut i, "tx", 60_000, at)
     assert i.view_of() == b"\x03tx\x00\x00\xea\x60\x00\x00\x00\x00\x00\x00\x1b\x58\x00\x03\x00"
     let f = std.bytes.Bytes.new()
-    write_find_coordinator(mut f, .Transaction, "tx")
+    write_find_coordinators(mut f, .Transaction, ["tx"])
     assert f.view_of() == b"\x01\x02\x03tx\x00"
 }
 

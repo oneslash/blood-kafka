@@ -274,10 +274,71 @@ fn Connection.find_coordinator(mut c: Connection, of: CoordinatorOf, key: str) -
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
+    only_address(c.find_coordinators(of, [key.clone()])?)?
+}
+
+/// The same for many groups or transactions. Each one has its own error.
+fn Connection.find_coordinators(mut c: Connection, of: CoordinatorOf, keys: [str]) -> Vec<Coordinator>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
     let version = common_version(c.apis, FIND_COORDINATOR, 4, 4)?
     let w = c.request(FIND_COORDINATOR, version)
-    write_find_coordinator(mut w, of, key)
-    decode_find_coordinator(c.round_trip(move w, 0)?)?
+    write_find_coordinators(mut w, of, keys)
+    decode_find_coordinators(c.round_trip(move w, 0)?)?
+}
+
+/// Asks for the groups of this broker. Call `receive_list_groups` before any other request.
+fn Connection.send_list_groups(mut c: Connection) -> Sent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, LIST_GROUPS, 5, 5)?
+    let w = c.request(LIST_GROUPS, version)
+    write_list_groups(mut w)
+    c.send_request(move w, 0)?
+}
+
+fn Connection.receive_list_groups(mut c: Connection, sent: Sent) -> Vec<GroupListing>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    decode_list_groups(c.receive_response(sent)?)?
+}
+
+/// Gets the state and the members of groups. This broker must be their coordinator.
+fn Connection.describe_groups(mut c: Connection, names: [str]) -> Vec<GroupDescription>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let done: Vec<GroupDescription> = []
+    // Before Kafka 4.0, there are only classic groups, and a broker can know this request but refuse it.
+    if c.apis.find_index({ api => api.api_key == CONSUMER_GROUP_DESCRIBE }) is .Some(_) {
+        let version = common_version(c.apis, CONSUMER_GROUP_DESCRIBE, 0, 1)?
+        let w = c.request(CONSUMER_GROUP_DESCRIBE, version)
+        write_describe_groups(mut w, names)
+        done = new_groups_in(decode_consumer_groups(version, c.round_trip(move w, 0)?)?)
+    }
+    let classic: Vec<str> = []
+    for name in names { if done.find_index({ d => d.group == name }) is .None { classic.push(name.clone()) } }
+    if classic.is_empty() { return done }
+
+    let version = common_version(c.apis, DESCRIBE_GROUPS, 5, 5)?
+    let w = c.request(DESCRIBE_GROUPS, version)
+    write_describe_groups(mut w, classic)
+    for d in move decode_classic_groups(c.round_trip(move w, 0)?)? { done.push(move d) }
+    done
+}
+
+/// Deletes groups. This broker must be their coordinator. The answers have only the name and the error.
+fn Connection.delete_groups(mut c: Connection, names: [str]) -> Vec<GroupDescription>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, DELETE_GROUPS, 2, 2)?
+    let w = c.request(DELETE_GROUPS, version)
+    write_delete_groups(mut w, names)
+    decode_delete_groups(c.round_trip(move w, 0)?)?
 }
 
 /// Joins the group, or tells Kafka that the member still reads its partitions. This broker must be the
@@ -342,8 +403,8 @@ fn Connection.offset_commit(
     decode_offset_commit(version, c.round_trip(move w, 0)?)?
 }
 
-/// Creates or deletes topics, adds partitions, or changes settings. `topics` is the first part of the body. This broker must be the
-/// controller.
+/// Creates or deletes topics, adds partitions, or changes settings. `topics` is the first part of the body. This
+/// broker must be the controller.
 fn Connection.change_topics(mut c: Connection, api_key: i16, topics: [u8], mode: Option<AdminMode>) -> Vec<TopicResult>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }

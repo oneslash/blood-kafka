@@ -1,0 +1,447 @@
+/// Lists, describes and deletes groups.
+namespace kafka
+
+priv const DESCRIBE_GROUPS: i16 = 15
+priv const LIST_GROUPS: i16 = 16
+priv const DELETE_GROUPS: i16 = 42
+priv const CONSUMER_GROUP_DESCRIBE: i16 = 69
+
+/// The state of a classic group that does not exist.
+priv const DEAD: str = "Dead"
+
+/// From `Admin.groups`.
+@derive(Eq, Show)
+pub struct GroupListing {
+    pub name: str,
+    /// "consumer" if Kafka shares the partitions (`ConsumerConfig.share_partitions`), and "classic" if the members
+    /// do it themselves, or if the group only saves offsets. Kafka 4 has more kinds, for example "share".
+    pub kind: str,
+    /// "consumer" for groups of consumers. Other programs use groups too, for example with "connect". It is empty
+    /// for a group that only saves offsets.
+    pub protocol: str,
+    /// See `GroupDescription.state`.
+    pub state: str,
+}
+
+/// From `Admin.describe_groups`.
+@derive(Eq, Show)
+pub struct GroupDescription {
+    pub group: str,
+    /// "Stable" if all members have their partitions, and "Empty" without members. While Kafka moves partitions, it
+    /// is "Assigning" or "Reconciling", or for a classic group "PreparingRebalance" or "CompletingRebalance". It is
+    /// empty if there is an error.
+    pub state: str,
+    pub members: Vec<GroupMember>,
+    /// The error code is for example 69 if the group does not exist. It is -1 if a member of a classic group saved
+    /// its partitions in a format that we do not know.
+    pub error: Option<AdminError>,
+}
+
+/// A consumer in a group.
+@derive(Eq, Show)
+pub struct GroupMember {
+    /// Kafka or the consumer makes a new one for each member.
+    pub id: str,
+    /// The name that a member keeps after a restart (`group.instance.id`). Our consumers have none.
+    pub instance_id: Option<str>,
+    /// `Config.client_id` of the consumer.
+    pub client_id: str,
+    /// The address of the consumer, for example "/10.0.0.7".
+    pub host: str,
+    /// The partitions that Kafka gave to the member. Empty for groups with another protocol than "consumer".
+    pub topics: Vec<MemberTopic>,
+}
+
+@derive(Eq, Show)
+pub struct MemberTopic {
+    pub topic: str,
+    pub partitions: Vec<i32>,
+}
+
+@derive(Eq, Show)
+pub struct GroupResult {
+    pub group: str,
+    /// `.None` if it worked.
+    pub error: Option<AdminError>,
+}
+
+/// What to ask the coordinator of a group.
+@derive(Copy, Eq)
+priv enum GroupQuestion {
+    Describe,
+    Delete,
+}
+
+/// All groups of the cluster, sorted by name. Each broker knows only its own groups, so this asks all of them. It
+/// fails if one does not answer, because then some groups would be missing.
+pub fn Admin.groups(mut a: Admin) -> Vec<GroupListing>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let until = a.until()
+    loop {
+        a.cluster.check_peers()
+        try { return a.cluster.groups(end_of_try(until))? } catch { e => wait_after(e, until)? }
+    }
+}
+
+/// Gets the state and the members of these groups. The order is the same as in `names`, and each group has its own
+/// error. This is only for groups of consumers and other classic groups, not for the kind "share" or "streams".
+pub fn Admin.describe_groups(mut a: Admin, names: [str]) -> Vec<GroupDescription>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    a.ask_groups(names, .Describe)?
+}
+
+/// Deletes groups with all their saved offsets. This cannot be undone. Kafka does not delete a group with members:
+/// its result has the error code 68.
+pub fn Admin.delete_groups(mut a: Admin, names: [str]) -> Vec<GroupResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let results: Vec<GroupResult> = []
+    for d in move a.ask_groups(names, .Delete)? {
+        let GroupDescription { group, error, state: _, members: _ } = move d
+        results.push(GroupResult { group: move group, error: move error })
+    }
+    results
+}
+
+/// Asks the coordinators of the groups, and tries again while a group moves to another broker.
+priv fn Admin.ask_groups(mut a: Admin, names: [str], question: GroupQuestion) -> Vec<GroupDescription>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let done: Vec<GroupDescription> = []
+    let left: Vec<str> = []
+    for name in names { if !left.contains(name) { left.push(name.clone()) } }
+    let until = a.until()
+    while !left.is_empty() {
+        let end = end_of_try(until)
+        // Kafka did nothing for the groups in `moving`, and a later try can help.
+        let (answers, problem) = a.ask_coordinators(left, question, end, until)?
+        let moving: Vec<GroupDescription> = []
+        for d in move answers { if is_moving(d) { moving.push(move d) } else { done.push(move d) } }
+        left.retain { name => done.find_index({ d => d.group == name }) is .None }
+        if left.is_empty() { break }
+        if problem is .Some(e) {
+            wait_after(e, until)?
+        } else if can_wait(until) {
+            sleep_until(deadline_after(TRY_AGAIN_MS))
+        } else {
+            // The error codes say why.
+            for d in move moving { done.push(move d) }
+            break
+        }
+    }
+    let results: Vec<GroupDescription> = []
+    for name in names {
+        let .Some(i) = done.find_index { d => d.group == name } else { fail .Malformed }
+        results.push(done[i].clone())
+    }
+    results
+}
+
+/// One try. Returns the answers, and the problem if some groups have no answer.
+priv fn Admin.ask_coordinators(mut a: Admin, names: [str], question: GroupQuestion, end: u64, until: u64)
+    -> (Vec<GroupDescription>, Option<Error>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let answers: Vec<GroupDescription> = []
+    let problem: Option<Error> = .None
+    let brokers: Vec<(Address, Vec<str>)> = []
+    a.cluster.check_peers()
+    try {
+        let i = a.cluster.any(end)?
+        a.cluster.peers[i].conn.until = end
+        let found = a.cluster.peers[i].conn.find_coordinators(.Group, names)?
+        let keys: Vec<str> = []
+        for c in found { keys.push(c.key.clone()) }
+        check_names(names, keys)?
+        for c in move found {
+            let Coordinator { key, address, error } = move c
+            if move address is .Some(at) {
+                match brokers.find_index({ b => b.0 == at }) {
+                    .Some(b) => brokers[b].1.push(move key),
+                    .None => brokers.push((move at, [move key])),
+                }
+            } else {
+                answers.push(failed_group(move key, move error))
+            }
+        }
+    } catch { e => problem = .Some(e) }
+
+    for n in 0..brokers.len() {
+        // A delete can need more time than one try, and the others still get the rest.
+        let part = share(if question == .Delete { end_of_try(until) } else { end }, brokers.len() - n)
+        // This can be long after the last check. An error after the request would not say if Kafka did the work.
+        a.cluster.check_peers()
+        let connected: Result<u64, Error> = try { .Ok(a.cluster.peer(brokers[n].0, part)?) } catch { e => .Err(e) }
+        let i = match connected {
+            .Ok(i) => i,
+            .Err(e) => {
+                problem = .Some(clearer(problem, e))
+                continue
+            }
+        }
+        if question == .Delete {
+            a.cluster.peers[i].conn.until = until
+            let deleted = a.cluster.peers[i].conn.delete_groups(brokers[n].1)?
+            check_answers(brokers[n].1, deleted)?
+            for d in move deleted { answers.push(move d) }
+            continue
+        }
+        try {
+            let all = a.cluster.peers[i].conn.describe_groups(brokers[n].1)?
+            check_answers(brokers[n].1, all)?
+            for d in move all { answers.push(move d) }
+        } catch { e => problem = .Some(clearer(problem, e)) }
+    }
+    (move answers, problem)
+}
+
+/// Without this, a group that is not in the answer would be asked again, also for a delete.
+priv fn check_answers(names: [str], all: Vec<GroupDescription>) fails { Error } {
+    let answered: Vec<str> = []
+    for d in all { answered.push(d.group.clone()) }
+    check_names(names, answered)?
+}
+
+/// Each name must be in the answer one time. `names` has no name two times.
+priv fn check_names(names: [str], answered: Vec<str>) fails { Error } {
+    if answered.len() != names.len() { fail .Malformed }
+    for name in names { if !answered.contains(name) { fail .Malformed } }
+}
+
+/// Another broker or a later try can help.
+priv fn is_moving(d: GroupDescription) -> bool {
+    d.error is .Some(e)
+        && (e.code == COORDINATOR_LOAD_IN_PROGRESS || e.code == COORDINATOR_NOT_AVAILABLE || e.code == NOT_COORDINATOR)
+}
+
+priv fn failed_group(move group: str, move error: Option<AdminError>) -> GroupDescription {
+    GroupDescription { group: move group, state: "", members: [], error: move error }
+}
+
+/// Request body of ListGroups, v5.
+priv fn write_list_groups(mut w: std.bytes.Bytes) {
+    write_len(mut w, 0) // all states
+    write_len(mut w, 0) // all kinds
+    write_no_tags(mut w)
+}
+
+priv fn decode_list_groups(frame: [u8]) -> Vec<GroupListing> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let error_code = read_i16(mut r)?
+    let all: Vec<GroupListing> = []
+    for _ in 0..read_len(mut r)? {
+        let name = read_string(frame, mut r)?
+        let protocol = read_string(frame, mut r)?
+        let state = read_string(frame, mut r)?
+        let kind = read_string(frame, mut r)?
+        skip_tags(mut r)?
+        all.push(GroupListing { name: move name, kind: move kind, protocol: move protocol, state: move state })
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    if error_code != 0 { fail .Broker(error_code) }
+    all
+}
+
+/// Request body of ConsumerGroupDescribe v0 and v1, and of DescribeGroups v5.
+priv fn write_describe_groups(mut w: std.bytes.Bytes, names: [str]) {
+    write_len(mut w, names.len())
+    for name in names { write_bytes(mut w, name) }
+    w.push_byte(0) // not what we may do with the group
+    write_no_tags(mut w)
+}
+
+/// The answer to ConsumerGroupDescribe, v0 and v1.
+priv fn decode_consumer_groups(version: i16, frame: [u8]) -> Vec<GroupDescription> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let all: Vec<GroupDescription> = []
+    for _ in 0..read_len(mut r)? {
+        let code = read_i16(mut r)?
+        let message = read_nullable_string(frame, mut r)? ?? ""
+        let group = read_string(frame, mut r)?
+        let state = read_string(frame, mut r)?
+        let _epoch = read_i32(mut r)?
+        let _assignment_epoch = read_i32(mut r)?
+        skip_nullable(mut r)? // how Kafka shares the partitions
+        let members: Vec<GroupMember> = []
+        for _ in 0..read_len(mut r)? {
+            let id = read_string(frame, mut r)?
+            let instance_id = read_nullable_string(frame, mut r)?
+            skip_nullable(mut r)? // rack
+            let _epoch = read_i32(mut r)?
+            let client_id = read_string(frame, mut r)?
+            let host = read_string(frame, mut r)?
+            for _ in 0..read_len(mut r)? { skip_nullable(mut r)? } // the topics that it wants
+            skip_nullable(mut r)? // pattern for topic names
+            let topics = read_assignment(frame, mut r)?
+            // What it gets after the other members gave partitions back.
+            let _ = read_assignment(frame, mut r)?
+            if version >= 1 { let _kind = read_u8(mut r)? }
+            skip_tags(mut r)?
+            members.push(GroupMember {
+                id: move id,
+                instance_id: move instance_id,
+                client_id: move client_id,
+                host: move host,
+                topics: move topics,
+            })
+        }
+        let _operations = read_i32(mut r)?
+        skip_tags(mut r)?
+        all.push(described(move group, move state, move members, admin_error(code, move message)))
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    all
+}
+
+/// The groups that are not classic ones. If a broker of Kafka 4.0 has two of the groups, a group can be in the
+/// answer two times: one time with its members, and one time with an error, for example that it does not exist.
+priv fn new_groups_in(all: Vec<GroupDescription>) -> Vec<GroupDescription> {
+    let groups: Vec<GroupDescription> = []
+    for d in all { if d.error is .None { groups.push(d.clone()) } }
+    // All other errors count only without a description.
+    for d in all {
+        if d.error is .Some(e) && e.code != GROUP_ID_NOT_FOUND && e.code != UNSUPPORTED_VERSION
+            && groups.find_index({ g => g.group == d.group }) is .None
+        {
+            groups.push(d.clone())
+        }
+    }
+    groups
+}
+
+priv fn read_assignment(frame: [u8], mut r: std.bytes.Reader) -> Vec<MemberTopic> fails { Error } {
+    let topics: Vec<MemberTopic> = []
+    for _ in 0..read_len(mut r)? {
+        let _ = read_topic_id(mut r)?
+        let topic = read_string(frame, mut r)?
+        let partitions: Vec<i32> = []
+        for _ in 0..read_len(mut r)? { partitions.push(read_i32(mut r)?) }
+        skip_tags(mut r)?
+        topics.push(MemberTopic { topic: move topic, partitions: move partitions })
+    }
+    skip_tags(mut r)?
+    topics
+}
+
+/// The answer to DescribeGroups, v5.
+priv fn decode_classic_groups(frame: [u8]) -> Vec<GroupDescription> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let all: Vec<GroupDescription> = []
+    for _ in 0..read_len(mut r)? {
+        let code = read_i16(mut r)?
+        let group = read_string(frame, mut r)?
+        let state = read_string(frame, mut r)?
+        let protocol = read_string(frame, mut r)?
+        skip_nullable(mut r)? // how the members share the partitions
+        let members: Vec<GroupMember> = []
+        let message = ""
+        for _ in 0..read_len(mut r)? {
+            let id = read_string(frame, mut r)?
+            let instance_id = read_nullable_string(frame, mut r)?
+            let client_id = read_string(frame, mut r)?
+            let host = read_string(frame, mut r)?
+            skip_nullable(mut r)? // the topics that it wants
+            let span = read_span(mut r, read_len(mut r)?)?
+            let topics: Vec<MemberTopic> = []
+            // Other programs have their own format.
+            if code == 0 && protocol == "consumer" {
+                let read: Result<Vec<MemberTopic>, Error> = try {
+                    .Ok(classic_assignment(frame[span.from..span.to])?)
+                } catch { e => .Err(e) }
+                match move read {
+                    .Ok(all) => topics = move all,
+                    // The other groups are still fine.
+                    .Err(_) => {
+                        code = UNKNOWN_SERVER_ERROR
+                        message = "the partitions of the member ${id} have an unknown format"
+                    }
+                }
+            }
+            skip_tags(mut r)?
+            members.push(GroupMember {
+                id: move id,
+                instance_id: move instance_id,
+                client_id: move client_id,
+                host: move host,
+                topics: move topics,
+            })
+        }
+        let _operations = read_i32(mut r)?
+        skip_tags(mut r)?
+        // This version has no error code for it.
+        if code == 0 && state == DEAD { code = GROUP_ID_NOT_FOUND }
+        all.push(described(move group, move state, move members, admin_error(code, move message)))
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    all
+}
+
+/// The partitions of a member of a classic group, in the format of the Java consumer. The members write this
+/// themselves, and Kafka does not check it.
+priv fn classic_assignment(data: [u8]) -> Vec<MemberTopic> fails { Error } {
+    // The member does not have its partitions yet.
+    if data.is_empty() { return [] }
+    let r = std.bytes.Reader.new(data)
+    if read_i16(mut r)? < 0 { fail .Malformed } // the version
+    let topics: Vec<MemberTopic> = []
+    for _ in 0..read_count(mut r)? {
+        let size = read_i16(mut r)?
+        if size < 0 { fail .Malformed }
+        let s = read_span(mut r, size.to_u64())?
+        let topic = std.text.from_utf8_slice(data[s.from..s.to]) catch { std.Malformed { .. } => fail Error.Malformed }
+        let partitions: Vec<i32> = []
+        for _ in 0..read_count(mut r)? { partitions.push(read_i32(mut r)?) }
+        topics.push(MemberTopic { topic: move topic, partitions: move partitions })
+    }
+    // Newer versions can have more fields.
+    topics
+}
+
+/// The length of an array in the old format.
+priv fn read_count(mut r: std.bytes.Reader) -> i32 fails { Error } {
+    let count = read_i32(mut r)?
+    if count < 0 { fail .Malformed }
+    count
+}
+
+priv fn described(move group: str, move state: str, move members: Vec<GroupMember>, move error: Option<AdminError>)
+    -> GroupDescription
+{
+    if error is .Some(_) { return failed_group(move group, move error) }
+    GroupDescription { group: move group, state: move state, members: move members, error: .None }
+}
+
+/// Request body of DeleteGroups, v2.
+priv fn write_delete_groups(mut w: std.bytes.Bytes, names: [str]) {
+    write_len(mut w, names.len())
+    for name in names { write_bytes(mut w, name) }
+    write_no_tags(mut w)
+}
+
+priv fn decode_delete_groups(frame: [u8]) -> Vec<GroupDescription> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let all: Vec<GroupDescription> = []
+    for _ in 0..read_len(mut r)? {
+        let group = read_string(frame, mut r)?
+        let code = read_i16(mut r)?
+        skip_tags(mut r)?
+        all.push(failed_group(move group, admin_error(code, "")))
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    all
+}

@@ -104,7 +104,8 @@ priv fn test_settings(mut a: kafka.Admin)
     ]
     let want = [(0i16, "admin-d"), (UNKNOWN_TOPIC, "admin-x"), (INVALID_CONFIG, "admin-a")]
     check_results(a.change_settings(changes, .OnlyCheck)?, want)
-    assert own_settings(a.topic_settings(["admin-d"])?[0]).is_empty()
+    let same = a.topic_settings(["admin-d"])?
+    assert same[0].error is .None && own_settings(same[0]).is_empty() && same[0].value("retention.ms") == .Some("-1")
     check_results(a.change_settings(changes)?, want)
     let changed = settings_after(mut a, "admin-d", ["max.message.bytes", "retention.ms"])?
     assert changed.value("retention.ms") == .Some("1000") && changed.value("max.message.bytes") == .Some("2000")

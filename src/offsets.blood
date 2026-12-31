@@ -67,29 +67,49 @@ priv enum CoordinatorOf {
     Transaction,
 }
 
-/// `key` is the name of the group, or the transactional ID.
-priv fn write_find_coordinator(mut w: std.bytes.Bytes, of: CoordinatorOf, key: str) {
+/// The broker that keeps the state of `key`.
+priv struct Coordinator {
+    key: str,
+    /// `.None` if there is an error.
+    address: Option<Address>,
+    error: Option<AdminError>,
+}
+
+/// The keys are the names of groups, or transactional IDs.
+priv fn write_find_coordinators(mut w: std.bytes.Bytes, of: CoordinatorOf, keys: [str]) {
     w.push_byte(match of { .Group => 0, .Transaction => 1 })
-    write_len(mut w, 1)
-    write_bytes(mut w, key)
+    write_len(mut w, keys.len())
+    for key in keys { write_bytes(mut w, key) }
     write_no_tags(mut w)
 }
 
-priv fn decode_find_coordinator(frame: [u8]) -> Address fails { Error } {
+priv fn decode_find_coordinators(frame: [u8]) -> Vec<Coordinator> fails { Error } {
     let r = std.bytes.Reader.new(frame)
     skip_header(mut r)?
-    if read_len(mut r)? != 1 { fail .Malformed }
-    skip_nullable(mut r)? // the key
-    let _node_id = read_i32(mut r)?
-    let host = read_string(frame, mut r)?
-    let port = read_i32(mut r)?
-    let error_code = read_i16(mut r)?
-    skip_nullable(mut r)? // error message
-    skip_tags(mut r)?
+    let all: Vec<Coordinator> = []
+    for _ in 0..read_len(mut r)? {
+        let key = read_string(frame, mut r)?
+        let _node_id = read_i32(mut r)?
+        let host = read_string(frame, mut r)?
+        let port = read_i32(mut r)?
+        let error_code = read_i16(mut r)?
+        let message = read_nullable_string(frame, mut r)? ?? ""
+        skip_tags(mut r)?
+        // With an error, there is no address.
+        let at: Option<Address> = if error_code == 0 { .Some(address(move host, port)?) } else { .None }
+        all.push(Coordinator { key: move key, address: move at, error: admin_error(error_code, move message) })
+    }
     skip_tags(mut r)?
     if !r.is_empty() { fail .Malformed }
-    if error_code != 0 { fail .Broker(error_code) }
-    address(move host, port)?
+    all
+}
+
+/// The address in the answer for one key.
+priv fn only_address(all: Vec<Coordinator>) -> Address fails { Error } {
+    if all.len() != 1 { fail .Malformed }
+    if all[0].error is .Some(e) { fail .Broker(e.code) }
+    let .Some(a) = all[0].address.clone() else { fail .Malformed }
+    a
 }
 
 /// Does not use the offsets in `partitions`. This is v9 with a member, and v8 without one. With `stable`,
