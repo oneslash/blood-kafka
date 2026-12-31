@@ -6,44 +6,49 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
+Needs Blood 0.0.28.
+
 ### Added
 
-- **Consumer groups:** with `ConsumerConfig.share_partitions`, Kafka shares the partitions between the consumers of a group, and moves them if a consumer comes or goes. This needs Kafka 4.0 or newer. `Consumer.keep_alive` is for programs that need long for their records. See "Share the partitions of a group" in the README.
-- **Send in the background:** `SendQueue` takes single records from many tasks, and sends them together. `push` does not wait for Kafka, `send` returns the partition and the offset, and `flush` waits for all records before it. See "Send in the background" in the README.
-- **Transactions:** with `ProducerConfig.transactional_id`, consumers get all records between two calls of `Producer.commit`, or none of them. `Producer.abort` drops them. See "Send in a transaction" in the README.
-- **Exactly once:** `Producer.commit_with_offsets` saves the position of a consumer in the transaction with the results. See "Read, process and write exactly once" in the README.
-- **Topics:** `Admin` creates and deletes topics, adds partitions, and reads and changes the settings of topics. `Admin.stats` counts its connections, requests and bytes. See "Create and delete topics" in the README.
-- **Groups:** `Admin.groups` lists all groups, `Admin.describe_groups` returns the members of a group with their partitions, and `Admin.delete_groups` deletes groups with their saved offsets. See "List and delete groups" in the README.
-- **Offsets of groups:** `Admin.group_offsets` returns the saved offsets of a group, and `Admin.set_group_offsets` changes them, for example to read records again. `Admin.delete_group_offsets` deletes the offsets of topics that the group does not read any more. `Admin.find_offsets` returns the first offsets of topics, the last ones, or those at a time. See "List and delete groups" in the README.
-- **Access rules:** `Admin.access_rules` lists the access rules (ACLs) of Kafka, `Admin.add_access_rules` adds some, and `Admin.delete_access_rules` deletes them. See "Access rules" in the README.
-- **Brokers:** `Admin.cluster_info` lists the brokers of the cluster. `Admin.broker_settings` reads the settings of a broker, and `Admin.change_broker_settings` changes them for one broker or for all. See "Brokers and their settings" in the README.
-- **Limits for clients:** `Admin.quotas` lists the limits (quotas) of users, client IDs and IP addresses, and `Admin.change_quotas` changes them. See "Limits for clients" in the README.
-- **Delete old records:** `Admin.delete_records` deletes all records of a partition before an offset. See "Create and delete topics" in the README.
-- **Monitoring:** `Producer.stats`, `SendQueue.stats` and `Consumer.stats` return counters for records, bytes, new tries, problems and connections. See "Monitoring" in the README.
-- `Consumer.seek_to_last_commit` goes back to the last commit, to read the same records again.
-- `PartitionMetadata.replicas` and `PartitionMetadata.in_sync` are the brokers with a copy of a partition.
-- You can read the `topic`, `key` and `value` of a `ProducerRecord`.
-- **Start from a time:** `Start.Time` starts at the first record with this time or a later one. `Consumer.seek_all` moves all partitions to the start, to the end or to a time, also if the group has saved offsets.
-- `Consumer.partitions` returns the partitions of a consumer with their position, their end and the lag.
-- `ProducerRecord.partition` and `ProducerRecord.timestamp` choose the partition and the time of a record.
-- `FetchPartition.last_stable_offset` is the first offset of the oldest open transaction.
-- `ConsumerConfig.isolation` says if the consumer gets the records of open and aborted transactions.
+- **Consumer groups:** with `ConsumerConfig.share_partitions`, Kafka shares the partitions between the consumers of a group, and moves them if a consumer comes or goes. This needs Kafka 4.0 or newer. `Consumer.keep_alive` is for programs that need long for their records. See "Share the partitions of a group" in the README. ([#27](https://github.com/oneslash/blood-kafka/pull/27), [#28](https://github.com/oneslash/blood-kafka/pull/28))
+- **Send in the background:** `SendQueue` takes single records from many tasks, and sends them together. `push` does not wait for Kafka, `send` returns the partition and the offset, and `flush` waits for all records before it. See "Send in the background" in the README. ([#30](https://github.com/oneslash/blood-kafka/pull/30))
+- **Transactions:** with `ProducerConfig.transactional_id`, consumers get all records between two calls of `Producer.commit`, or none of them. `Producer.abort` drops them. See "Send in a transaction" in the README. ([#32](https://github.com/oneslash/blood-kafka/pull/32))
+- **Exactly once:** `Producer.commit_with_offsets` saves the position of a consumer in the transaction with the results. See "Read, process and write exactly once" in the README. ([#33](https://github.com/oneslash/blood-kafka/pull/33))
+- **Topics:** `Admin` creates and deletes topics, adds partitions, and reads and changes the settings of topics. `Admin.stats` counts its connections, requests and bytes. See "Create and delete topics" in the README. ([#35](https://github.com/oneslash/blood-kafka/pull/35), [#36](https://github.com/oneslash/blood-kafka/pull/36))
+- **Groups:** `Admin.groups` lists all groups, `Admin.describe_groups` returns the members of a group with their partitions, and `Admin.delete_groups` deletes groups with their saved offsets. See "List and delete groups" in the README. ([#37](https://github.com/oneslash/blood-kafka/pull/37), [#40](https://github.com/oneslash/blood-kafka/pull/40))
+- **Offsets of groups:** `Admin.group_offsets` returns the saved offsets of a group, and `Admin.set_group_offsets` changes them, for example to read records again. `Admin.delete_group_offsets` deletes the offsets of topics that the group does not read any more. `Admin.find_offsets` returns the first offsets of topics, the last ones, or those at a time. See "List and delete groups" in the README. ([#41](https://github.com/oneslash/blood-kafka/pull/41), [#42](https://github.com/oneslash/blood-kafka/pull/42), [#43](https://github.com/oneslash/blood-kafka/pull/43))
+- **Access rules:** `Admin.access_rules` lists the access rules (ACLs) of Kafka, `Admin.add_access_rules` adds some, and `Admin.delete_access_rules` deletes them. See "Access rules" in the README. ([#44](https://github.com/oneslash/blood-kafka/pull/44))
+- **Brokers:** `Admin.cluster_info` lists the brokers of the cluster. `Admin.broker_settings` reads the settings of a broker, and `Admin.change_broker_settings` changes them for one broker or for all. See "Brokers and their settings" in the README. ([#45](https://github.com/oneslash/blood-kafka/pull/45))
+- **Limits for clients:** `Admin.quotas` lists the limits (quotas) of users, client IDs and IP addresses, and `Admin.change_quotas` changes them. See "Limits for clients" in the README. ([#46](https://github.com/oneslash/blood-kafka/pull/46))
+- **Delete old records:** `Admin.delete_records` deletes all records of a partition before an offset. See "Create and delete topics" in the README. ([#38](https://github.com/oneslash/blood-kafka/pull/38))
+- **Monitoring:** `Producer.stats`, `SendQueue.stats` and `Consumer.stats` return counters for records, bytes, new tries, problems and connections. See "Monitoring" in the README. ([#34](https://github.com/oneslash/blood-kafka/pull/34))
+- `Consumer.seek_to_last_commit` goes back to the last commit, to read the same records again. ([#33](https://github.com/oneslash/blood-kafka/pull/33))
+- `PartitionMetadata.replicas` and `PartitionMetadata.in_sync` are the brokers with a copy of a partition. ([#36](https://github.com/oneslash/blood-kafka/pull/36))
+- `Metadata.controller` is a broker for changes of topics. ([#35](https://github.com/oneslash/blood-kafka/pull/35))
+- You can read the `topic`, `key` and `value` of a `ProducerRecord`. ([#30](https://github.com/oneslash/blood-kafka/pull/30))
+- **Start from a time:** `Start.Time` starts at the first record with this time or a later one. `Consumer.seek_all` moves all partitions to the start, to the end or to a time, also if the group has saved offsets. ([#31](https://github.com/oneslash/blood-kafka/pull/31))
+- `Consumer.partitions` returns the partitions of a consumer with their position, their end and the lag. ([#31](https://github.com/oneslash/blood-kafka/pull/31))
+- `ProducerRecord.partition` and `ProducerRecord.timestamp` choose the partition and the time of a record. ([#31](https://github.com/oneslash/blood-kafka/pull/31))
+- `FetchPartition.last_stable_offset` is the first offset of the oldest open transaction. ([#31](https://github.com/oneslash/blood-kafka/pull/31))
+- `ConsumerConfig.isolation` says if the consumer gets the records of open and aborted transactions. ([#26](https://github.com/oneslash/blood-kafka/pull/26))
 
 ### Changed
 
-- With `isolation: .ReadCommitted`, which is the default, a consumer waits for the saved offsets that are in an open transaction. Before, it started at the older offset.
-- `PartitionMetadata` is not `Copy` any more, because it has lists now. Use `.clone()`.
-- If one broker refuses the login or has a wrong certificate, and another one is down, you get the error of the first one. Before, it was often `TimedOut`.
-- `Start` has a new case, `Time`. If your code has a `match` for it, add this case.
-- `Consumer.close` needs `std.sys.Dns`, `std.sys.Clock` and `std.sys.Random` too, because it can leave a group. `Producer.close` needs them too, because it can abort a transaction.
+- With `isolation: .ReadCommitted`, which is the default, a consumer waits for the saved offsets that are in an open transaction. Before, it started at the older offset. If the transaction is open for longer than `connection.timeout_ms`, `Consumer.open` or `Consumer.poll` fails with `Broker(88)`. ([#33](https://github.com/oneslash/blood-kafka/pull/33))
+- `PartitionMetadata` is not `Copy` any more, because it has lists now. Use `.clone()`. ([#36](https://github.com/oneslash/blood-kafka/pull/36))
+- If one broker refuses the login or has a wrong certificate, and another one is down, you get the error of the first one. Before, it was often `TimedOut`. ([#35](https://github.com/oneslash/blood-kafka/pull/35), [#36](https://github.com/oneslash/blood-kafka/pull/36))
+- `Start` has a new case, `Time`. If your code has a `match` for it, add this case. ([#31](https://github.com/oneslash/blood-kafka/pull/31))
+- `Consumer.close` needs `std.sys.Dns`, `std.sys.Clock` and `std.sys.Random` too, because it can leave a group. `Producer.close` needs them too, because it can abort a transaction. ([#28](https://github.com/oneslash/blood-kafka/pull/28), [#32](https://github.com/oneslash/blood-kafka/pull/32))
 
 ### Fixed
 
-- The consumer does not return the records of aborted transactions any more. While a transaction is open, it waits with all later records of the partition, also with `Start.Latest`. For the old behaviour, use `isolation: .ReadUncommitted`. `Connection.fetch` still returns all records.
-- `Consumer.open` waits, for at most `connection.timeout_ms`, if a broker still creates the partitions of a new topic or if a partition gets a new leader. Before, it could fail at once with `Broker(6)`.
-- `Producer.send` tries again if the metadata says that a topic has no leader (`Broker(5)`), for example for a new topic. Before, it stopped at once with this error.
-- If one broker refuses the login, `Producer.send` asks the other brokers for a producer ID. Before, it could stop at once.
-- If a task is cancelled, for example with `with_timeout`, requests to Kafka end soon with `Closed`. Before, they waited until their time limit.
+- The consumer does not return the records of aborted transactions any more. While a transaction is open, it waits with all later records of the partition, also with `Start.Latest`. For the old behaviour, use `isolation: .ReadUncommitted`. `Connection.fetch` still returns all records. ([#26](https://github.com/oneslash/blood-kafka/pull/26))
+- `Consumer.open` waits, for at most `connection.timeout_ms`, if a broker still creates the partitions of a new topic or if a partition gets a new leader. Before, it could fail at once with `Broker(6)`. ([#29](https://github.com/oneslash/blood-kafka/pull/29))
+- `Producer.send` tries again if the metadata says that a topic has no leader (`Broker(5)`), for example for a new topic. Before, it stopped at once with this error. ([#30](https://github.com/oneslash/blood-kafka/pull/30))
+- If one broker refuses the login, `Producer.send` asks the other brokers for a producer ID. Before, it could stop at once. ([#37](https://github.com/oneslash/blood-kafka/pull/37))
+- If a task is cancelled, for example with `with_timeout`, requests to Kafka end soon with `Closed`. Before, they waited until their time limit. ([#30](https://github.com/oneslash/blood-kafka/pull/30))
 
 ## [0.3.1] - 2026-12-30
 

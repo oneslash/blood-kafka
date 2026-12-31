@@ -44,8 +44,8 @@ pub struct Metadata {
     /// Always 0 in v12.
     pub error_code: i16,
     pub brokers: Vec<Broker>,
-    /// The `node_id` of the broker that changes topics, or -1.
-    controller: i32,
+    /// The `node_id` of a broker for changes of topics, or -1.
+    pub controller: i32 = -1,
     pub topics: Vec<TopicMetadata>,
 }
 
