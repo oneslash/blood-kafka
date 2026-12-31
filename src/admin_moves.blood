@@ -14,7 +14,8 @@ pub struct PartitionMove {
     /// The `node_id` of each broker that must have a copy after the move. The first one is the preferred leader. The
     /// number of brokers can be another one than now.
     ///
-    /// `.None` stops a running move, and the partition goes back to its old brokers.
+    /// `.None` stops a running move, and the partition goes back to its old brokers. Their order can be another one
+    /// than before.
     pub brokers: Option<Vec<i32>>,
 }
 
@@ -46,7 +47,8 @@ pub enum LeaderElection {
     /// The first broker of the partition, if it has all records. This is safe.
     Preferred,
     /// Any broker with a copy, and only if the partition has no leader. **This can lose records:** those that the
-    /// new leader does not have are gone. Use it only if the brokers with all records do not come back.
+    /// new leader does not have are gone. Use it only if the brokers with all records do not come back. The setting
+    /// `unclean.leader.election.enable` does not prevent it.
     Unclean,
 }
 
@@ -54,17 +56,22 @@ pub enum LeaderElection {
 /// can also change the number of copies.
 ///
 /// This only starts the moves. Kafka copies the records in the background, and this can take long. A move is ready when
-/// `Admin.running_moves` does not list it any more. The producers and consumers can work during a move. A new move for
-/// the same partition replaces the running one.
+/// `Admin.running_moves` does not list it any more. The producers and consumers can work during a move. If the leader
+/// keeps its copy, it stays the leader, also if it is not the first broker any more. See `Admin.elect_leaders`.
+///
+/// **Do not start another move for a partition that still moves.** First stop the running one with `.None`. Kafka
+/// takes the other move, but it can mix the two: then the move never ends, or it ends with the wrong brokers. Only the
+/// same move again is safe.
 ///
 /// Each partition can be in `moves` only one time, else it fails with `InvalidInput` and starts nothing.
 ///
 /// Returns one result for each partition, in the order of `moves`, for example with the code 3 if the partition does
-/// not exist, 39 if a broker does not exist or is there two times, 85 if there is no move to stop, and 31 if you may
-/// not do this. After the codes 7 (Kafka needed too much time) and -1, Kafka can have started or stopped the move.
+/// not exist, 39 if a broker does not exist or is there two times, or if `brokers` is empty, 85 if there is no move to
+/// stop, and 31 if you may not do this. A stop can also fail with 39, if only the new brokers have all records. After
+/// the codes 7 (Kafka needed too much time) and -1, Kafka can have started or stopped the move.
 ///
 /// If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have done the work, and this function
-/// does not try again. You can make the same call again.
+/// does not try again. You can make the same call again. Then 85 can mean that the first call stopped the move.
 pub fn Admin.move_partitions(mut a: Admin, moves: [PartitionMove]) -> Vec<PartitionResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -73,15 +80,16 @@ pub fn Admin.move_partitions(mut a: Admin, moves: [PartitionMove]) -> Vec<Partit
     for m in moves { partitions.push((m.topic.clone(), m.partition)) }
     let topics = partitions_by_topic(partitions)?
     if topics.is_empty() { return [] }
+    let i = a.peer_for_change()?
     let w = std.bytes.Bytes.new()
-    write_i32(mut w, a.work_ms())
+    w.push_u32_be(a.cluster.peers[i].conn.work_ms()?)
     write_len(mut w, topics.len())
     for t in topics {
         write_bytes(mut w, moves[t[0]].topic)
         write_len(mut w, t.len())
-        for i in t {
-            write_i32(mut w, moves[i].partition)
-            match moves[i].brokers {
+        for m in t {
+            write_i32(mut w, moves[m].partition)
+            match moves[m].brokers {
                 .Some(brokers) => write_brokers(mut w, brokers),
                 .None => write_null(mut w),
             }
@@ -90,7 +98,7 @@ pub fn Admin.move_partitions(mut a: Admin, moves: [PartitionMove]) -> Vec<Partit
         write_no_tags(mut w)
     }
     write_no_tags(mut w)
-    decode_partition_results(partitions, true, a.ask_once(MOVE_PARTITIONS, 0, 0, w.view_of())?)?
+    decode_partition_results(partitions, true, a.cluster.peers[i].conn.ask(MOVE_PARTITIONS, 0, 0, w.view_of())?)?
 }
 
 /// Lists all moves that are not ready yet, in no fixed order. It fails with `Broker(31)` if you may not see them.
@@ -98,14 +106,14 @@ pub fn Admin.running_moves(mut a: Admin) -> Vec<RunningMove>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let w = std.bytes.Bytes.new()
-    write_i32(mut w, a.work_ms())
-    write_null(mut w) // all topics
-    write_no_tags(mut w)
     let until = a.until()
     loop {
         try {
             let i = a.open_peer(until)?
+            let w = std.bytes.Bytes.new()
+            w.push_u32_be(a.cluster.peers[i].conn.work_ms()?)
+            write_null(mut w) // all topics
+            write_no_tags(mut w)
             return decode_running_moves(a.cluster.peers[i].conn.ask(LIST_MOVES, 0, 0, w.view_of())?)?
         } catch { e => wait_after(e, until)? }
     }
@@ -125,7 +133,7 @@ pub fn Admin.running_moves(mut a: Admin) -> Vec<RunningMove>
 /// much time) and -1, Kafka can have elected the leader.
 ///
 /// If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have done the work, and this function
-/// does not try again. You can make the same call again.
+/// does not try again. You can make the same call again. Then 84 can mean that the first call elected the leader.
 pub fn Admin.elect_leaders(mut a: Admin, partitions: [(str, i32)], election: LeaderElection = .Preferred)
     -> Vec<PartitionResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
@@ -133,22 +141,20 @@ pub fn Admin.elect_leaders(mut a: Admin, partitions: [(str, i32)], election: Lea
 {
     let topics = partitions_by_topic(partitions)?
     if topics.is_empty() { return [] }
+    let i = a.peer_for_change()?
     let w = std.bytes.Bytes.new()
     w.push_byte(match election { .Preferred => 0, .Unclean => 1 })
     write_len(mut w, topics.len())
     for t in topics {
         write_bytes(mut w, partitions[t[0]].0)
         write_len(mut w, t.len())
-        for i in t { write_i32(mut w, partitions[i].1) }
+        for p in t { write_i32(mut w, partitions[p].1) }
         write_no_tags(mut w)
     }
-    write_i32(mut w, a.work_ms())
+    w.push_u32_be(a.cluster.peers[i].conn.work_ms()?)
     write_no_tags(mut w)
-    decode_partition_results(partitions, false, a.ask_once(ELECT_LEADERS, 2, 2, w.view_of())?)?
+    decode_partition_results(partitions, false, a.cluster.peers[i].conn.ask(ELECT_LEADERS, 2, 2, w.view_of())?)?
 }
-
-/// The time for Kafka to do the work. The other half is for the connection and the answer.
-priv fn Admin.work_ms(a: Admin) -> i32 { std.num.max(a.cluster.config.timeout_ms / 2, 1).to_i32() }
 
 /// The indexes of the partitions of each topic. Kafka does not check if a partition is there two times.
 priv fn partitions_by_topic(partitions: [(str, i32)]) -> Vec<Vec<u64>> fails { Error } {
@@ -189,17 +195,21 @@ priv fn decode_partition_results(partitions: [(str, i32)], has_text: bool, frame
     }
     skip_tags(mut r)?
     if !r.is_empty() { fail .Malformed }
-    // All partitions are different, so there is exactly one result for each.
-    if code == 0 && all.len() != partitions.len() { fail .Malformed }
     let results: Vec<PartitionResult> = []
+    let used = 0u64
     for (topic, partition) in partitions {
         let error = admin_error(code, message.clone())
         match all.find_index({ x => x.partition == partition && x.topic == topic }) {
-            .Some(i) => if all[i].error is .Some(e) { error = .Some(e.clone()) },
+            .Some(i) => {
+                used += 1
+                if all[i].error is .Some(e) { error = .Some(e.clone()) }
+            }
             .None => if code == 0 { fail .Malformed },
         }
         results.push(PartitionResult { topic: topic.clone(), partition, error: move error })
     }
+    // All partitions are different, so nothing can be there two times.
+    if used != all.len() { fail .Malformed }
     results
 }
 

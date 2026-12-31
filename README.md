@@ -512,15 +512,18 @@ for r in admin.elect_leaders([("orders", 0), ("orders", 1)])? {
   `Admin.metadata` says where the partitions are now.
 - `move_partitions` only starts the moves. They are ready when `running_moves` does not list them any more. Producers
   and consumers can work during this time. With `.None` for `brokers`, a running move stops, and the partition goes
-  back.
+  back. **Stop a running move before you start another one for the same partition**, because Kafka can mix the two.
+- If the leader keeps its copy, it stays the leader after a move, also if it is not the first broker any more.
 - `elect_leaders` makes the preferred broker the leader, also after a broker was down. By default, Kafka does this
   itself after some minutes. **With `.Unclean` it can lose records**, so use that only if a partition has no leader and
   the brokers with all records do not come back.
 - Kafka copies as fast as it can. To leave time for the clients, set the limits `leader.replication.throttled.rate` and
-  `follower.replication.throttled.rate` for the brokers, and `leader.replication.throttled.replicas` and
-  `follower.replication.throttled.replicas` for the topic, and reset them after the move.
+  `follower.replication.throttled.rate` (bytes for each second) for each broker, and
+  `leader.replication.throttled.replicas` and `follower.replication.throttled.replicas` (`*` for all) for the topic,
+  and reset them after the move. Before Kafka 4.0, the two rates do nothing with `broker: .None`.
 - If a call fails with an error like `TimedOut` or `Closed`, or a result has the code 7 or -1, Kafka can have done the
-  work. You can make the same call again.
+  work. You can make the same call again. Then the codes 85 (no move to stop) and 84 can mean that the first call
+  worked.
 
 ## Limits for clients
 

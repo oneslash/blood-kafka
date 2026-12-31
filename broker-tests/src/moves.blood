@@ -44,6 +44,10 @@ priv fn test_moves()
     for election in [kafka.LeaderElection.Preferred, .Unclean] {
         check_moved(a.elect_leaders([("reassign", 0)], election)?, [NO_ELECTION])
     }
+    // Another order needs no move, and the leader stays.
+    check_moved(a.move_partitions([move_to(0, .Some([2, 1]))])?, [0])
+    assert a.running_moves()?.is_empty()
+    assert replicas_after(mut a, 0, [2, 1])?.leader == 1
     slow_move(mut a)?
     check_results(a.delete_topics(["reassign"])?, [(0, "reassign")])
 }
@@ -54,19 +58,23 @@ priv fn slow_move(mut a: kafka.Admin)
     fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
 {
     let (rate, slow) = ("leader.replication.throttled.rate", "leader.replication.throttled.replicas")
-    assert a.change_broker_settings(kafka.BrokerChange { broker: .Some(2), set: [(rate.clone(), "1")] })? is .None
     let limit = [kafka.TopicChange { topic: "reassign", set: [(slow.clone(), "*")] }]
     check_results(a.change_settings(limit)?, [(0, "reassign")])
+    // Broker 2 sends the records, so it must know the limit. It learns the rate last.
+    change_two(mut a, kafka.BrokerChange { broker: .Some(2), set: [(rate.clone(), "1")] })?
     rate_after(mut a, rate)?
+
+    let running = kafka.RunningMove { topic: "reassign", partition: 1, brokers: [1, 2], adding: [1], removing: [2] }
     {
-        // Broker 2 sends the records, so it must know the limit.
+        // Broker 2 is not the controller, and sends our requests to it.
         let two = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
         defer two.close()
         let _ = settings_after(mut two, "reassign", [slow.clone()])?
+        check_moved(two.move_partitions([move_to(1, .Some([1]))])?, [0])
+        assert two.running_moves()? == [running.clone()]
+        check_moved(two.elect_leaders([("reassign", 0)])?, [0])
     }
-
-    let running = kafka.RunningMove { topic: "reassign", partition: 1, brokers: [1, 2], adding: [1], removing: [2] }
-    check_moved(a.move_partitions([move_to(1, .Some([1]))])?, [0])
+    leader_after(mut a, 0, 2)?
     assert a.running_moves()? == [running.clone()]
     let shown = in_container("${TOOLS}/kafka-reassign-partitions.sh ${SERVER} --list")?
     assert shown.contains("reassign-1: replicas: 1,2. adding: 1. removing: 2.")
@@ -79,12 +87,22 @@ priv fn slow_move(mut a: kafka.Admin)
     // Start it again, and end it without the limit.
     check_moved(a.move_partitions([move_to(1, .Some([1]))])?, [0])
     assert a.running_moves()? == [running]
-    assert a.change_broker_settings(kafka.BrokerChange { broker: .Some(2), reset: [rate.clone()] })? is .None
+    change_two(mut a, kafka.BrokerChange { broker: .Some(2), reset: [rate.clone()] })?
     check_results(a.change_settings([kafka.TopicChange { topic: "reassign", reset: [slow.clone()] }])?, [(0, "reassign")])
     assert replicas_after(mut a, 1, [1])?.leader == 1
     assert a.running_moves()?.is_empty()
     assert offset_of(mut a, .Earliest, 1)? == 0 && offset_of(mut a, .Latest, 1)? == 5
     setting_after(mut a, .Some(2), rate, .None)?
+}
+
+/// Changes a setting of broker 2. It closes a connection after 2 seconds without a request, and a change is sent only
+/// one time, so the change follows right after another request.
+priv fn change_two(mut a: kafka.Admin, change: kafka.BrokerChange)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let _ = a.broker_settings(.Some(2))?
+    assert a.change_broker_settings(change)? is .None
 }
 
 /// Waits until broker 2 has its own value. Kafka 3.8 and 4.0 use this setting, but do not show the value.
@@ -120,7 +138,7 @@ priv fn move_to(partition: i32, brokers: Option<Vec<i32>>) -> kafka.PartitionMov
     kafka.PartitionMove { topic: "reassign", partition, brokers: brokers.clone() }
 }
 
-/// Kafka explains each error, but not always this one.
+/// The results must have these codes, in this order.
 priv fn check_moved(results: [kafka.PartitionResult], codes: [i16]) needs { std.sys.Stdio } {
     let same = results.len() == codes.len()
     for i in 0..std.num.min(results.len(), codes.len()) {

@@ -31,6 +31,8 @@ services:
       # How often Kafka aborts the transactions that are open for too long. The default is 10 seconds.
       KAFKA_TRANSACTION_ABORT_TIMED_OUT_TRANSACTION_CLEANUP_INTERVAL_MS: 1000
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # Our checks elect the leaders.
+      KAFKA_AUTO_LEADER_REBALANCE_ENABLE: "false"
       # Some checks write records with a fixed time. By default, Kafka deletes records older than 7 days.
       KAFKA_LOG_RETENTION_MS: -1
       # Kafka 4: a consumer that shares partitions sends a heartbeat every second, and Kafka removes it
