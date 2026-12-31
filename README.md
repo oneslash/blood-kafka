@@ -443,8 +443,9 @@ for r in admin.set_group_offsets("billing", start)? {
   to see it.
 - `delete_group_offsets("billing", ["old-orders"])` deletes the saved offsets of a topic that the group does not read any
   more. This cannot be undone. Each partition has its own result. The error is `Broker(86)` if a member of the group
-  still reads the topic. First stop the consumers without `share_partitions` that read it, because Kafka does not know
-  them.
+  still reads the topic, and `Broker(68)` for all topics if the members are not consumers, for example in Kafka Connect.
+  First stop the consumers without `share_partitions` that read the topic, because Kafka does not know them. The list is
+  also empty if you may not see the topic.
 - By default, Kafka deletes offsets that were saved more than 7 days ago, if no member of the group reads the topic.
   This can also happen to consumers without `share_partitions` that have nothing new to commit for so long. For a group
   of Java consumers, the 7 days can also start when the last one stops.

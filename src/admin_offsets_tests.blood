@@ -483,17 +483,56 @@ test "new tries when offsets are deleted" {
             assert a.delete_group_offsets("g", ["t"])? == [change("t", 0, 0)]
             assert one.requests()?.len() == 5 && two.requests()?.len() == 1
         }
-        // Broker 1 gets the request but does not answer. Kafka can have done it, so it is not sent again.
-        a.cluster.config.timeout_ms = 1000
+        // Problems before the request to delete.
+        let unknown = coordinators([("g", 0, COORDINATOR_NOT_AVAILABLE)])
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(all_saved([], NOT_COORDINATOR))
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(all_saved([("t", 0, 5, 0)], 0))
+        one.answer(unknown)
+        two.answer(unknown)
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(offsets_deleted(0, [("t", 0, 0)]))
+        assert a.delete_group_offsets("g", ["t"])? == [change("t", 0, 0)]
+        assert one.requests()?.len() == 7 && two.requests()?.len() == 1
+        // Without time for a new try, the results say why.
+        a.cluster.config.timeout_ms = 90
         one.answer(coordinators([("g", 1, 0)]))
         one.answer(all_saved([("t", 0, 5, 0)], 0))
         one.answer(coordinators([("g", 1, 0)]))
-        two.answer(coordinators([("g", 2, 0)]))
-        two.answer(offsets_deleted(0, [("t", 0, 0)]))
-        let start = std.sys.Clock.now()
-        assert delete_error_of(mut a, ["t"]) == .Some(.TimedOut)
-        assert std.sys.Clock.now() - start == 1_000_000_000
-        assert one.requests()?.len() == 4 && two.requests()?.is_empty()
+        one.answer(offsets_deleted(NOT_COORDINATOR, []))
+        assert a.delete_group_offsets("g", ["t"])? == [change("t", 0, NOT_COORDINATOR)]
+        assert one.requests()?.len() == 4
+    }
+}
+
+test "a lost answer when offsets are deleted" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for closes in [true, false] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            // Broker 1 gets the request but does not answer, and there is time for a new try.
+            a.cluster.peers[0].conn.timeout_ms = 200
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(all_saved([("t", 0, 5, 0)], 0))
+            one.answer(coordinators([("g", 1, 0)]))
+            if closes {
+                std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 50_000_000 })
+                std.sys.Net.shutdown_write(one.fd)?
+                std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            }
+            two.answer(coordinators([("g", 2, 0)]))
+            two.answer(offsets_deleted(0, [("t", 0, 0)]))
+            let start = std.sys.Clock.now()
+            // Kafka can have deleted them, so the request is not sent again.
+            assert delete_error_of(mut a, ["t"]) == .Some(if closes { .Closed } else { .TimedOut })
+            assert std.sys.Clock.now() - start <= 200_000_000
+            assert one.requests()?.len() == 4 && two.requests()?.is_empty()
+        }
     }
 }
 

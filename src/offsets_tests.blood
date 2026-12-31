@@ -26,6 +26,8 @@ priv fn decoded(api_key: i16, frame: [u8]) -> Result<Vec<(i32, i16, i64)>, Error
             decode_list_offsets(frame)?
         } else if api_key == OFFSET_FETCH {
             decode_offset_fetch(frame)?
+        } else if api_key == OFFSET_DELETE {
+            decode_offset_delete(orders([(0, 0), (1, 0)]), frame)?
         } else {
             decode_offset_commit(8, frame)?
         }
@@ -67,6 +69,28 @@ test "OffsetFetch v8" {
     let w = std.bytes.Bytes.new()
     write_offset_fetch(mut w, "billing", .None, orders([(0, 0), (1, 0)]), false)
     assert w.view_of() == b"\x02\x08billing\x02\x07orders\x03\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00"
+}
+
+/// These answers are made by hand from the message definition, because a real Kafka has no wait time here.
+test "OffsetDelete v0" {
+    // Kafka asks us to wait 258 ms.
+    let frame = b"\x00\x00\x00\x08\x00\x00\x00\x00\x01\x02\x00\x00\x00\x01\x00\x06orders\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x56"
+    assert decoded(OFFSET_DELETE, frame) == .Ok([(0, 0, -1), (1, 86, -1)])
+    assert_exact(OFFSET_DELETE, frame)
+    // The group does not exist.
+    let refused = b"\x00\x00\x00\x08\x00\x45\x00\x00\x01\x02\x00\x00\x00\x00"
+    assert decoded(OFFSET_DELETE, refused) == .Ok([(0, 69, -1), (1, 69, -1)])
+    assert_exact(OFFSET_DELETE, refused)
+    // -1 topics, a name with the length -1, a name that is not UTF-8, and -1 partitions.
+    for (at, bytes) in [(10u64, b"\xff\xff\xff\xff".to_vec()), (14, b"\xff\xff".to_vec()), (16, b"\xff".to_vec()), (22, b"\xff\xff\xff\xff".to_vec())] {
+        let wrong = frame.to_vec()
+        for i in 0..bytes.len() { wrong[at + i] = bytes[i] }
+        assert decoded(OFFSET_DELETE, wrong) == .Err(.Malformed)
+    }
+
+    let w = std.bytes.Bytes.new()
+    write_offset_delete(mut w, "billing", orders([(0, 5), (258, 6)]))
+    assert w.view_of() == b"\x00\x07billing\x00\x00\x00\x01\x00\x06orders\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x01\x02"
 }
 
 test "OffsetCommit v8" {
