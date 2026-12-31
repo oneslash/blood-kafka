@@ -24,8 +24,8 @@ pub struct DeletedRecords {
     /// allow it, because its `cleanup.policy` is only "compact".
     ///
     /// After `Broker(7)`, and after an error that is not `Broker`, for example `TimedOut` or `Closed`, Kafka can have
-    /// deleted the records. In rare cases, this is also true after `Broker(3)`, `Broker(6)` and `Broker(56)`: if the
-    /// leader changes or fails while it waits for the other brokers with a copy.
+    /// deleted the records. In rare cases, this is also true after `Broker(3)`, `Broker(5)`, `Broker(6)` and
+    /// `Broker(56)`: if the leader changes or fails while it waits for the other brokers with a copy.
     pub error: Option<Error>,
 }
 
