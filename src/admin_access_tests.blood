@@ -336,16 +336,21 @@ test "the versions for access rules" {
             for api in mut a.cluster.peers[0].conn.apis {
                 if api.api_key >= DESCRIBE_ACLS && api.api_key <= DELETE_ACLS { api.max_version = newest }
             }
-            // With version 2, the broker would find no rules for users, and return no error.
-            let of_user = rule("User:alice", .CreateTokens)
-            of_user.kind = .User
-            let listed: Option<Error> = try {
-                let _ = a.access_rules(AccessFilter { kind: .Some(.User) })?
-                .None
-            } catch { e => .Some(e) }
-            assert listed == .Some(.UnsupportedVersion)
-            for deletes in [false, true] {
-                assert change_error(mut a, deletes, [rule("t", .Read), of_user.clone()]) == .Some(.UnsupportedVersion)
+            // With version 2, the broker would find no rules for these kinds, and return no error.
+            for kind in [ResourceKind.User, .Other(8)] {
+                let newer = rule("User:alice", .CreateTokens)
+                newer.kind = kind
+                let listed: Option<Error> = try {
+                    let _ = a.access_rules(AccessFilter { kind: .Some(kind) })?
+                    .None
+                } catch { e => .Some(e) }
+                assert listed == .Some(.UnsupportedVersion)
+                for deletes in [false, true] {
+                    let rules = [newer.clone(), rule("t", .Read)]
+                    assert change_error(mut a, deletes, rules) == .Some(.UnsupportedVersion)
+                    let turned = [rule("t", .Read), newer.clone()]
+                    assert change_error(mut a, deletes, turned) == .Some(.UnsupportedVersion)
+                }
             }
             assert one.requests()?.is_empty()
             if newest == 1 {

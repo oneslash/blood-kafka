@@ -73,19 +73,25 @@ priv fn test_access(trusted: kafka.Tls)
     for r in a.delete_access_rules([everyone.clone(), everyone.clone()])? { assert r.existed && r.error is .None }
     let _ = rules_after(mut a, of_topic, 3)?
 
-    // Kafka knows the last one since 4.1.
+    // Kafka knows the last one since 4.1. The version decides what we expect, not the result.
+    let version = in_container("${TOOLS}/kafka-topics.sh --version 2>/dev/null")?
+    let is_new = !std.text.starts_with(version, "3.") && !std.text.starts_with(version, "4.0.")
     let token = kafka.AccessRule { kind: .User, name: "User:alice", user: "User:bob", operation: .CreateTokens }
     let two_phase = kafka.AccessRule { kind: .TransactionalId, name: "x", user: "User:bob", operation: .TwoPhaseCommit }
     let results = a.add_access_rules([token.clone(), two_phase.clone()])?
-    let is_new = results[1].error is .None
-    assert results[0].error is .None && (is_new || results[1].error is .Some(e) && e.code == INVALID_REQUEST)
+    assert results[0].error is .None
+    if is_new {
+        assert results[1].error is .None
+    } else {
+        assert results[1].error is .Some(e) && e.code == INVALID_REQUEST
+    }
     assert rules_after(mut a, kafka.AccessFilter { kind: .Some(.User) }, 1)? == [token.clone()]
     if is_new {
         let of_id = kafka.AccessFilter { kind: .Some(.TransactionalId) }
         assert rules_after(mut a, of_id, 1)? == [two_phase.clone()]
-        assert a.delete_access_rules([two_phase.clone()])?[0].existed
+        for r in a.delete_access_rules([two_phase.clone()])? { assert r.existed && r.error is .None }
     }
-    assert a.delete_access_rules([token.clone()])?[0].existed
+    for r in a.delete_access_rules([token.clone()])? { assert r.existed && r.error is .None }
     let _ = rules_after(mut a, kafka.AccessFilter {}, 3)?
 
     // bob may not change the rules any more.
@@ -97,6 +103,8 @@ priv fn test_access(trusted: kafka.Tls)
         access: .Deny,
     }
     assert a.add_access_rules([no_change.clone()])?[0].error is .None
+    // bob asks broker 1, and `a` asks broker 2. Both must know the rule.
+    let _ = rules_after(mut a, kafka.AccessFilter {}, 4)?
     bob_sees_no_rules(mut bob)?
     assert bob.add_access_rules([alice.clone()])?[0].error is .Some(e) && e.code == CLUSTER_NOT_ALLOWED
     let refused = bob.delete_access_rules([alice.clone()])?

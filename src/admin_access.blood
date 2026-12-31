@@ -5,8 +5,6 @@ namespace kafka
 priv const DESCRIBE_ACLS: i16 = 29
 priv const CREATE_ACLS: i16 = 30
 priv const DELETE_ACLS: i16 = 31
-/// An older broker would find no rules for users, and return no error.
-priv const FIRST_USER_VERSION: i16 = 3
 
 /// In a filter: all kinds, all operations, allowed and denied, and names of both types.
 priv const ANY: u8 = 1
@@ -128,7 +126,7 @@ pub fn Admin.access_rules(mut a: Admin, filter: AccessFilter = AccessFilter {}) 
 {
     let w = std.bytes.Bytes.new()
     write_access_filter(mut w, filter)?
-    let version: i16 = if filter.kind == .Some(.User) { FIRST_USER_VERSION } else { 2 }
+    let version: i16 = match filter.kind { .Some(k) => k.first_version(), .None => 2 }
     let until = a.until()
     loop {
         try {
@@ -181,7 +179,8 @@ priv fn Admin.change_access(mut a: Admin, api_key: i16, rules: [AccessRule]) -> 
 {
     let w = std.bytes.Bytes.new()
     write_access_rules(mut w, rules)?
-    let version: i16 = if rules.find_index({ r => r.kind == .User }) is .Some(_) { FIRST_USER_VERSION } else { 2 }
+    let version: i16 = 2
+    for r in rules { version = std.num.max(version, r.kind.first_version()) }
     let until = a.until()
     loop {
         // Kafka did nothing until now, so all errors here are safe for a new try.
@@ -206,6 +205,15 @@ priv fn ResourceKind.code(k: ResourceKind) -> u8 fails { Error } {
         .User => 7,
         // 1 would delete the rules for all kinds.
         .Other(code) => other_code(code, 7)?,
+    }
+}
+
+/// The first version that knows this kind. An older broker would find no rules for it, and return no error.
+priv fn ResourceKind.first_version(k: ResourceKind) -> i16 {
+    match k {
+        .User => 3,
+        .Other(_) => 3,
+        _ => 2,
     }
 }
 
