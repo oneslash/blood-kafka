@@ -541,6 +541,7 @@ priv fn decode_open_transactions(partitions: [PartitionOffset], frame: [u8]) -> 
     skip_header(mut r)?
     let all: Vec<OpenTransaction> = []
     let answered: Vec<(str, i32)> = []
+    let left = copy_limit(frame)
     let problem: Option<Error> = .None
     for _ in 0..read_len(mut r)? {
         let topic = read_string(frame, mut r)?
@@ -566,12 +567,12 @@ priv fn decode_open_transactions(partitions: [PartitionOffset], frame: [u8]) -> 
                 if first_offset < 0 { continue }
                 if epoch < 0 || epoch > std.i16.MAX.to_i32() { fail .Malformed }
                 all.push(OpenTransaction {
-                    topic: topic.clone(), partition, first_offset, producer_id, producer_epoch: epoch.to_i16(),
-                    coordinator_epoch, last_timestamp,
+                    topic: copy_name(mut left, topic)?, partition, first_offset, producer_id,
+                    producer_epoch: epoch.to_i16(), coordinator_epoch, last_timestamp,
                 })
             }
             skip_tags(mut r)?
-            answered.push((topic.clone(), partition))
+            answered.push((copy_name(mut left, topic)?, partition))
         }
         skip_tags(mut r)?
     }

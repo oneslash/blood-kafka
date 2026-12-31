@@ -85,7 +85,7 @@ priv fn Connection.sasl_authenticate(mut c: Connection, message: str) -> str
     let error_code = read_i16(mut r)?
     if error_code != 0 { fail .Broker(error_code) }
     skip_nullable(mut r)? // error message
-    let answer = read_string(frame, mut r)?
+    let .Some(answer) = read_nullable_text(frame, mut r)? else { fail .Malformed }
     let lifetime_ms = read_i64(mut r)?
     if lifetime_ms > 0 {
         // Kafka closes the connection at the first request after this time, and does not answer it.

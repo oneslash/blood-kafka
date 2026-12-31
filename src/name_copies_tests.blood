@@ -1,0 +1,216 @@
+/// Kafka sends a name one time for many entries. The copies of it must not need too much memory.
+namespace kafka
+
+/// 100 MiB have place for this number of copies of the longest name.
+priv const MOST_COPIES: u64 = 3200
+
+/// The start of an answer, until the length of the first list.
+priv fn many_copies(start: [u8]) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x07\x00\x00\x00\x00\x00")
+    w.push_bytes(start)
+    w
+}
+
+/// One topic with `count` partitions. `rest` is in each of them, after its number.
+priv fn write_many(mut w: std.bytes.Bytes, count: u64, rest: [u8]) {
+    write_len(mut w, 1)
+    write_bytes(mut w, std.text.repeat("t", MAX_STRING))
+    write_len(mut w, count)
+    for i in 0..count {
+        write_i32(mut w, i.to_i32())
+        w.push_bytes(rest)
+    }
+    w.push_bytes(b"\x00\x00")
+}
+
+/// The number of entries, or the error.
+priv fn copies_in(api_key: i16, count: u64) -> Result<u64, Error> {
+    let name = std.text.repeat("t", MAX_STRING)
+    let wanted: Vec<PartitionOffset> = []
+    let w = many_copies([])
+    if api_key == DESCRIBE_PRODUCERS {
+        for i in 0..count {
+            let topic = Topic { name: name.clone(), id: NO_TOPIC_ID }
+            wanted.push(PartitionOffset { topic: move topic, partition: i.to_i32(), offset: 0 })
+        }
+    }
+    try {
+        .Ok(if api_key == LIST_MOVES {
+            w.push_bytes(b"\x00\x00\x00")
+            write_many(mut w, count, b"\x01\x01\x01\x00")
+            decode_running_moves(w.view_of())?.len()
+        } else if api_key == DESCRIBE_PRODUCERS {
+            write_many(mut w, count, b"\x00\x00\x00\x01\x00")
+            let _ = decode_open_transactions(wanted, w.view_of())?
+            count
+        } else if api_key == OFFSET_COMMIT {
+            write_many(mut w, count, b"\x00\x00\x00")
+            decode_offset_commit(8, w.view_of())?.len()
+        } else if api_key == OFFSET_DELETE {
+            let old = std.bytes.Bytes.new()
+            old.push_bytes(b"\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")
+            write_classic_string(mut old, name)
+            write_i32(mut old, count.to_i32())
+            for i in 0..count {
+                write_i32(mut old, i.to_i32())
+                write_i16(mut old, 0)
+            }
+            decode_offset_delete([], old.view_of())?.len()
+        } else if api_key == DESCRIBE_ACLS {
+            w.push_bytes(b"\x00\x00\x00\x02\x02")
+            write_bytes(mut w, name)
+            w.push_byte(3)
+            write_len(mut w, count)
+            for _ in 0..count { w.push_bytes(b"\x02u\x02*\x03\x03\x00") }
+            w.push_bytes(b"\x00\x00")
+            decode_access_rules(w.view_of())?.len()
+        } else {
+            w.push_bytes(b"\x00\x00\x00\x02")
+            write_bytes(mut w, name)
+            w.push_bytes(b"\x00\x00\x00")
+            write_len(mut w, count)
+            for _ in 0..count { w.push_bytes(b"\x01\x00\x00\x10\x00\x00") }
+            w.push_bytes(b"\x00\x00")
+            decode_scram_passwords(.None, w.view_of())?.len()
+        })
+    } catch { e => .Err(e) }
+}
+
+test "the copies of a name in an answer have a limit" {
+    for api_key in [LIST_MOVES, DESCRIBE_PRODUCERS, OFFSET_COMMIT, OFFSET_DELETE, DESCRIBE_ACLS, DESCRIBE_SCRAM] {
+        assert copies_in(api_key, MOST_COPIES) == .Ok(MOST_COPIES)
+        assert copies_in(api_key, MOST_COPIES + 1) == .Err(.Malformed)
+    }
+}
+
+test "the copies of a topic name for its changes and its producers have a limit" {
+    let name = std.text.repeat("t", MAX_STRING)
+    for (count, is_right) in [(MOST_COPIES, true), (MOST_COPIES + 1, false)] {
+        // The answer has all changes one time, so only the copies can be wrong.
+        let moves: Vec<(str, i32)> = []
+        for i in 0..count { moves.push((name.clone(), i.to_i32())) }
+        let w = many_copies(b"\x00\x00\x00")
+        write_many(mut w, count, b"\x00\x00\x00\x00")
+        let moved = decoded_moved(moves, true, w.view_of())
+        assert if is_right { moved is .Ok(_) } else { moved == .Err(.Malformed) }
+    }
+    // One partition with many open transactions. It also has one copy itself.
+    for (count, is_right) in [(MOST_COPIES - 1, true), (MOST_COPIES, false)] {
+        let w = many_copies([])
+        write_len(mut w, 1)
+        write_bytes(mut w, name)
+        write_len(mut w, 1)
+        write_i32(mut w, 0)
+        w.push_bytes(b"\x00\x00\x00")
+        write_len(mut w, count)
+        for _ in 0..count {
+            write_i64(mut w, 7)
+            write_i32(mut w, 1)
+            write_i32(mut w, 1)
+            write_i64(mut w, 1)
+            write_i32(mut w, 1)
+            write_i64(mut w, 1)
+            w.push_byte(0)
+        }
+        w.push_bytes(b"\x00\x00\x00")
+        let topic = Topic { name: name.clone(), id: NO_TOPIC_ID }
+        let wanted = PartitionOffset { topic: move topic, partition: 0, offset: 0 }
+        let found: Result<u64, Error> = try {
+            .Ok(decode_open_transactions([wanted], w.view_of())?.len())
+        } catch { e => .Err(e) }
+        assert found == (if is_right { .Ok(count) } else { .Err(.Malformed) })
+    }
+}
+
+test "the copies of topic names in two directories have one limit" {
+    for (count, is_right) in [(MOST_COPIES / 2, true), (MOST_COPIES / 2 + 1, false)] {
+        let w = many_copies(b"\x00\x00")
+        write_len(mut w, 2)
+        for path in ["/a", "/b"] {
+            write_i16(mut w, 0)
+            write_bytes(mut w, path)
+            write_len(mut w, 1)
+            write_bytes(mut w, std.text.repeat("t", MAX_STRING))
+            write_len(mut w, count)
+            for _ in 0..count { write_stored(mut w, 0, 1, 0, false) }
+            write_no_tags(mut w)
+            write_disk(mut w, 4, 1, 1, false)
+        }
+        write_no_tags(mut w)
+        let result = dirs_in(4, w.view_of())
+        assert if is_right { result is .Ok(_) } else { result == .Err(.Malformed) }
+    }
+}
+
+test "the copies of an error for all changes have a limit" {
+    let moves: Vec<(str, i32)> = []
+    for i in 0..MOST_COPIES + 1 { moves.push(("tt", i.to_i32())) }
+    // The second answer also has a result without an error for each change. The copies of "tt" need some bytes too, so
+    // it can have one copy of the error less. In the last answer, each change has its own error, and needs no copy.
+    for (with_results, own_code, count, is_right) in [
+        (false, 0i16, MOST_COPIES, true), (false, 0, MOST_COPIES + 1, false), (true, 0, MOST_COPIES - 1, true),
+        (true, 0, MOST_COPIES, false), (true, 85, MOST_COPIES + 1, true),
+    ] {
+        let w = many_copies(b"\x00\x1f")
+        write_bytes(mut w, std.text.repeat("e", MAX_STRING))
+        if with_results {
+            write_len(mut w, 1)
+            write_bytes(mut w, "tt")
+            write_len(mut w, count)
+            for i in 0..count {
+                write_i32(mut w, i.to_i32())
+                write_i16(mut w, own_code)
+                w.push_bytes(b"\x00\x00")
+            }
+            write_no_tags(mut w)
+        } else {
+            write_len(mut w, 0)
+        }
+        write_no_tags(mut w)
+        let refused = decoded_moved(moves[0..count], true, w.view_of())
+        if is_right {
+            assert refused is .Ok(all) && all.len() == count && all[count - 1].error is .Some(e)
+                && e.code == (if own_code == 0 { 31 } else { own_code })
+        } else {
+            assert refused == .Err(.Malformed)
+        }
+    }
+}
+
+test "a large right answer is not refused" {
+    // The longest name of a topic, and the smallest entries. The copies need more than 100 MiB.
+    let count = 430_000u64
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")
+    write_classic_string(mut w, std.text.repeat("t", 249))
+    write_i32(mut w, count.to_i32())
+    for i in 0..count {
+        write_i32(mut w, i.to_i32())
+        write_i16(mut w, 0)
+    }
+    assert count * 249 > MAX_RESPONSE.to_u64()
+    assert decode_offset_delete([], w.view_of())?.len() == count
+
+    for (size, limit) in [(0u64, 104_857_600u64), (2_097_152, 104_857_600), (2_097_153, 104_857_650)] {
+        assert copy_limit(Vec.filled(size, 0u8)) == limit
+    }
+    let left = 5u64
+    assert copy_name(mut left, "abc")? == "abc" && left == 2
+    let error: Option<Error> = try {
+        let _ = copy_name(mut left, "abc")?
+        .None
+    } catch { e => .Some(e) }
+    assert error == .Some(.Malformed)
+    assert copy_name(mut left, "ab")? == "ab" && left == 0
+}
+
+test "a string can have at most 32767 bytes" {
+    for (length, is_right) in [(MAX_STRING, true), (MAX_STRING + 1, false)] {
+        let w = std.bytes.Bytes.new()
+        write_bytes(mut w, std.text.repeat("s", length))
+        let r = std.bytes.Reader.new(w.view_of())
+        let read: Result<u64, Error> = try { .Ok(read_string(w.view_of(), mut r)?.len()) } catch { e => .Err(e) }
+        assert read == (if is_right { .Ok(length) } else { .Err(.Malformed) })
+    }
+}

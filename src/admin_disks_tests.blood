@@ -108,18 +108,17 @@ test "the directories in an answer" {
     write_len(mut w, 0)
     write_no_tags(mut w)
     assert dirs_in(4, with_id(w.into_vec())) == .Err(.Broker(31))
-    // The length of the topic name, the partition, its size, the size of the disk and the free space. The broker always
-    // knows the size of a partition.
-    for (length, partition, bytes, total, free, is_right) in [
-        (249u64, 0i32, 0i64, -1i64, -1i64, true), (250, 0, 0, 1, 1, false), (1, -1, 0, 1, 1, false),
-        (1, 0, -1, 1, 1, false), (1, 0, 0, -2, 1, false), (1, 0, 0, 1, -2, false),
+    // The partition, its size, the size of the disk and the free space. The broker always knows the size of a partition.
+    for (partition, bytes, total, free, is_right) in [
+        (0i32, 0i64, -1i64, -1i64, true), (-1, 0, 1, 1, false), (0, -1, 1, 1, false), (0, 0, -2, 1, false),
+        (0, 0, 1, -2, false),
     ] {
         let w = dirs_start(0)
         write_len(mut w, 1)
         write_i16(mut w, 0)
         write_bytes(mut w, "/a")
         write_len(mut w, 1)
-        write_bytes(mut w, std.text.repeat("t", length))
+        write_bytes(mut w, "t")
         write_len(mut w, 1)
         write_stored(mut w, partition, bytes, 0, false)
         write_no_tags(mut w)
@@ -179,7 +178,8 @@ test "there is no broker with these directories" {
         for _ in 0..20 { one.answer(metadata_with(TOPIC_ID, [1, 1])) }
         let before = std.sys.Clock.now()
         assert dirs_result(mut a, 7) == .Err(.Broker(LEADER_NOT_AVAILABLE))
-        assert ms_since(before) <= 1000 && one.requests()?.len() > 1
+        let waited = ms_since(before)
+        assert waited >= 700 && waited <= 1000 && one.requests()?.len() > 1
     }
 }
 
@@ -210,6 +210,8 @@ test "the broker of the directories needs a new try" {
         for _ in 0..20 { first.answer(metadata_with(TOPIC_ID, [1, 1])) }
         let before = std.sys.Clock.now()
         assert dirs_result(mut b, 2) is .Err(e) && !(e is .Broker(_))
-        assert ms_since(before) <= 1000 && second.requests()?.len() == 1
+        // The first try has half of the time.
+        let waited = ms_since(before)
+        assert waited >= 700 && waited <= 1000 && second.requests()?.len() == 1 && first.requests()?.len() > 1
     }
 }
