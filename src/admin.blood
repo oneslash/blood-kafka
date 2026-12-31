@@ -150,9 +150,10 @@ pub fn Admin.metadata(mut a: Admin, names: [str]) -> Metadata
     fails { Error }
 {
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
         a.cluster.check_peers()
-        try { return a.cluster.metadata(names, end_of_try(until))? } catch { e => wait_after(e, until)? }
+        try { return a.cluster.metadata(names, end_of_try(until))? } catch { e => wait_after(mut last, e, until)? }
     }
 }
 
@@ -207,11 +208,12 @@ pub fn Admin.topic_settings(mut a: Admin, names: [str]) -> Vec<TopicSettings>
 {
     if names.is_empty() { return [] }
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
         try {
             let i = a.open_peer(until)?
             return a.cluster.peers[i].conn.topic_settings(names)?
-        } catch { e => wait_after(e, until)? }
+        } catch { e => wait_after(mut last, e, until)? }
     }
 }
 
@@ -259,6 +261,7 @@ fn Admin.peer_for_change(mut a: Admin) -> u64
     fails { Error }
 {
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
         // Kafka did nothing until now, so all errors here are safe for a new try.
         let found: Result<u64, Error> = try { .Ok(a.open_peer(until)?) } catch { e => .Err(e) }
@@ -267,7 +270,7 @@ fn Admin.peer_for_change(mut a: Admin) -> u64
                 a.cluster.peers[i].conn.until = until
                 return i
             }
-            .Err(e) => wait_after(e, until)?
+            .Err(e) => wait_after(mut last, e, until)?
         }
     }
 }
@@ -279,6 +282,8 @@ priv fn Admin.change(mut a: Admin, api_key: i16, names: [str], topics: [u8], mod
 {
     if names.is_empty() { return [] }
     let until = a.until()
+    let last: Option<Error> = .None
+    let answered: Vec<TopicResult> = []
     loop {
         // Kafka did nothing until now, so all errors here are safe for a new try.
         let found: Result<u64, Error> = try { .Ok(a.cluster.controller(end_of_try(until))?) } catch { e => .Err(e) }
@@ -290,16 +295,23 @@ priv fn Admin.change(mut a: Admin, api_key: i16, names: [str], topics: [u8], mod
                 // The controller moved to another broker, which did not get the request.
                 let moved = results.find_index({ r => !(r.error is .Some(e) && e.code == NOT_CONTROLLER) }) is .None
                 if !moved || !can_wait(until) { return results }
+                answered = move results
                 sleep_until(deadline_after(TRY_AGAIN_MS))
             }
-            .Err(e) => wait_after(e, until)?
+            .Err(e) => wait_after(mut last, e, until) catch { e => {
+                // The answer to the last request says more.
+                if answered.is_empty() || !can_help(e) { fail e }
+                return answered
+            } }
         }
     }
 }
 
-/// Waits for the next try, or fails if it cannot help.
-priv fn wait_after(e: Error, until: u64) needs { std.sys.Clock } fails { Error } {
-    if !can_help(e) || !can_wait(until) { fail e }
+/// Waits for the next try, or fails if it cannot help. `last` is the error of the tries before, and `.None` at first.
+/// If Kafka gave a code and then the time ends without an answer, the code is the result.
+priv fn wait_after(mut last: Option<Error>, e: Error, until: u64) needs { std.sys.Clock } fails { Error } {
+    last = error_after(last, e)
+    if !can_help(e) || !can_wait(until) { fail last ?? e }
     sleep_until(deadline_after(TRY_AGAIN_MS))
 }
 
@@ -315,7 +327,7 @@ priv fn can_help(e: Error) -> bool {
     }
 }
 
-/// The error of a delete after one more try, if Kafka did nothing in this try. An error code of Kafka says more than a
+/// The error after one more try, if Kafka did nothing in this try. An error code of Kafka says more than a
 /// later broken connection, but an error that ends the tries is always the result.
 priv fn error_after(earlier: Option<Error>, e: Error) -> Option<Error> {
     let is_broken = !(e is .Broker(_)) && can_help(e)

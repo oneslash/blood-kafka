@@ -13,6 +13,10 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 - **Open transactions:** `Admin.transactions` lists the transactions, `Admin.describe_transactions` explains them, and `Admin.open_transactions` finds those that are open in a topic. `Admin.hanging_transactions` finds those that never end and block consumers, and `Admin.abort_transaction` ends one. See "Find open transactions" in the README.
 - `PartitionMetadata.leader_epoch` is larger after each change of the leader of a partition.
 
+### Fixed
+
+- If Kafka gives an error code and then no broker answers until the time limit, the functions of `Admin` return this code. Before, it could fail with `TimedOut`, for example after a change of the settings of a broker that is down. This looked as if Kafka could have made the change.
+
 ## [0.4.0] - 2026-12-31
 
 Needs Blood 0.0.28.

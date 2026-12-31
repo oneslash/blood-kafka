@@ -124,5 +124,7 @@ priv fn broker_2_is_down()
         let _ = a.change_broker_settings(change)?
         .None
     } catch { e => .Some(e) }
+    // The output of the program has this error.
+    if error is .Some(e) && e != .Broker(NO_BROKER) { fail e }
     assert error == .Some(.Broker(NO_BROKER))
 }

@@ -107,6 +107,7 @@ pub fn Admin.running_moves(mut a: Admin) -> Vec<RunningMove>
     fails { Error }
 {
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
         try {
             let i = a.open_peer(until)?
@@ -115,7 +116,7 @@ pub fn Admin.running_moves(mut a: Admin) -> Vec<RunningMove>
             write_null(mut w) // all topics
             write_no_tags(mut w)
             return decode_running_moves(a.cluster.peers[i].conn.ask(LIST_MOVES, 0, 0, w.view_of())?)?
-        } catch { e => wait_after(e, until)? }
+        } catch { e => wait_after(mut last, e, until)? }
     }
 }
 

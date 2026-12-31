@@ -75,9 +75,10 @@ pub fn Admin.groups(mut a: Admin) -> Vec<GroupListing>
     fails { Error }
 {
     let until = a.until()
+    let last: Option<Error> = .None
     loop {
         a.cluster.check_peers()
-        try { return a.cluster.groups(end_of_try(until))? } catch { e => wait_after(e, until)? }
+        try { return a.cluster.groups(end_of_try(until))? } catch { e => wait_after(mut last, e, until)? }
     }
 }
 
@@ -90,25 +91,30 @@ pub fn Admin.describe_groups(mut a: Admin, names: [str]) -> Vec<GroupDescription
     let done: Vec<GroupDescription> = []
     let left = without_copies(names)
     let until = a.until()
+    let last: Option<Error> = .None
+    // The last answers for groups that move to another broker. A later try can help.
+    let moving: Vec<GroupDescription> = []
     while !left.is_empty() {
         let (answers, problem) = a.ask_coordinators(left, end_of_try(until))
-        // A group moves to another broker, and a later try can help.
-        let moving: Vec<GroupDescription> = []
         for d in move answers {
+            moving.retain { m => m.group != d.group }
             if d.error is .Some(e) && is_moving(.Broker(e.code)) { moving.push(move d) } else { done.push(move d) }
         }
         left.retain { name => done.find_index({ d => d.group == name }) is .None }
         if left.is_empty() { break }
         if problem is .Some(e) {
-            wait_after(e, until)?
+            wait_after(mut last, e, until) catch { e => {
+                if moving.len() != left.len() || !can_help(e) { fail e }
+                break
+            } }
         } else if can_wait(until) {
             sleep_until(deadline_after(TRY_AGAIN_MS))
         } else {
-            // The error codes say why.
-            for d in move moving { done.push(move d) }
             break
         }
     }
+    // The error codes say why.
+    for d in move moving { done.push(move d) }
     let results: Vec<GroupDescription> = []
     for name in names {
         let .Some(i) = done.find_index { d => d.group == name } else { fail .Malformed }
