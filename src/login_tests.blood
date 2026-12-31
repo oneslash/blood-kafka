@@ -69,6 +69,7 @@ test "the connection is not usable after 90% of the login time" {
             for i in 0..answers.len() { answer_with(server, response(i.to_i32(), answers[i])) }
             let c = open_connection(move client, "localhost", login(.Plain, "pw"))?
             defer c.close()
+            c.idle_until = NO_LIMIT
             std.sim.Env.advance(std.time.millis(usable_ms))
             c.check()
             assert c.usable

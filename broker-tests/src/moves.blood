@@ -10,7 +10,7 @@ priv fn test_moves()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
 {
-    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+    let a = open_admin("localhost:19092")?
     defer a.close()
     check_results(a.create_topics([kafka.NewTopic { name: "reassign", brokers: [[1], [2]] }])?, [(0, "reassign")])
     let _ = replicas_after(mut a, 0, [1])?
@@ -67,7 +67,7 @@ priv fn slow_move(mut a: kafka.Admin)
     let running = kafka.RunningMove { topic: "reassign", partition: 1, brokers: [1, 2], adding: [1], removing: [2] }
     {
         // Broker 2 is not the controller, and sends our requests to it.
-        let two = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
+        let two = open_admin("localhost:19093")?
         defer two.close()
         let _ = settings_after(mut two, "reassign", [slow.clone()])?
         check_moved(two.move_partitions([move_to(1, .Some([1]))])?, [0])

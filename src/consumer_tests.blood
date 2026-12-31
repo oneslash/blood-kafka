@@ -22,7 +22,10 @@ priv fn fake_broker(mut c: Cluster, broker: i32) -> FakeBroker
         std.sys.Poll.close(mut poll) ?? ()
         fail e
     } }
-    let conn = Connection { fd: client, poll, client_id: "me", timeout_ms: 1000, next_id: 0, usable: true, apis: [], secure: .None }
+    let conn = Connection {
+        fd: client, poll, client_id: "me", timeout_ms: 1000, next_id: 0, usable: true, apis: [], secure: .None,
+        max_idle_ms: c.config.max_idle_ms,
+    }
     std.sys.Poll.register_fd(mut conn.poll, conn.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable)) ?? ()
     for api in [
         PRODUCE, INIT_PRODUCER_ID, FETCH, METADATA, LIST_OFFSETS, FIND_COORDINATOR, OFFSET_FETCH, OFFSET_COMMIT,

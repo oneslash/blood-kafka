@@ -11,6 +11,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 - **Passwords of users:** `Admin.scram_passwords` lists the SCRAM passwords of users (without the password itself), `Admin.set_scram_passwords` sets passwords, also for new users, and `Admin.delete_scram_passwords` deletes them. See "Passwords of users" in the README.
 - **Moves of partitions:** `Admin.move_partitions` moves partitions to other brokers and changes the number of copies, and `Admin.running_moves` lists the moves that are not ready. `Admin.elect_leaders` makes the preferred brokers the leaders again. See "Move partitions" in the README.
 - **Open transactions:** `Admin.transactions` lists the transactions, `Admin.describe_transactions` explains them, and `Admin.open_transactions` finds those that are open in a topic. `Admin.hanging_transactions` finds those that never end and block consumers, and `Admin.abort_transaction` ends one. See "Find open transactions" in the README.
+- `Config.max_idle_ms`: a `Producer`, a `Consumer` and an `Admin` open a new connection if the old one was idle for this time, by default 3 minutes. Before, a broker or a firewall could close an idle connection at the moment of a change. Then the call failed with `Closed` or `TimedOut`, and nobody knew if Kafka made the change.
 - `PartitionMetadata.leader_epoch` is larger after each change of the leader of a partition.
 
 ### Fixed

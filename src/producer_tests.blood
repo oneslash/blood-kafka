@@ -1003,6 +1003,7 @@ test "new and old topics need metadata" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = producer([1, 2])
         defer p.close()
+        p.cluster.config.max_idle_ms = 600_000
         let one = fake_broker(mut p.cluster, 1)?
         defer one.close()
         p.topics = []

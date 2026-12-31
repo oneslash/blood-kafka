@@ -10,14 +10,14 @@ priv fn test_groups(can_share: bool)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
-    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
+    let a = open_admin("localhost:19093")?
     defer a.close()
     let topic = kafka.NewTopic { name: "admin-h", partitions: .Some(3), replicas: .Some(2) }
     let old = kafka.NewTopic { name: "admin-old", partitions: .Some(2), replicas: .Some(2) }
     check_results(a.create_topics([topic, old])?, [(0, "admin-h"), (0, "admin-old")])
     // The next clients can ask any broker, so both must know the topic.
     for host in ["localhost:19092", "localhost:19093"] {
-        let b = kafka.Admin.open(kafka.AdminConfig { hosts: [host.clone()] })?
+        let b = open_admin(host)?
         defer b.close()
         let _ = leaders_after(mut b, "admin-h", 3)?
         let _ = leaders_after(mut b, "admin-old", 2)?

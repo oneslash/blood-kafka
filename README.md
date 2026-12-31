@@ -394,6 +394,9 @@ pub fn main()
 - Each call ends after at most `connection.timeout_ms`, by default 30 seconds. Only a DNS lookup can take longer.
 - If a call fails with an error like `TimedOut` or `Closed`, Kafka can have done the work. Then the same call again
   can say that a topic exists (36), or that it does not exist (3) after `delete_topics`.
+- A connection that was idle for `connection.max_idle_ms`, by default 3 minutes, is not used again. The next call opens a
+  new one. This must be less than the limit of the brokers (`connections.max.idle.ms`, by default 10 minutes) and of all
+  firewalls on the way. If a broker closes a connection at the moment of a change, the call fails with `Closed`.
 - After a change, it can take a moment until all brokers know it.
 
 ## List and delete groups

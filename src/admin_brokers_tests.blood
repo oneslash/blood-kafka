@@ -328,3 +328,26 @@ test "a slow or an old connection before the settings of a broker" {
         assert change_result(mut d, .Some(2)) is .Err(_) && second.requests()?.is_empty()
     }
 }
+
+test "a connection that was idle for too long is not used for a change" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        a.cluster.config.max_idle_ms = 5000
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // Each answer starts the time again.
+        for _ in 0..3 {
+            one.answer(broker_answer("", 0, "", 4, []))
+            assert change_result(mut a, .None) == .Ok(.None)
+            assert one.requests()?.len() == 1
+            std.sys.Clock.sleep(std.time.millis(4900))
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+        two.answer(broker_answer("", 0, "", 4, []))
+        assert change_result(mut a, .None) == .Ok(.None)
+        assert one.requests()?.is_empty() && two.requests()?.len() == 1
+    }
+}

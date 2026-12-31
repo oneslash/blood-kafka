@@ -52,7 +52,7 @@ priv fn test_quotas(mut a: kafka.Admin)
 
     // The tool of Kafka sees our limits, and we see the limits of the tool. It can ask any broker.
     {
-        let two = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
+        let two = open_admin("localhost:19093")?
         defer two.close()
         let _ = quotas_after(mut two, kafka.QuotaFilter {}, all)?
     }

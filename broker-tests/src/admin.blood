@@ -13,7 +13,7 @@ priv fn test_admin()
     fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
 {
     // Broker 2 is not the controller.
-    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
+    let a = open_admin("localhost:19093")?
     defer a.close()
 
     let topics = [

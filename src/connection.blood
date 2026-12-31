@@ -19,6 +19,11 @@ pub struct Config {
     /// `.None` means no encryption.
     pub tls: Option<Tls> = .None,
     pub login: Option<Login> = .None,
+    /// A `Producer`, a `Consumer` and an `Admin` do not use a connection again if it had no answer for this time. They
+    /// open a new one. This must be less than `connections.max.idle.ms` of the brokers (10 minutes by default) and less
+    /// than the limit of all firewalls and load balancers on the way (often 4 minutes). If a broker closes a connection
+    /// at the moment of a change, nobody knows if Kafka made the change.
+    pub max_idle_ms: u32 = 180_000,
 }
 
 /// An open connection. Close it with `close`.
@@ -37,6 +42,9 @@ pub linear struct Connection {
     priv secure: Option<Secure>,
     /// When to stop using the connection, because Kafka ends the login soon after it.
     priv login_until: u64 = std.u64.MAX,
+    priv max_idle_ms: u32,
+    /// When to stop using the connection if it gets no other answer.
+    priv idle_until: u64 = NO_LIMIT,
     /// All requests end at this time, also if `timeout_ms` is longer.
     priv until: u64 = NO_LIMIT,
     /// For `NetworkStats`.
@@ -71,8 +79,8 @@ fn Connection.connect_until(host: str, port: u16, config: Config, until: u64) ->
 
 pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
     let Connection {
-        fd, poll, client_id: _, timeout_ms: _, next_id: _, usable, apis: _, secure, login_until: _, until: _,
-        requests: _, sent_bytes: _, received_bytes: _,
+        fd, poll, client_id: _, timeout_ms: _, next_id: _, usable, apis: _, secure, login_until: _, max_idle_ms: _,
+        idle_until: _, until: _, requests: _, sent_bytes: _, received_bytes: _,
     } = move c
     if move secure is .Some(s) {
         let bye = s.close()
@@ -539,8 +547,10 @@ priv fn open_connection(move fd: std.os.Fd, host: str, config: Config, until: u6
             fail e
         }
     }
-    let (client_id, timeout_ms) = (config.client_id.clone(), config.timeout_ms)
-    let c = Connection { fd, poll, client_id, timeout_ms, next_id: 0, usable: false, apis: [], secure: .None, until }
+    let c = Connection {
+        fd, poll, client_id: config.client_id.clone(), timeout_ms: config.timeout_ms, next_id: 0, usable: false,
+        apis: [], secure: .None, max_idle_ms: config.max_idle_ms, until,
+    }
     let ready: Result<(), Error> = try { .Ok(c.handshake(host, config)?) } catch { e => .Err(e) }
     if ready is .Err(e) {
         c.close()
@@ -657,6 +667,7 @@ fn Connection.receive_response(mut c: Connection, sent: Sent) -> Vec<u8>
     let frame = c.receive(length.to_u64(), sent.deadline)?
     if std.bytes.load_u32_be(frame, 0) != sent.id.to_u32() { fail .Malformed }
     c.usable = true
+    c.idle_until = deadline_after(c.max_idle_ms.to_u64())
     frame
 }
 
@@ -687,10 +698,10 @@ fn Connection.send_raw(mut c: Connection, data: std.bytes.Bytes, deadline: u64)
     }
 }
 
-/// Finds out if the broker closed the connection while we did not use it, or if the login ends. Then
-/// it is not usable.
+/// Finds out if the broker closed the connection while we did not use it, or can close it soon because it was idle for
+/// too long, or if the login ends. Then it is not usable.
 fn Connection.check(mut c: Connection) needs { std.sys.Poll, std.sys.Clock } {
-    if std.sys.Clock.now() >= c.login_until { c.usable = false }
+    if std.sys.Clock.now() >= std.num.min(c.login_until, c.idle_until) { c.usable = false }
     let events: Vec<std.sys.PollEvent> = []
     let polled: Result<u64, std.sys.IoError> = try {
         std.sys.Poll.modify_fd(mut c.poll, c.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable))?
