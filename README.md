@@ -508,11 +508,14 @@ for q in admin.quotas(kafka.QuotaFilter { user: .Some(.Name("billing")) })? {
 - The limits are `producer_byte_rate` and `consumer_byte_rate` (bytes for each second), `request_percentage` (100 is one
   thread of the broker), `controller_mutation_rate` (partitions for each second that are created or deleted), and, only
   for an `Ip`, `connection_creation_rate`.
-- Each broker counts for itself, so a client of two brokers can have twice as much.
+- Each broker counts for itself, so a client of two brokers can have twice as much. Only `controller_mutation_rate` is
+  for the whole cluster.
 - Each target has its own result. If one of its changes is wrong, Kafka makes none of them, for example with the code 42
   for a wrong name or value. With `.OnlyCheck` after the changes, Kafka changes nothing and only says if it would work.
-- If a client is over its limit, there is no error. Kafka lets it wait before the next request. If this takes longer
-  than `connection.timeout_ms`, calls fail with `TimedOut`, so do not set very small limits.
+- With the first three of these limits, a client over its limit gets no error: Kafka lets it wait before the next
+  request. If this takes longer than `connection.timeout_ms`, calls fail with `TimedOut`, so do not set very small limits.
+- Over the `controller_mutation_rate`, Kafka does not create or delete the topic or the partitions, and the result has
+  the code 89. Try it again later. Over the `connection_creation_rate`, Kafka closes the new connection after some time.
 - If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
   it. You can make the same call again.
 

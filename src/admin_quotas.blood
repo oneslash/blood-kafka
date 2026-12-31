@@ -43,12 +43,13 @@ pub enum QuotaName {
 pub struct Quota {
     pub target: QuotaTarget,
     /// The name and the value of each limit. Each broker counts for itself, so a client of two brokers can have twice
-    /// as much. The limits of Kafka are:
+    /// as much, but `controller_mutation_rate` is for the whole cluster. The limits of Kafka are:
     ///
-    /// - `producer_byte_rate` and `consumer_byte_rate`: bytes for each second.
-    /// - `request_percentage`: the time of the threads of a broker. 100 is one thread.
-    /// - `controller_mutation_rate`: partitions for each second that are created or deleted.
-    /// - `connection_creation_rate`: new connections for each second.
+    /// - `producer_byte_rate` and `consumer_byte_rate`: bytes for each second. A client over its limit waits.
+    /// - `request_percentage`: the time of the threads of a broker. 100 is one thread. A client over its limit waits.
+    /// - `controller_mutation_rate`: partitions for each second that are created or deleted. Over the limit, Kafka
+    ///   refuses the change with the code 89.
+    /// - `connection_creation_rate`: new connections for each second. Kafka closes those over the limit.
     pub limits: Vec<(str, f64)>,
 }
 
@@ -68,7 +69,7 @@ pub struct QuotaFilter {
     pub ip: Option<QuotaName> = .None,
 }
 
-/// For `Admin.change_quotas`. The limits that are not here stay as they are.
+/// For `Admin.change_quotas`. A limit can be here only one time. The limits that are not here stay as they are.
 pub struct QuotaChange {
     pub target: QuotaTarget,
     /// The name and the new value of each limit, for example `("producer_byte_rate", 1_000_000.0)`.
@@ -92,7 +93,7 @@ pub fn Admin.quotas(mut a: Admin, filter: QuotaFilter = QuotaFilter {}) -> Vec<Q
     fails { Error }
 {
     let w = std.bytes.Bytes.new()
-    write_quota_filter(mut w, filter)
+    write_quota_filter(mut w, filter)?
     let until = a.until()
     loop {
         try {
@@ -175,7 +176,8 @@ priv fn read_quota_target(frame: [u8], mut r: std.bytes.Reader) -> QuotaTarget f
 }
 
 /// Request body of DescribeClientQuotas, v1.
-priv fn write_quota_filter(mut w: std.bytes.Bytes, filter: QuotaFilter) {
+priv fn write_quota_filter(mut w: std.bytes.Bytes, filter: QuotaFilter) fails { Error } {
+    if filter.ip is .Some(_) && (filter.user is .Some(_) || filter.client_id is .Some(_)) { fail .InvalidInput }
     let parts: Vec<(str, Option<str>)> = []
     if filter.user is .Some(n) { parts.push((QUOTA_USER.clone(), quota_name(n))) }
     if filter.client_id is .Some(n) { parts.push((QUOTA_CLIENT.clone(), quota_name(n))) }
@@ -205,8 +207,13 @@ priv fn write_quota_changes(mut w: std.bytes.Bytes, changes: [QuotaChange], mode
         write_quota_parts(mut w, parts)
         seen.push(move parts)
         write_len(mut w, c.set.len() + c.reset.len())
+        // Kafka would say that the target is there two times.
+        let names = c.reset.clone()
+        for (name, _) in c.set { names.push(name.clone()) }
+        names.sort_by { x, y => x.cmp(y) }
+        for i in 1..names.len() { if names[i] == names[i - 1] { fail .InvalidInput } }
         for (name, value) in c.set {
-            // Kafka 3.8.1 takes a value that is not a number.
+            // Kafka 3.8.1 and 4.0.0 take a value that is not a number.
             if !(value.abs() < std.f64.INFINITY) { fail .InvalidInput }
             write_quota_limit(mut w, name, value, false)
         }
@@ -254,7 +261,9 @@ priv fn decode_quota_results(changes: [QuotaChange], frame: [u8]) -> Vec<QuotaRe
     let r = std.bytes.Reader.new(frame)
     skip_header(mut r)?
     let all: Vec<QuotaResult> = []
-    for _ in 0..read_len(mut r)? {
+    // All targets are different, so there is exactly one result for each.
+    if read_len(mut r)? != changes.len() { fail .Malformed }
+    for _ in changes {
         let code = read_i16(mut r)?
         let message = read_nullable_string(frame, mut r)? ?? ""
         let target = read_quota_target(frame, mut r)?

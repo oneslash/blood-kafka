@@ -1,6 +1,8 @@
 /// Our admin client reads and changes the limits of clients.
 namespace broker_tests
 
+priv const QUOTA_EXCEEDED: i16 = 89
+
 /// There are no limits before, and none at the end.
 priv fn test_quotas(mut a: kafka.Admin)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
@@ -48,7 +50,12 @@ priv fn test_quotas(mut a: kafka.Admin)
         let _ = quotas_after(mut a, filter, some)?
     }
 
-    // The tool of Kafka sees our limits, and we see the limits of the tool.
+    // The tool of Kafka sees our limits, and we see the limits of the tool. It can ask any broker.
+    {
+        let two = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
+        defer two.close()
+        let _ = quotas_after(mut two, kafka.QuotaFilter {}, all)?
+    }
     let tool = "${TOOLS}/kafka-configs.sh ${SERVER}"
     let shown = in_container("${tool} --describe --entity-type users --entity-name bob --entity-type clients --entity-default")?
     assert shown.contains("controller_mutation_rate=0.5")
@@ -58,6 +65,7 @@ priv fn test_quotas(mut a: kafka.Admin)
     let _ = quotas_after(mut a, kafka.QuotaFilter { client_id: .Some(.Name("java")) }, [java])?
 
     // Kafka refuses these, and then it does not make the other change of the target either. The next target works.
+    let count: f64 = 1.0
     for (target, name, value) in [
         (bob.clone(), "no_such_rate", 1.0f64),
         (bob.clone(), write.clone(), 0.5),
@@ -68,14 +76,22 @@ priv fn test_quotas(mut a: kafka.Admin)
         (.Other([("city", .None)]), write.clone(), 1.0),
         (.Other([("ip", .None), ("user", .None)]), new.clone(), 1.0),
     ] {
-        let first = if name == read { write } else { read }
+        let first = if target is .Ip(_) { new } else { read }
         let wrong = kafka.QuotaChange { target: target.clone(), set: [(first.clone(), 9.0), (name.clone(), value)] }
+        count += 1.0
+        newer.set = [(write.clone(), count)]
         for mode in [kafka.AdminMode.OnlyCheck, .Apply] {
             let results = a.change_quotas([wrong.clone(), newer.clone()], mode)?
             assert results.len() == 2 && results[0].target == target && results[1].error is .None
             assert results[0].error is .Some(e) && e.code == INVALID_REQUEST && !e.message.is_empty()
         }
     }
+
+    // Kafka knows this newer change, so it would also know the refused ones.
+    let _ = quotas_after(mut a, kafka.QuotaFilter { client_id: .Some(.Name("newer")) }, [newer.clone()])?
+    let same = [changes[0].clone(), changes[4].clone()]
+    let _ = quotas_after(mut a, kafka.QuotaFilter { user: .Some(.Name("bob")) }, same)?
+    let _ = quotas_after(mut a, kafka.QuotaFilter { ip: .Some(.Name("10.0.0.1")) }, [changes[6].clone()])?
 
     // A new value, and one limit less. It is not an error to delete a limit that does not exist.
     let next = kafka.QuotaChange { target: bob.clone(), set: [(write.clone(), 512.0)], reset: ["request_percentage", read.clone()] }
@@ -94,6 +110,7 @@ priv fn test_quotas(mut a: kafka.Admin)
     quotas_work(a.change_quotas(old)?, old)
     let _ = quotas_after(mut a, kafka.QuotaFilter {}, [])?
     kafka_slows_down(mut a)?
+    kafka_refuses_topics(mut a)?
 }
 
 /// Kafka waits after 120 KB of a client with a limit of 10 KB for each second, and not for another client.
@@ -112,6 +129,8 @@ priv fn kafka_slows_down(mut a: kafka.Admin)
             connection: kafka.Config { client_id: client.clone(), timeout_ms: 60_000 },
         })?
         defer p.close()
+        // This one also asks for the new topic and for a producer ID.
+        assert p.send([kafka.ProducerRecord.new("quotas", .None, .Some("first"), [])])?[0].offset is .Ok(_)
         // The first one can be before the broker uses the limit. The answer comes at once, and the next request waits.
         let longest = 0u64
         for _ in 0..4 {
@@ -126,6 +145,42 @@ priv fn kafka_slows_down(mut a: kafka.Admin)
     quotas_work(a.change_quotas([none.clone()])?, [none.clone()])
     let _ = quotas_after(mut a, kafka.QuotaFilter {}, [])?
     check_results(a.delete_topics(["quotas"])?, [(0, "quotas")])
+}
+
+/// Over the limit for new partitions, Kafka does not let the client wait: it does not create the topic.
+priv fn kafka_refuses_topics(mut a: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    // One new partition in 10 seconds.
+    let slow = kafka.QuotaChange { target: .Client(.Name("slow")), set: [("controller_mutation_rate", 0.1)] }
+    quotas_work(a.change_quotas([slow.clone()])?, [slow.clone()])
+    let created: Vec<str> = []
+    let refused = false
+    {
+        let b = kafka.Admin.open(kafka.AdminConfig {
+            hosts: ["localhost:19092"],
+            connection: kafka.Config { client_id: "slow" },
+        })?
+        defer b.close()
+        // The first topics can be before the controller uses the limit.
+        for n in 0..50 {
+            let name = "quotas-${n}"
+            let result = b.create_topics([kafka.NewTopic { name: name.clone(), brokers: [[1], [1], [1], [1], [1]] }])?
+            if result[0].error is .Some(e) {
+                assert e.code == QUOTA_EXCEEDED
+                assert a.metadata([name])?.topics[0].error_code == UNKNOWN_TOPIC
+                refused = true
+                break
+            }
+            created.push(name)
+        }
+    }
+    assert refused
+    let none = kafka.QuotaChange { target: slow.target.clone(), reset: ["controller_mutation_rate"] }
+    quotas_work(a.change_quotas([none.clone()])?, [none.clone()])
+    let _ = quotas_after(mut a, kafka.QuotaFilter {}, [])?
+    for r in a.delete_topics(created)? { assert r.error is .None }
 }
 
 /// All changes worked, and the results have the order of the changes.

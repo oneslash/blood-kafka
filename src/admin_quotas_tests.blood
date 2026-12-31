@@ -59,6 +59,24 @@ priv fn decoded_quotas(frame: [u8]) -> Result<Vec<Quota>, Error> {
     try { .Ok(decode_quotas(frame)?) } catch { e => .Err(e) }
 }
 
+/// The answer of a broker that does not show the limits.
+priv fn quotas_refused(code: i16) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00")
+    write_i16(mut w, code)
+    w.push_bytes(b"\x03no\x00\x00")
+    w.into_vec()
+}
+
+priv fn quotas_error(mut a: Admin, filter: QuotaFilter) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let _ = a.quotas(filter)?
+        .None
+    } catch { e => .Some(e) }
+}
+
 priv fn decoded_results(changes: [QuotaChange], frame: [u8]) -> Result<Vec<QuotaResult>, Error> {
     try { .Ok(decode_quota_results(changes, frame)?) } catch { e => .Err(e) }
 }
@@ -113,7 +131,15 @@ test "the results of changed limits in an answer" {
         assert results[i].error == want
     }
     for n in 0..frame.len() { assert decoded_results(changes, frame[0..n]) is .Err(_) }
-    assert decoded_results([quota_change(.Client(named("bob")), 1.0)], frame) == .Err(.Malformed)
+    // Another number of results, another target, and the same one two times.
+    let bob = quota_change(.User(named("bob")), 1.0)
+    assert decoded_results([bob.clone()], frame) == .Err(.Malformed)
+    let of_bob = [quota_part("user", .Some("bob"))]
+    let of_eve = [quota_part("user", .Some("eve"))]
+    let eve = quota_change(.User(named("eve")), 1.0)
+    assert decoded_results([bob.clone(), eve], with_id(quota_results([(of_bob.to_vec(), 0), (of_bob.to_vec(), 42)]))) == .Err(.Malformed)
+    assert decoded_results([bob.clone()], with_id(quota_results([(of_bob.to_vec(), 0), (of_eve.to_vec(), 42)]))) == .Err(.Malformed)
+    assert decoded_results([bob], with_id(quota_results([(of_eve.to_vec(), 0)]))) == .Err(.Malformed)
     frame.push(0)
     assert decoded_results(changes, frame) == .Err(.Malformed)
 }
@@ -138,6 +164,23 @@ test "get the limits of clients" {
             let sent = one.requests_with_version()?
             assert sent.len() == 1 && sent[0] == (DESCRIBE_QUOTAS, 1, body.clone())
         }
+        for filter in [
+            QuotaFilter { user: .Some(.Default), ip: .Some(.Default) },
+            QuotaFilter { client_id: .Some(.Default), ip: .Some(.Default) },
+        ] { assert quotas_error(mut a, filter) == .Some(.InvalidInput) }
+        assert one.requests()?.is_empty()
+        for code in [31i16, 42] {
+            one.answer(quotas_refused(code))
+            assert quotas_error(mut a, QuotaFilter {}) == .Some(.Broker(code))
+            assert one.requests()?.len() == 1
+        }
+        // Version 0 has other bytes.
+        for api in mut a.cluster.peers[0].conn.apis {
+            if api.api_key == DESCRIBE_QUOTAS || api.api_key == ALTER_QUOTAS { api.max_version = 0 }
+        }
+        assert quotas_error(mut a, QuotaFilter {}) == .Some(.UnsupportedVersion)
+        assert change_quota(mut a, [quota_change(.User(.Default), 1.0)]) == .Err(.UnsupportedVersion)
+        assert one.requests()?.is_empty()
     }
 }
 
@@ -177,6 +220,11 @@ test "change the limits of clients" {
         assert change_quota(mut a, [quota_change(bob, 1.0), quota_change(same, 2.0)]) == .Err(.InvalidInput)
         let double = QuotaTarget.Other([quota_part("x", .None), quota_part("y", .None), quota_part("x", .Some("1"))])
         assert change_quota(mut a, [quota_change(double, 1.0)]) == .Err(.InvalidInput)
+        for twice in [
+            QuotaChange { target: bob.clone(), set: [("a", 1.0), ("b", 1.0), ("a", 2.0)] },
+            QuotaChange { target: bob.clone(), set: [("a", 1.0)], reset: ["a"] },
+            QuotaChange { target: bob.clone(), reset: ["a", "a"] },
+        ] { assert change_quota(mut a, [twice.clone()]) == .Err(.InvalidInput) }
         for value in [std.f64.INFINITY, -std.f64.INFINITY, std.f64.INFINITY - std.f64.INFINITY] {
             assert change_quota(mut a, [quota_change(bob, value)]) == .Err(.InvalidInput)
         }
