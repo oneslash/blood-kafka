@@ -40,6 +40,7 @@ priv fn healthy_transaction(mut a: kafka.Admin, mut p: kafka.Producer)
     let all = a.describe_transactions(["open-live", "no-such-id"])?
     assert all.len() == 2 && all[1].id == "no-such-id"
     assert all[1].error is .Some(e) && e.code == TRANSACTIONAL_ID_NOT_FOUND
+    assert all[1].producer_id == -1 && all[1].started_ms is .None
     let t = all[0].clone()
     assert t.error is .None && t.id == "open-live" && t.state == "Ongoing" && t.timeout_ms == 60_000
     // The clocks of this computer and of the container can be a bit different.
@@ -81,7 +82,7 @@ priv fn healthy_transaction(mut a: kafka.Admin, mut p: kafka.Producer)
         let d = a.describe_transactions(["open-live"])?[0].clone()
         assert d.error is .None
         if d.state == "CompleteCommit" {
-            assert d.topics.is_empty()
+            assert d.topics.is_empty() && d.started_ms is .None && d.producer_id == t.producer_id
             return ()
         }
         std.sys.Clock.sleep(std.time.millis(100))
@@ -210,22 +211,27 @@ priv fn transactions_of_bob(mut a: kafka.Admin, mut bob: kafka.Admin)
     assert open.len() == 1 && bob.open_transactions(["open"])? == open
     assert bob.hanging_transactions(["open"], 0)?.is_empty()
 
-    let hidden = kafka.AccessRule { kind: .TransactionalId, name: "open-hidden", user: "User:alice", operation: .Describe }
+    let hidden = access_rule("User:alice", "open-hidden", .Describe)
+    hidden.kind = .TransactionalId
     let cluster = kafka.AccessRule { kind: .Cluster, name: "kafka-cluster", user: "User:alice", operation: .Alter }
-    let rules = [hidden, cluster]
+    let rules = [hidden, cluster].to_vec()
     for r in a.add_access_rules(rules)? { assert r.error is .None }
-    for _ in 0..100 {
-        if bob.describe_transactions(["open-hidden"])?[0].error is .Some(e) {
-            assert e.code == TRANSACTIONAL_ID_NOT_ALLOWED
-            break
+    // Both brokers must know the rules. Each one answers for its own settings, and the last rule is for the cluster.
+    for broker in [1i32, 2] {
+        let code: Option<kafka.Error> = .None
+        for _ in 0..100 {
+            try {
+                let _ = bob.broker_settings(.Some(broker))?
+                std.sys.Clock.sleep(std.time.millis(100))
+            } catch { e => {
+                code = .Some(e)
+                break
+            } }
         }
-        std.sys.Clock.sleep(std.time.millis(100))
+        assert code == .Some(.Broker(CLUSTER_NOT_ALLOWED))
     }
-    // Both brokers must know the rules.
-    for _ in 0..100 {
-        if bob.transactions()?.find_index({ t => t.id == "open-hidden" }) is .None { break }
-        std.sys.Clock.sleep(std.time.millis(100))
-    }
+    assert bob.describe_transactions(["open-hidden"])?[0].error is .Some(e) && e.code == TRANSACTIONAL_ID_NOT_ALLOWED
+    assert bob.transactions()?.find_index({ t => t.id == "open-hidden" }) is .None
     // The documentation warns of this: the transaction is healthy, but Kafka does not show its ID to bob.
     assert bob.hanging_transactions(["open"], 0)? == open
     assert a.hanging_transactions(["open"], 0)?.is_empty()
@@ -236,21 +242,32 @@ priv fn transactions_of_bob(mut a: kafka.Admin, mut bob: kafka.Admin)
     assert refused == .Some(.Broker(CLUSTER_NOT_ALLOWED))
     assert a.open_transactions(["open"])? == open
 
-    // Without the permission to read the topic.
+    // Without the permission for all IDs, for the topic with the state, and for our topic.
+    let ids = kafka.AccessRule { kind: .TransactionalId, name: "*", user: "User:alice", operation: .Describe }
+    let state = access_rule("User:alice", "__transaction_state", .Describe)
     let topic = access_rule("User:alice", "open", .Read)
-    assert a.add_access_rules([topic.clone()])?[0].error is .None
-    let unread: Option<kafka.Error> = .None
-    for _ in 0..100 {
-        try {
-            let _ = bob.open_transactions(["open"])?
-            std.sys.Clock.sleep(std.time.millis(100))
-        } catch { e => {
-            unread = .Some(e)
-            break
-        } }
+    let hides = [(ids, TRANSACTIONAL_ID_NOT_ALLOWED), (state, TOPIC_NOT_ALLOWED), (topic, TOPIC_NOT_ALLOWED)]
+    for (rule, code) in hides {
+        assert a.add_access_rules([rule.clone()])?[0].error is .None
+        rules.push(rule.clone())
+        let error: Option<kafka.Error> = .None
+        for _ in 0..100 {
+            try {
+                if rule.name == "open" {
+                    let _ = bob.open_transactions(["open"])?
+                } else {
+                    let _ = bob.hanging_transactions(["open"], 0)?
+                }
+                std.sys.Clock.sleep(std.time.millis(100))
+            } catch { e => {
+                error = .Some(e)
+                // The code of the rule before.
+                if e == .Broker(code) { break }
+            } }
+        }
+        assert error == .Some(.Broker(code))
     }
-    assert unread == .Some(.Broker(TOPIC_NOT_ALLOWED))
-    for r in a.delete_access_rules([rules[0].clone(), rules[1].clone(), topic])? { assert r.existed }
+    for r in a.delete_access_rules(rules)? { assert r.existed }
     let _ = rules_after(mut a, kafka.AccessFilter {}, 0)?
     p.abort()?
 }

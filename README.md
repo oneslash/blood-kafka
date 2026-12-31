@@ -552,13 +552,14 @@ for t in admin.hanging_transactions(["orders"])? {
 - `hanging_transactions` returns only those that no coordinator knows any more, so they never end. This is rare, and
   comes from errors in old versions of Kafka or of a client. The last records must be older than 15 minutes. If
   `transaction.max.timeout.ms` of your brokers is larger, give this value as the second argument.
-- **You must be allowed to describe all transactional IDs.** Kafka does not say that it hides some, and then
-  `hanging_transactions` can return a healthy one. It also needs the permission to describe the topic
-  `__transaction_state`.
+- **You must be allowed to describe all transactional IDs**, else `hanging_transactions` usually fails with `Broker(53)`.
+  But if a rule hides only single IDs from you, Kafka does not say it, and the result can have a healthy transaction. It
+  also needs the permission to describe the topic `__transaction_state`.
 - **Use `abort_transaction` only for a transaction from `hanging_transactions`.** If a transaction is healthy, its
   records until now are lost, but Kafka can still commit the later ones. It needs `Alter` for the cluster.
 - `abort_transaction` first looks if exactly this transaction is still open, and returns `false` if not. If it fails with
-  an error like `TimedOut` or `Closed`, Kafka can have done the work, and you can make the same call again.
+  an error like `TimedOut` or `Closed`, or with a code like 7, 20 or -1, Kafka can have done the work, and you can make
+  the same call again.
 
 ## Limits for clients
 

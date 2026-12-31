@@ -20,18 +20,23 @@ priv fn id_listed(id: str, producer_id: i64, state: str) -> TransactionListing {
     TransactionListing { id: id.clone(), producer_id, state: state.clone() }
 }
 
-/// DescribeTransactions: the ID, the error code, the producer and the partitions of the topic.
-priv fn transactions_described(all: [(str, i16, i64, Vec<i32>)], topic: str = "t") -> Vec<u8> {
+/// DescribeTransactions: the ID, the error code, the producer and the partitions of the topic. With an error, all
+/// numbers are 0.
+priv fn transactions_described(
+    all: [(str, i16, i64, Vec<i32>)],
+    topic: str = "t",
+    state: str = "Ongoing",
+) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
     write_len(mut w, all.len())
     for (id, code, producer_id, partitions) in all {
         write_i16(mut w, code)
         write_bytes(mut w, id)
-        write_bytes(mut w, if code == 0 { "Ongoing" } else { "" })
-        write_i32(mut w, 60_000)
-        write_i64(mut w, if partitions.is_empty() { -1 } else { 5_000_000_000 })
-        write_i64(mut w, producer_id)
-        write_i16(mut w, 3)
+        if code == 0 { write_bytes(mut w, state) } else { write_bytes(mut w, "") }
+        write_i32(mut w, if code == 0 { 60_000 } else { 0 })
+        write_i64(mut w, if code != 0 { 0 } else if state == "Empty" { -1 } else { 5_000_000_000 })
+        write_i64(mut w, if code == 0 { producer_id } else { 0 })
+        write_i16(mut w, if code == 0 { 3 } else { 0 })
         write_len(mut w, if partitions.is_empty() { 0 } else { 1 })
         if !partitions.is_empty() {
             write_bytes(mut w, topic)
@@ -43,20 +48,37 @@ priv fn transactions_described(all: [(str, i16, i64, Vec<i32>)], topic: str = "t
     group_answer(w)
 }
 
-/// What `transactions_described` says about this ID.
-priv fn description(id: str, code: i16, producer_id: i64, partitions: Vec<i32>) -> TransactionDescription {
-    let started_ms: Option<i64> = if partitions.is_empty() { .None } else { .Some(5_000_000_000) }
-    let topics: Vec<MemberTopic> = []
-    if !partitions.is_empty() { topics.push(MemberTopic { topic: "t", partitions: partitions.clone() }) }
+/// The transaction in the answer of `transactions_described`.
+priv fn description(id: str, producer_id: i64, partitions: Vec<i32>) -> TransactionDescription {
     TransactionDescription {
-        id: id.clone(), state: if code == 0 { "Ongoing" } else { "" }, producer_id, producer_epoch: 3,
-        timeout_ms: 60_000, started_ms, topics: move topics, error: admin_error(code, ""),
+        id: id.clone(), state: "Ongoing", producer_id, producer_epoch: 3, timeout_ms: 60_000,
+        started_ms: .Some(5_000_000_000), topics: [MemberTopic { topic: "t", partitions: partitions.clone() }],
+        error: .None,
     }
+}
+
+priv fn no_description(id: str, code: i16, message: str = "") -> TransactionDescription {
+    TransactionDescription {
+        id: id.clone(), state: "", producer_id: -1, producer_epoch: -1, timeout_ms: 0, started_ms: .None, topics: [],
+        error: admin_error(code, message.clone()),
+    }
+}
+
+/// Answers for `check_coordinators`. The state of the transactions has two partitions, one on each broker.
+priv fn both_coordinators(mut one: FakeBroker, mut two: FakeBroker) needs { std.sys.Net } {
+    let ids = test_ids(2)
+    one.answer(coordinators([(ids[0].clone(), 1, 0), (ids[1].clone(), 2, 0)]))
+    one.answer(transactions_described([(ids[0].clone(), TRANSACTIONAL_ID_NOT_FOUND, 0, [])]))
+    two.answer(transactions_described([(ids[1].clone(), TRANSACTIONAL_ID_NOT_FOUND, 0, [])]))
 }
 
 /// DescribeProducers for one topic: the partition, the error code, and for each producer its ID, the first offset
 /// of its open transaction and the time of its last records.
-priv fn producers_in(partitions: Vec<(i32, i16, Vec<(i64, i64, i64)>)>, topic: str = "t") -> Vec<u8> {
+priv fn producers_in(
+    partitions: Vec<(i32, i16, Vec<(i64, i64, i64)>)>,
+    topic: str = "t",
+    coordinator_epoch: i32 = 2,
+) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
     write_len(mut w, 1)
     write_bytes(mut w, topic)
@@ -71,7 +93,7 @@ priv fn producers_in(partitions: Vec<(i32, i16, Vec<(i64, i64, i64)>)>, topic: s
             write_i32(mut w, 5)
             write_i32(mut w, 17) // last sequence
             write_i64(mut w, last_timestamp)
-            write_i32(mut w, 2)
+            write_i32(mut w, coordinator_epoch)
             write_i64(mut w, first_offset)
             write_no_tags(mut w)
         }
@@ -247,14 +269,13 @@ test "describe transactions of two brokers" {
         assert a.describe_transactions([])?.is_empty()
 
         one.answer(coordinators([("a", 1, 0), ("b", 2, 0), ("c", 1, 0), ("d", 0, 53)]))
-        one.answer(transactions_described([("c", TRANSACTIONAL_ID_NOT_FOUND, -1, []), ("a", 0, 1, [0, 1])]))
-        two.answer(transactions_described([("b", 0, 2, [])]))
-        let found = a.describe_transactions(["a", "b", "c", "d", "a"])?
-        let first = description("a", 0, 1, [0, 1])
-        assert found[0] == first && found[4] == first && found.len() == 5
-        assert found[1] == description("b", 0, 2, [])
-        assert found[2] == description("c", TRANSACTIONAL_ID_NOT_FOUND, -1, [])
-        assert found[3].id == "d" && found[3].error == admin_error(53, "why") && found[3].topics.is_empty()
+        one.answer(transactions_described([("c", TRANSACTIONAL_ID_NOT_FOUND, 0, []), ("a", 0, 1, [0, 1])]))
+        two.answer(transactions_described([("b", 0, 2, [3])]))
+        let first = description("a", 1, [0, 1])
+        assert a.describe_transactions(["a", "b", "c", "d", "a"])? == [
+            first.clone(), description("b", 2, [3]), no_description("c", TRANSACTIONAL_ID_NOT_FOUND),
+            no_description("d", 53, "why"), first,
+        ]
         let find = std.bytes.Bytes.new()
         write_find_coordinators(mut find, .Transaction, ["a", "b", "c", "d"])
         assert one.requests_with_version()? == [
@@ -267,7 +288,7 @@ test "describe transactions of two brokers" {
         one.answer(transactions_described([("a", NOT_COORDINATOR, 0, [])]))
         one.answer(coordinators([("a", 2, 0)]))
         two.answer(transactions_described([("a", 0, 1, [1])]))
-        assert a.describe_transactions(["a"])? == [description("a", 0, 1, [1])]
+        assert a.describe_transactions(["a"])? == [description("a", 1, [1])]
         assert one.requests()?.len() == 3 && two.requests()?.len() == 1
 
         // It never ends. Then the error code says why.
@@ -275,8 +296,19 @@ test "describe transactions of two brokers" {
             one.answer(coordinators([("a", 1, 0)]))
             one.answer(transactions_described([("a", NOT_COORDINATOR, 0, [])]))
         }
-        assert a.describe_transactions(["a"])? == [description("a", NOT_COORDINATOR, 0, [])]
+        assert a.describe_transactions(["a"])? == [no_description("a", NOT_COORDINATOR)]
         assert one.requests()?.len() > 4
+    }
+}
+
+test "only an open transaction has a start" {
+    for (state, started_ms) in [
+        ("Ongoing", Option<i64>.Some(5_000_000_000)), ("PrepareCommit", .Some(5_000_000_000)), ("Empty", .None),
+        // Kafka sends the start of the last transaction.
+        ("CompleteCommit", .None), ("CompleteAbort", .None),
+    ] {
+        let d = decode_describe_transactions(with_id(transactions_described([("a", 0, 1, [])], "t", state)))?
+        assert d.len() == 1 && d[0].state == state && d[0].started_ms == started_ms && d[0].producer_id == 1
     }
 }
 
@@ -335,11 +367,30 @@ test "the open transactions of a topic" {
         assert a.open_transactions(["t"])?.is_empty()
         assert one.requests()?.len() == 3
 
-        // 29: we may not read the topic. A new try does not help.
-        one.answer(metadata_with(TOPIC_ID, [1, 1]))
-        one.answer(producers_in([(0, 29, []), (1, 0, [])]))
-        assert open_transactions_error(mut a) == .Some(.Broker(29))
-        assert one.requests()?.len() == 2
+        // 29: we may not read the topic. A new try does not help, also if another partition has a new leader.
+        for (first, second) in [(29i16, 0i16), (29, NOT_LEADER), (KAFKA_STORAGE_ERROR, 29)] {
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(producers_in([(0, first, []), (1, second, [])]))
+            assert open_transactions_error(mut a) == .Some(.Broker(29))
+            assert one.requests()?.len() == 2
+        }
+        // The topic does not exist.
+        one.answer(metadata_with(TOPIC_ID, [1], "u"))
+        assert open_transactions_error(mut a) == .Some(.Malformed)
+        assert one.requests()?.len() == 1
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // The disk stays broken. The error says so.
+        for _ in 0..20 {
+            one.answer(metadata_with(TOPIC_ID, [1]))
+            one.answer(producers_in([(0, KAFKA_STORAGE_ERROR, [])]))
+        }
+        assert open_transactions_error(mut a) == .Some(.Broker(KAFKA_STORAGE_ERROR))
+        assert one.requests()?.len() > 4
     }
 }
 
@@ -361,6 +412,7 @@ test "a transaction hangs if no coordinator knows it" {
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(first)
         one.answer(metadata_with(TOPIC_ID, [1, 2], STATE_TOPIC))
+        both_coordinators(mut one, mut two)
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(transactions_listed(0, [("one", 1, "Ongoing")]))
         two.answer(transactions_listed(0, [("two", 2, "Ongoing"), ("gone", 3, "Empty")]))
@@ -368,14 +420,17 @@ test "a transaction hangs if no coordinator knows it" {
         one.answer(transactions_described([
             ("gone", TRANSACTIONAL_ID_NOT_FOUND, 3, []), ("one", 0, 1, [0, 1]), ("two", 0, 2, [0]),
         ]))
+        both_coordinators(mut one, mut two)
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(producers_in([(0, 0, [(1, 10, old), (2, 20, old)]), (1, 0, [(2, 21, old), (3, 30, old), (5, 51, old)])]))
         assert hanging(mut a, 1000) == .Ok([open_in(1, 2, 21, old), open_in(1, 3, 30, old)])
-        // Only the old producers are in the question, each one time.
+        // Only the old producers are in the question, each one time. The other requests are for the test IDs.
         let question = std.bytes.Bytes.new()
         write_list_transactions(mut question, [1, 2, 3, 5])
-        assert two.requests()? == [(LIST_TRANSACTIONS, question.into_vec())]
-        assert one.requests()?.len() == 9
+        let sent = two.requests()?
+        let asked = (DESCRIBE_TRANSACTIONS, ids_question([test_ids(2)[1].clone()]))
+        assert sent == [asked.clone(), (LIST_TRANSACTIONS, question.into_vec()), asked]
+        assert one.requests()?.len() == 13
 
         // A very large age is no problem.
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
@@ -393,47 +448,68 @@ test "a transaction hangs if no coordinator knows it" {
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(producers_in([(0, 0, [(1, 10, old)]), (1, 0, [(1, 10, old)])]))
         one.answer(metadata_with(TOPIC_ID, [1, 2], STATE_TOPIC))
+        both_coordinators(mut one, mut two)
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(transactions_listed(0, [("one", 1, "Ongoing")]))
         two.answer(transactions_listed(0, []))
         one.answer(coordinators([("one", 1, 0)]))
         // Partition 0 of another topic.
         one.answer(transactions_described([("one", 0, 1, [0, 1])], "u"))
+        both_coordinators(mut one, mut two)
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(producers_in([(0, 0, [(1, 10, old)]), (1, 0, [])]))
         assert hanging(mut a, 1000) == .Ok([open_in(0, 1, 10, old)])
-        assert one.requests()?.len() == 9 && two.requests()?.len() == 1
+        assert one.requests()?.len() == 13 && two.requests()?.len() == 3
 
         // All are healthy.
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(producers_in([(0, 0, [(1, 10, now - 900_000)]), (1, 0, [])]))
         one.answer(metadata_with(TOPIC_ID, [1, 2], STATE_TOPIC))
+        both_coordinators(mut one, mut two)
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(transactions_listed(0, [("one", 1, "Ongoing")]))
         two.answer(transactions_listed(0, []))
         one.answer(coordinators([("one", 1, 0)]))
         one.answer(transactions_described([("one", 0, 1, [0])]))
+        both_coordinators(mut one, mut two)
         assert a.hanging_transactions(["t"])?.is_empty()
-        assert one.requests()?.len() == 7 && two.requests()?.len() == 1
+        assert one.requests()?.len() == 11 && two.requests()?.len() == 3
     }
 }
 
+/// Producer 1 has an old transaction. The state of all transactions has two partitions.
+priv fn before_the_list(mut one: FakeBroker) needs { std.sys.Net } {
+    one.answer(metadata_with(TOPIC_ID, [1]))
+    one.answer(producers_in([(0, 0, [(1, 10, 0)])]))
+    one.answer(metadata_with(TOPIC_ID, [1, 2], STATE_TOPIC))
+}
+
 test "without all coordinators, nobody knows if a transaction hangs" {
+    let ids = test_ids(2)
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // 29 is for the topic with the state, 53 for all IDs. A new try does not help.
         let a = admin()
         defer a.close()
         let one = fake_broker(mut a.cluster, 1)?
         defer one.close()
         let two = fake_broker(mut a.cluster, 2)?
         defer two.close()
-        // The second part of the saved transactions has no leader.
+        before_the_list(mut one)
+        one.answer(coordinators([(ids[0].clone(), 1, 0), (ids[1].clone(), 0, 53)]))
+        assert hanging(mut a, 0) == .Err(.Broker(53))
+        before_the_list(mut one)
+        one.answer(coordinators([(ids[0].clone(), 1, 0), (ids[1].clone(), 1, 0)]))
+        one.answer(transactions_described([(ids[0].clone(), TRANSACTIONAL_ID_NOT_FOUND, 0, []), (ids[1].clone(), 53, 0, [])]))
+        assert hanging(mut a, 0) == .Err(.Broker(53))
+        assert one.requests()?.len() == 9 && two.requests()?.is_empty()
+
+        // The second coordinator is down until the time limit.
         for _ in 0..20 {
-            one.answer(metadata_with(TOPIC_ID, [1]))
-            one.answer(producers_in([(0, 0, [(1, 10, 0)])]))
-            one.answer(metadata_with(TOPIC_ID, [1, -1], STATE_TOPIC))
+            before_the_list(mut one)
+            one.answer(coordinators([(ids[0].clone(), 1, 0), (ids[1].clone(), 0, COORDINATOR_NOT_AVAILABLE)]))
         }
         assert hanging(mut a, 0) == .Err(.Broker(COORDINATOR_NOT_AVAILABLE))
-        assert two.requests()?.is_empty()
+        assert one.requests()?.len() > 8 && two.requests()?.is_empty()
     }
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let a = admin()
@@ -449,17 +525,69 @@ test "without all coordinators, nobody knows if a transaction hangs" {
             (transactions_described([("two", 0, 2, [0])]), .Malformed),
         ]
         for (answer, error) in cases {
-            one.answer(metadata_with(TOPIC_ID, [1]))
-            one.answer(producers_in([(0, 0, [(1, 10, 0)])]))
-            one.answer(metadata_with(TOPIC_ID, [1, 1], STATE_TOPIC))
+            before_the_list(mut one)
+            both_coordinators(mut one, mut two)
             one.answer(metadata_with(TOPIC_ID, [1]))
             one.answer(transactions_listed(0, [("one", 1, "Ongoing")]))
             two.answer(transactions_listed(0, []))
             one.answer(coordinators([("one", 1, 0)]))
             one.answer(answer)
             assert hanging(mut a, 0) == .Err(error)
-            assert one.requests()?.len() == 7
+            assert one.requests()?.len() == 9
         }
+    }
+}
+
+test "a coordinator moves, and its transactions are on no broker for a moment" {
+    let ids = test_ids(2)
+    // After the list, the second coordinator is at broker 1, or it still loads its state.
+    for loads in [false, true] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            before_the_list(mut one)
+            both_coordinators(mut one, mut two)
+            one.answer(metadata_with(TOPIC_ID, [1]))
+            one.answer(transactions_listed(0, []))
+            two.answer(transactions_listed(0, []))
+            one.answer(coordinators([(ids[0].clone(), 1, 0), (ids[1].clone(), 1, 0)]))
+            let code = if loads { COORDINATOR_LOAD_IN_PROGRESS } else { TRANSACTIONAL_ID_NOT_FOUND }
+            let unknown = (ids[0].clone(), TRANSACTIONAL_ID_NOT_FOUND, 0i64, Vec<i32>.new())
+            one.answer(transactions_described([unknown.clone(), (ids[1].clone(), code, 0, [])]))
+
+            // Then broker 1 has the transaction, and it is healthy.
+            before_the_list(mut one)
+            let moved = transactions_described([unknown.clone(), (ids[1].clone(), TRANSACTIONAL_ID_NOT_FOUND, 0, [])])
+            one.answer(coordinators([(ids[0].clone(), 1, 0), (ids[1].clone(), 1, 0)]))
+            one.answer(moved)
+            one.answer(metadata_with(TOPIC_ID, [1]))
+            one.answer(transactions_listed(0, [("one", 1, "Ongoing")]))
+            two.answer(transactions_listed(0, []))
+            one.answer(coordinators([("one", 1, 0)]))
+            one.answer(transactions_described([("one", 0, 1, [0])]))
+            one.answer(coordinators([(ids[0].clone(), 1, 0), (ids[1].clone(), 1, 0)]))
+            one.answer(moved)
+            assert hanging(mut a, 0) == .Ok([])
+            assert one.requests()?.len() == 9 + 11 && two.requests()?.len() == 3
+        }
+    }
+}
+
+test "the test IDs are in all partitions" {
+    // The hash of a Java string. The second one is the smallest number, and Kafka makes 0 of it.
+    assert state_partition("hello", 1000) == 322 && state_partition("polygenelubricants", 1000) == 0
+    // -1747546321
+    assert state_partition("blood-kafka-test-0", 50) == 21
+    for count in [1u64, 4, 50] {
+        let used: Vec<u64> = []
+        for id in test_ids(count) { used.push(state_partition(id, count)) }
+        used.sort()
+        assert used.len() == count
+        for i in 0..count { assert used[i] == i }
     }
 }
 
@@ -471,13 +599,16 @@ test "abort an open transaction" {
         defer one.close()
         let two = fake_broker(mut a.cluster, 2)?
         defer two.close()
-        // The partition moves to broker 2. The producer sent more records since the first question.
+        // The partition moves to broker 2. The producer sent more records since the first question. The abort has the
+        // epoch of the coordinator that the leader knows now, 2.
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(producers_in([(1, NOT_LEADER, [])]))
         one.answer(metadata_with(TOPIC_ID, [1, 2]))
         two.answer(producers_in([(1, 0, [(6, 1, 100), (7, 3, 300)])]))
         two.answer(marked(7, "t", 1, 0))
-        assert a.abort_transaction(open_in(1, 7, 3, 100))?
+        let old = open_in(1, 7, 3, 100)
+        old.coordinator_epoch = 9
+        assert a.abort_transaction(old)?
         let body = b"\x02\x00\x00\x00\x00\x00\x00\x00\x07\x00\x05\x00\x02\x02t\x02\x00\x00\x00\x01\x00\x00\x00\x00\x02\x00\x00"
         assert two.requests_with_version()? == [
             (DESCRIBE_PRODUCERS, 0, producers_question([1])), (WRITE_TXN_MARKERS, 1, body.to_vec()),
@@ -485,12 +616,10 @@ test "abort an open transaction" {
         assert one.requests()?.len() == 3
 
         // Without an earlier transaction in this partition, the coordinator epoch is -1. Kafka does not take it.
-        let new = open_in(1, 7, 3, 100)
-        new.coordinator_epoch = -1
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
-        one.answer(producers_in([(1, 0, [(7, 3, 100)])]))
+        one.answer(producers_in([(1, 0, [(7, 3, 100)])], "t", -1))
         one.answer(marked(7, "t", 1, 0))
-        assert a.abort_transaction(new)?
+        assert a.abort_transaction(open_in(1, 7, 3, 100))?
         let sent = one.requests()?
         assert sent.len() == 3 && sent[2].1[20..24] == b"\x00\x00\x00\x00"
     }
@@ -532,7 +661,7 @@ test "an abort is sent only one time" {
         defer two.close()
         let t = open_in(0, 7, 3, 100)
         // Kafka can have done the work after some of these codes.
-        for code in [-1i16, 3, 5, 6, 7, 31, 47, 52, 56] {
+        for code in [-1i16, 3, 5, 6, 7, 20, 31, 47, 52, 56] {
             one.answer(metadata_with(TOPIC_ID, [1]))
             one.answer(producers_in([(0, 0, [(7, 3, 100)])]))
             one.answer(marked(7, "t", 0, code))

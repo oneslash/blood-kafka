@@ -31,12 +31,13 @@ pub struct TransactionDescription {
     /// "CompleteCommit" or "CompleteAbort". "Empty" if the producer did not start one yet. It is empty if there is an
     /// error.
     pub state: str,
+    /// -1 if there is an error.
     pub producer_id: i64,
-    /// Kafka increases it if a new producer opens with the same ID.
+    /// Kafka increases it if a new producer opens with the same ID. -1 if there is an error.
     pub producer_epoch: i16,
-    /// Kafka aborts the transaction after this time.
+    /// Kafka aborts the transaction after this time. 0 if there is an error.
     pub timeout_ms: i32,
-    /// When the transaction started, in milliseconds since 1970. `.None` if there is no open one.
+    /// When the open transaction started, in milliseconds since 1970. `.None` if there is no open one.
     pub started_ms: Option<i64>,
     /// The partitions of the open transaction. While Kafka ends it, only those that are not ready.
     pub topics: Vec<MemberTopic>,
@@ -103,7 +104,8 @@ pub fn Admin.describe_transactions(mut a: Admin, ids: [str]) -> Vec<TransactionD
 /// The transactions that are open now in all partitions of these topics, sorted by topic, partition and offset.
 ///
 /// This asks the leaders of the partitions, so it also finds a transaction that its coordinator does not know. Most
-/// open transactions are healthy. See `Admin.hanging_transactions`.
+/// open transactions are healthy. See `Admin.hanging_transactions`. While a partition moves to another leader, the
+/// answer can be a bit old, and can have a transaction that just ended.
 ///
 /// It fails for example with `Broker(3)` if a topic does not exist, and with `Broker(29)` if you may not read it.
 pub fn Admin.open_transactions(mut a: Admin, topics: [str]) -> Vec<OpenTransaction>
@@ -115,7 +117,7 @@ pub fn Admin.open_transactions(mut a: Admin, topics: [str]) -> Vec<OpenTransacti
     if names.is_empty() { return [] }
     let until = a.until()
     loop {
-        try { return a.try_open_transactions(names, end_of_try(until))? } catch { e => wait_after(e, until)? }
+        try { return a.try_open_transactions(names, end_of_try(until))? } catch { e => wait_for_leader(e, until)? }
     }
 }
 
@@ -126,10 +128,13 @@ pub fn Admin.open_transactions(mut a: Admin, topics: [str]) -> Vec<OpenTransacti
 /// The last records of the transaction must be older than `min_age_ms`. The default is 15 minutes, as the default of
 /// `transaction.max.timeout.ms`. If your brokers have a larger value, use this one too.
 ///
-/// **You must be allowed to describe all transactional IDs.** Kafka leaves out the others without an error, and then a
-/// healthy transaction can be in this list. You also need the permission to describe the topic `__transaction_state`,
-/// else it fails with `Broker(29)`. It fails with `Broker(15)` if a coordinator is down, because then nobody knows if
-/// its transactions are healthy.
+/// **You must be allowed to describe all transactional IDs.** If you may describe only some, this usually fails with
+/// `Broker(53)`. But if a rule hides only single IDs from you, Kafka does not say it, and then a healthy transaction
+/// can be in this list. You also need the permission to describe the topic `__transaction_state`, else it fails with
+/// `Broker(29)`.
+///
+/// It fails for example with `Broker(15)` or `Broker(16)` if a coordinator is down or moves until the time limit,
+/// because then nobody knows if its transactions are healthy.
 pub fn Admin.hanging_transactions(mut a: Admin, topics: [str], min_age_ms: u64 = 900_000) -> Vec<OpenTransaction>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -141,7 +146,7 @@ pub fn Admin.hanging_transactions(mut a: Admin, topics: [str], min_age_ms: u64 =
     let until = a.until()
     loop {
         try { return a.try_hanging_transactions(names, newest, end_of_try(until))? } catch {
-            e => wait_after(e, until)?
+            e => wait_for_leader(e, until)?
         }
     }
 }
@@ -153,32 +158,42 @@ pub fn Admin.hanging_transactions(mut a: Admin, topics: [str], min_age_ms: u64 =
 /// partitions can still be committed. To end the transaction of a producer that is gone, open a new `Producer` with
 /// the same `transactional_id`, or wait for its time limit.
 ///
-/// Returns `false` if this transaction is not open any more. Then this does nothing.
+/// Returns `false` if this transaction is not open any more. Then this does nothing. Kafka cannot check this in the
+/// same step as the abort. If the producer still works, it can end this transaction and start a new one just between
+/// the two, and then this aborts the new one. A transaction that hangs has no such producer.
 ///
 /// It fails for example with `Broker(31)` if you may not do this (it needs `Alter` for the cluster), and with
 /// `Broker(47)` or `Broker(52)` if the producer or the coordinator is newer now. After `Broker(3)`, `Broker(5)`,
-/// `Broker(6)`, `Broker(7)`, `Broker(56)` and `Broker(-1)`, and after an error that is not `Broker`, for example
-/// `TimedOut` or `Closed`, Kafka can have done the work, and this function does not try again. You can make the same
-/// call again: it first looks if exactly this transaction is still open.
+/// `Broker(6)`, `Broker(7)`, `Broker(20)`, `Broker(56)` and `Broker(-1)`, and after an error that is not `Broker`,
+/// for example `TimedOut` or `Closed`, Kafka can have done the work, and this function does not try again. You can
+/// make the same call again: it first looks if exactly this transaction is still open.
 pub fn Admin.abort_transaction(mut a: Admin, t: OpenTransaction) -> bool
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let until = a.until()
-    let found: Option<u64> = loop {
+    let found: Option<(u64, OpenTransaction)> = loop {
         // This changes nothing, so all errors here are safe for a new try.
-        try { break a.leader_with(t, end_of_try(until))? } catch { e => wait_after(e, until)? }
+        try { break a.leader_with(t, end_of_try(until))? } catch { e => wait_for_leader(e, until)? }
     }
-    let .Some(i) = found else { return false }
+    let .Some((i, now)) = found else { return false }
     a.cluster.peers[i].conn.until = until
     let w = std.bytes.Bytes.new()
-    write_abort_marker(mut w, t)
+    write_abort_marker(mut w, now)
     decode_abort_marker(t, a.cluster.peers[i].conn.ask(WRITE_TXN_MARKERS, 1, 1, w.view_of())?)?
     true
 }
 
-/// The index of the connection to the leader of the partition, or `.None` if this transaction is not open any more.
-priv fn Admin.leader_with(mut a: Admin, t: OpenTransaction, end: u64) -> Option<u64>
+/// Same as `wait_after`, but also waits for a new leader of a partition. Without 3 (unknown topic), which can be final.
+priv fn wait_for_leader(e: Error, until: u64) needs { std.sys.Clock } fails { Error } {
+    let is_new_leader = is_partition_moving(e) && e != .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+    if !can_help(e) && !is_new_leader || !can_wait(until) { fail e }
+    sleep_until(deadline_after(TRY_AGAIN_MS))
+}
+
+/// The index of the connection to the leader of the partition, and what the leader knows of this transaction now.
+/// `.None` if it is not open any more.
+priv fn Admin.leader_with(mut a: Admin, t: OpenTransaction, end: u64) -> Option<(u64, OpenTransaction)>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
@@ -192,7 +207,7 @@ priv fn Admin.leader_with(mut a: Admin, t: OpenTransaction, end: u64) -> Option<
         topic: Topic { name: t.topic.clone(), id: NO_TOPIC_ID }, partition: t.partition, offset: NO_OFFSET,
     }
     let open = a.cluster.peers[i].conn.open_transactions([wanted])?
-    if open.find_index({ o => is_same_transaction(o, t) }) is .Some(_) { .Some(i) } else { .None }
+    if open.find_index({ o => is_same_transaction(o, t) }) is .Some(n) { .Some((i, open[n].clone())) } else { .None }
 }
 
 /// The other values can change while it is open.
@@ -238,29 +253,71 @@ priv fn Admin.try_hanging_transactions(mut a: Admin, names: [str], newest: i64, 
     old.retain { t => t.last_timestamp <= newest }
     if old.is_empty() { return [] }
 
-    // Kafka does not list the transactions of a coordinator that is down.
+    // While a coordinator moves, its transactions are on no broker for a moment, and Kafka does not say it. So all
+    // coordinators must be there before and after the questions, and at the same brokers.
     a.cluster.check_peers()
     let m = a.cluster.metadata([STATE_TOPIC], share(end, 3))?
-    for p in topic_metadata(m, STATE_TOPIC)?.partitions {
-        if p.leader < 0 { fail .Broker(COORDINATOR_NOT_AVAILABLE) }
-    }
+    let tests = test_ids(topic_metadata(m, STATE_TOPIC)?.partitions.len())
+    let before = a.check_coordinators(tests, share(end, 3))?
     let producers: Vec<i64> = []
     for t in old { if !producers.contains(t.producer_id) { producers.push(t.producer_id) } }
     a.cluster.check_peers()
     let ids: Vec<str> = []
     for t in a.cluster.transactions(producers, share(end, 3))? { ids.push(t.id.clone()) }
     if !ids.is_empty() {
-        for d in a.try_describe_transactions(ids, share(end, 2))? {
+        for d in a.try_describe_transactions(ids, share(end, 3))? {
             if d.error is .Some(e) && e.code != TRANSACTIONAL_ID_NOT_FOUND { fail .Broker(e.code) }
             old.retain { t => !is_part_of(t, d) }
         }
     }
+    if a.check_coordinators(tests, share(end, 2))? != before { fail .Broker(NOT_COORDINATOR) }
     if old.is_empty() { return [] }
 
     // A healthy transaction could end since the first question.
     let open = a.try_open_transactions(names, end)?
     old.retain { t => open.find_index({ o => is_same_transaction(o, t) }) is .Some(_) }
     old
+}
+
+/// The coordinator of each of these IDs. Fails if one of them does not have the state of its transactions. Nobody uses
+/// the IDs, so a good coordinator says that it does not know them.
+priv fn Admin.check_coordinators(mut a: Admin, ids: [str], end: u64) -> Vec<Address>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let (brokers, refused) = a.coordinators_of(.Transaction, ids, share(end, 2))?
+    for (_, error) in refused { if error is .Some(e) { fail .Broker(e.code) } }
+    for d in a.describe_at(brokers, end)? {
+        if d.error is .Some(e) && e.code != TRANSACTIONAL_ID_NOT_FOUND { fail .Broker(e.code) }
+    }
+    let all: Vec<Address> = []
+    for id in ids { for (address, mine) in brokers { if mine.contains(id) { all.push(address.clone()) } } }
+    all
+}
+
+/// One transactional ID for each partition of the topic with the state.
+priv fn test_ids(partitions: u64) -> Vec<str> {
+    let ids: Vec<str> = []
+    let used: Vec<u64> = []
+    let n = 0u64
+    while ids.len() < partitions {
+        let id = "blood-kafka-test-${n}"
+        let partition = state_partition(id, partitions)
+        if !used.contains(partition) {
+            used.push(partition)
+            ids.push(move id)
+        }
+        n += 1
+    }
+    ids
+}
+
+/// The partition with the state of this ID. Kafka uses the hash of a Java string, which is the same for ASCII.
+priv fn state_partition(id: [u8], partitions: u64) -> u64 {
+    let hash = 0u64
+    for b in id { hash = (hash * 31 + b.to_u64()) % 0x1_0000_0000 }
+    let positive = if hash == 0x8000_0000 { 0 } else if hash > 0x8000_0000 { 0x1_0000_0000 - hash } else { hash }
+    positive % partitions
 }
 
 /// The coordinator knows that this producer has a transaction in this partition.
@@ -280,6 +337,16 @@ priv fn Admin.try_describe_transactions(mut a: Admin, ids: [str], end: u64) -> V
         id: move id, state: "", producer_id: -1, producer_epoch: -1, timeout_ms: 0, started_ms: .None, topics: [],
         error: move error,
     }) }
+    for d in move a.describe_at(brokers, end)? { all.push(move d) }
+    all
+}
+
+/// Asks these coordinators for their transactions.
+priv fn Admin.describe_at(mut a: Admin, brokers: Vec<(Address, Vec<str>)>, end: u64) -> Vec<TransactionDescription>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let all: Vec<TransactionDescription> = []
     for n in 0..brokers.len() {
         // This can be long after the last check.
         a.cluster.check_peers()
@@ -315,8 +382,8 @@ fn Cluster.transactions(mut c: Cluster, producers: [i64], until: u64) -> Vec<Tra
     ids
 }
 
-/// The open transactions in these partitions. This broker must be the leader of all of them. The offsets have no
-/// meaning.
+/// The open transactions in these partitions. This broker should be the leader of all of them: other brokers with a
+/// copy answer too, but can be behind. The offsets have no meaning.
 fn Connection.open_transactions(mut c: Connection, partitions: [PartitionOffset]) -> Vec<OpenTransaction>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
@@ -375,9 +442,15 @@ priv fn decode_describe_transactions(frame: [u8]) -> Vec<TransactionDescription>
             topics.push(MemberTopic { topic: move topic, partitions: move partitions })
         }
         skip_tags(mut r)?
+        // With an error, all numbers are 0, which is also a valid producer ID.
+        let is_good = code == 0
+        // After the end of a transaction, Kafka still sends its start.
+        let is_open = is_good && started >= 0 && !std.text.starts_with(state, "Complete")
         all.push(TransactionDescription {
-            id: move id, state: move state, producer_id, producer_epoch, timeout_ms,
-            started_ms: if started < 0 { .None } else { .Some(started) },
+            id: move id, state: move state,
+            producer_id: if is_good { producer_id } else { -1 },
+            producer_epoch: if is_good { producer_epoch } else { -1 },
+            timeout_ms, started_ms: if is_open { .Some(started) } else { .None },
             topics: move topics, error: admin_error(code, ""),
         })
     }
@@ -400,10 +473,10 @@ priv fn decode_open_transactions(partitions: [PartitionOffset], frame: [u8]) -> 
             let code = read_i16(mut r)?
             skip_nullable(mut r)? // message
             if code != 0 {
-                let e: Error = .Broker(code)
-                // The metadata had this partition, so this broker is not the leader any more, or not yet.
-                let reason: Error = if is_partition_moving(e) { .Broker(LEADER_NOT_AVAILABLE) } else { e }
-                problem = .Some(clearer(problem, reason))
+                // The metadata had this partition, so this broker just does not know it yet.
+                let e: Error = .Broker(if code == UNKNOWN_TOPIC_OR_PARTITION { LEADER_NOT_AVAILABLE } else { code })
+                // An error that a new try cannot solve is more important.
+                if problem is .None || !is_partition_moving(e) { problem = .Some(e) }
             }
             for _ in 0..read_len(mut r)? {
                 let producer_id = read_i64(mut r)?
