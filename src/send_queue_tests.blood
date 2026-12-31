@@ -563,7 +563,7 @@ test "a later record has its own time limit" {
         let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
         defer one.close()
         // Partition 0 has a problem for 1 second. After 0.2 seconds, partition 1 has a final result.
-        for n in 0..12 {
+        for n in 0..11 {
             one.answer(match n {
                 0 | 1 => produced(TOPIC_ID, [(0, NOT_LEADER, -1), (1, NOT_LEADER, -1)]),
                 2 => produced(TOPIC_ID, [(0, NOT_LEADER, -1), (1, MESSAGE_TOO_LARGE, -1)]),
@@ -571,6 +571,8 @@ test "a later record has its own time limit" {
             })
             one.answer(metadata_with(TOPIC_ID, [1, 1]))
         }
+        // After the last error of the old records, the next batch needs new metadata first.
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
         let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 10_000_000 })?
         defer q.close()

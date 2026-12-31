@@ -1,0 +1,331 @@
+/// The client is over a limit of Kafka (quota): an answer has a time, and Kafka does not read the next request on this
+/// connection for so long.
+namespace kafka
+
+/// The same answer with this time. `at` is the place of the time. By default, it is after the tags.
+priv fn throttled(answer: [u8], ms: i32, at: u64 = 1) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(answer[0..at])
+    write_i32(mut w, ms)
+    w.push_bytes(answer[at + 4..])
+    w.into_vec()
+}
+
+/// For the answer to `Producer.send`, where the time is before the last tags.
+priv fn throttled_produced(partition: i32, ms: i32) -> Vec<u8> {
+    let answer = produced(TOPIC_ID, [(partition, 0, 100)])
+    throttled(answer, ms, answer.len() - 5)
+}
+
+test "where the throttle time is" {
+    // The number after the correlation ID and the tags.
+    let usual = response(7, b"\x00\x00\x00\x01\x02\x09\x09\x09\x09\x09")
+    for api_key in [FETCH, METADATA, LIST_OFFSETS, CONSUMER_GROUP_HEARTBEAT, CREATE_TOPICS, DESCRIBE_LOG_DIRS] {
+        assert throttle_time_in(api_key, usual[4..]) == 258
+    }
+    let with_tag = response(7, b"\x01\x05\x01\xff\x00\x00\x01\x02")
+    assert throttle_time_in(FETCH, with_tag[4..]) == 258
+    let after_code = response(7, b"\x00\x1d\x00\x00\x01\x02\x00\x00\x00\x00")
+    assert throttle_time_in(OFFSET_DELETE, after_code[4..]) == 258
+    for api_key in [PRODUCE, API_VERSIONS, SASL_HANDSHAKE, SASL_AUTHENTICATE, WRITE_TXN_MARKERS] {
+        assert throttle_time_in(api_key, usual[4..]) == 0
+    }
+    // Wrong answers.
+    for n in 0..9u64 { assert throttle_time_in(FETCH, usual[4..4 + n]) == 0 }
+}
+
+test "a connection waits before the next request" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = two_brokers()
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let start = std.sys.Clock.now()
+        // The longer time counts, and a negative one does not.
+        one.answer(throttled(metadata_with(TOPIC_ID, [1, 1]), 700))
+        let _ = c.peers[0].conn.metadata(["t"])?
+        assert ms_since(start) == 0 && one.requests()?.len() == 1
+        c.peers[0].conn.be_quiet(300)
+        c.peers[0].conn.be_quiet(-5)
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        let _ = c.peers[0].conn.metadata(["t"])?
+        assert ms_since(start) == 700 && c.network_stats().throttle_ms == 1000
+
+        // The request still has all of its own time.
+        c.peers[0].conn.be_quiet(900)
+        assert metadata_call_error(mut c.peers[0].conn) == .Some(.TimedOut)
+        assert ms_since(start) == 700 + 900 + 1000
+    }
+}
+
+test "a connection does not send a request if the wait is too long" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = two_brokers()
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let start = std.sys.Clock.now()
+        for ms in [std.i32.MAX, 1000] {
+            c.peers[0].conn.quiet_until = 0
+            c.peers[0].conn.be_quiet(ms)
+            assert metadata_call_error(mut c.peers[0].conn) == .Some(.TimedOut)
+        }
+        assert ms_since(start) == 0 && one.requests()?.is_empty()
+        // It is still usable.
+        std.sys.Clock.sleep(std.time.millis(1000))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        assert metadata_call_error(mut c.peers[0].conn) is .None
+    }
+}
+
+test "questions for any broker go to one that reads" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        let start = std.sys.Clock.now()
+        one.answer(throttled(metadata_with(TOPIC_ID, [1, 1]), 400))
+        two.answer(throttled(metadata_with(TOPIC_ID, [1, 1]), 900))
+        for _ in 0..2 { let _ = a.metadata([])? }
+        assert ms_since(start) == 0 && one.requests()?.len() == 1 && two.requests()?.len() == 1
+        a.cluster.hosts = [address_of(2), address_of(3)]
+        assert a.cluster.addresses() == [address_of(3), address_of(1), address_of(2)]
+        a.cluster.hosts = []
+        // Now no broker reads.
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        let _ = a.metadata([])?
+        assert ms_since(start) == 400 && one.requests()?.len() == 1 && two.requests()?.is_empty()
+        assert a.stats().throttle_ms == 1300
+    }
+}
+
+test "a change waits, and is not sent if the wait is too long" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        a.cluster.nodes.truncate(1)
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // More than the time of one try.
+        for (ms, works) in [(300i32, true), (700, true), (1000, false), (60_000, false)] {
+            let start = std.sys.Clock.now()
+            a.cluster.peers[0].conn.quiet_until = 0
+            a.cluster.peers[0].conn.be_quiet(ms)
+            if works {
+                one.answer(metadata_with(TOPIC_ID, [1, 1]))
+                one.answer(changed(DELETE_TOPICS, [("a", 0, "")]))
+                assert delete(mut a, ["a"]) == .Ok([ok("a")])
+                assert ms_since(start) >= ms.to_u64() && one.requests()?.len() == 2
+            } else {
+                assert delete(mut a, ["a"]) == .Err(.TimedOut)
+                assert ms_since(start) <= 1000 && one.requests()?.is_empty()
+            }
+        }
+    }
+}
+
+test "the producer waits before the next batch" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (ms, works) in [(300i32, true), (700, true), (60_000, false)] {
+            let p = producer([1, 1])
+            defer p.close()
+            p.cluster.nodes.truncate(1)
+            let one = fake_broker(mut p.cluster, 1)?
+            defer one.close()
+            let start = std.sys.Clock.now()
+            one.answer(throttled_produced(0, ms))
+            assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(100))]) && ms_since(start) == 0
+            assert one.requests()?.len() == 1
+            if works {
+                // The second one is more than the time of the first try, so there is a new try, with new metadata.
+                if ms == 700 { one.answer(metadata_with(TOPIC_ID, [1, 1])) }
+                one.answer(throttled_produced(1, 0))
+                assert send(mut p, values(["b"])) == .Ok([(1, [0], .Ok(100))]) && ms_since(start) == ms.to_u64()
+                assert one.requests()?.len() == (if ms == 700 { 2u64 } else { 1 })
+            } else {
+                assert send(mut p, values(["b"])) == .Ok([(1, [0], .Err(.TimedOut))])
+                assert ms_since(start) <= 1000 && one.requests()?.is_empty()
+            }
+            assert p.stats().network.throttle_ms == ms.to_u64()
+        }
+    }
+}
+
+test "a leader that does not read for long does not stop the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (ms, first, waited) in [(450i32, Option<Error>.None, 450u64), (700, .Some(.TimedOut), 0), (60_000, .Some(.TimedOut), 0)] {
+            let c = two_brokers()
+            defer c.close()
+            let one = fake_broker(mut c, 1)?
+            defer one.close()
+            let two = fake_broker(mut c, 2)?
+            defer two.close()
+            c.peers[0].conn.be_quiet(ms)
+            let start = std.sys.Clock.now()
+            let (peers, failed) = c.leaders([1, 2], deadline_after(1000))
+            assert ms_since(start) == waited
+            if first is .Some(e) {
+                assert peers == [(2, 1)] && failed == [(1, e)]
+            } else {
+                assert peers == [(1, 0), (2, 1)] && failed.is_empty()
+            }
+        }
+    }
+}
+
+test "poll is not an error if the leaders do not read" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Latest, .None)
+        defer c.close()
+        // The offset of partition 1 is from the same broker, so `poll` cannot ask for it either.
+        c.positions[1].leader = 1
+        c.positions[1].offset = NO_OFFSET
+        // It is also time for new metadata.
+        c.valid_until = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let start = std.sys.Clock.now()
+        c.cluster.peers[0].conn.be_quiet(1200)
+        for n in 1..3u64 {
+            assert poll_summary(mut c) == .Ok([]) && ms_since(start) == n * 500
+        }
+        assert one.requests()?.is_empty() && c.stats().problems == 0
+        c.valid_until = std.u64.MAX
+        // This one waits only for the rest of the time.
+        one.answer(offsets_answer(LIST_OFFSETS, [(1, 0, 20)]))
+        one.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, [])]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1)]) && ms_since(start) == 1200
+    }
+}
+
+test "poll waits only for the first leader" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for first in 0..2u64 {
+            let c = consumer(.Latest, .None)
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut c.cluster, 2)?
+            defer two.close()
+            let start = std.sys.Clock.now()
+            c.cluster.peers[first].conn.be_quiet(300)
+            c.cluster.peers[1 - first].conn.be_quiet(400)
+            one.answer(fetched([(0, 0, records_from(10, 1)?)]))
+            two.answer(fetched([(1, 0, records_from(20, 1)?)]))
+            assert poll_summary(mut c) == .Ok([if first == 0 { (0, 10, 1) } else { (1, 20, 1) }])
+            assert ms_since(start) == 300
+        }
+    }
+}
+
+test "a connection that gets too old in the wait is not used" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = two_brokers()
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        c.peers[0].conn.be_quiet(300)
+        c.peers[0].conn.login_until = deadline_after(200)
+        let error: Option<Error> = try {
+            let _ = c.peer(address_of(1), deadline_after(1000))?
+            .None
+        } catch { e => .Some(e) }
+        // It needs a new connection.
+        assert error == .Some(.HostNotFound) && c.peers.is_empty()
+    }
+}
+
+test "the first answer of a connection can have a time too" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        // The time is before the last tags.
+        answer_with(server, response(0, throttled(APIS, 300, APIS.len() - 5)))
+        answer_with(server, response(1, EMPTY_METADATA))
+        let c = open_connection(move client, "localhost", Config { client_id: "me" })?
+        defer c.close()
+        assert c.quiet_until == deadline_after(300)
+        let start = std.sys.Clock.now()
+        assert c.metadata([])?.correlation_id == 1 && ms_since(start) == 300
+    }
+}
+
+test "poll reads from the other leaders" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Latest, .None)
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        let start = std.sys.Clock.now()
+        // Kafka sends no records with this answer.
+        one.answer(throttled(fetched([(0, 0, [])]), 60_000))
+        two.answer(fetched([(1, 0, records_from(20, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(1, 20, 1)]) && one.requests()?.len() == 1
+        two.answer(fetched([(1, 0, records_from(21, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(1, 21, 1)])
+        // Also without an offset.
+        c.positions[0].offset = NO_OFFSET
+        two.answer(fetched([(1, 0, records_from(22, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(1, 22, 1)])
+        assert ms_since(start) == 0 && one.requests()?.is_empty() && two.requests()?.len() == 3
+        assert c.stats().problems == 0 && c.stats().network.throttle_ms == 60_000
+
+        // A connection that is too old is not used again, so its time does not count.
+        c.cluster.peers[0].conn.idle_until = deadline_after(200)
+        assert c.cluster.quiet_until(address_of(1)) == deadline_after(200)
+        c.cluster.peers[0].conn.login_until = deadline_after(100)
+        assert c.cluster.quiet_until(address_of(1)) == deadline_after(100)
+        c.cluster.peers[0].conn.usable = false
+        assert c.cluster.quiet_until(address_of(1)) == 0
+        c.cluster.peers[0].conn.usable = true
+        c.cluster.peers[0].conn.idle_until = NO_LIMIT
+        c.cluster.peers[0].conn.login_until = NO_LIMIT
+
+        // The start of the consumer needs the answer, so it waits.
+        c.cluster.peers[0].conn.quiet_until = 0
+        c.cluster.peers[0].conn.be_quiet(300)
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 30)]))
+        two.answer(offsets_answer(LIST_OFFSETS, [(1, 0, 40)]))
+        c.seek_all(.Latest)?
+        assert next_offsets(c) == (30, 40) && ms_since(start) == 300
+    }
+}
+
+test "the heartbeat waits for a coordinator that does not read" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // Also after a problem with the group.
+        for fails_at in [NO_LIMIT, deadline_after(10_000)] {
+            let c = sharing(.Latest, [0])
+            defer c.close()
+            c.positions[0].leader = 2
+            c.member.heartbeat_at = 0
+            c.group_fails_at = fails_at
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut c.cluster, 2)?
+            defer two.close()
+            let start = std.sys.Clock.now()
+            c.cluster.peers[0].conn.be_quiet(700)
+            two.answer(fetched([(0, 0, records_from(10, 1)?)]))
+            assert poll_summary(mut c) == .Ok([(0, 10, 1)]) && ms_since(start) == 0
+            assert one.requests()?.is_empty() && two.requests()? == [(FETCH, fetch_of([(0, 10)], 500))]
+
+            // The next heartbeat is in time.
+            std.sys.Clock.sleep(std.time.millis(600))
+            two.answer(fetched([(0, 0, [])]))
+            assert poll_summary(mut c) == .Ok([]) && one.requests()?.is_empty()
+            assert two.requests()? == [(FETCH, fetch_of([(0, 11)], 100))]
+            std.sys.Clock.sleep(std.time.millis(100))
+            one.answer(assigned(2, [0]))
+            two.answer(fetched([(0, 0, records_from(11, 1)?)]))
+            assert poll_summary(mut c) == .Ok([(0, 11, 1)]) && ms_since(start) == 700
+            assert one.requests()? == [heartbeat_of(2, [0])]
+            assert c.stats().problems == 0
+        }
+    }
+}

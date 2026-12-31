@@ -13,6 +13,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 - **Open transactions:** `Admin.transactions` lists the transactions, `Admin.describe_transactions` explains them, and `Admin.open_transactions` finds those that are open in a topic. `Admin.hanging_transactions` finds those that never end and block consumers, and `Admin.abort_transaction` ends one. See "Find open transactions" in the README.
 - **Disk use:** `Admin.log_dirs` returns the directories of a broker, how much space its disks have, and the size of each partition. See "Disk use" in the README.
 - `Config.max_idle_ms`: a `Producer`, a `Consumer` and an `Admin` open a new connection if the old one was idle for this time, by default 3 minutes. Before, a broker or a firewall could close an idle connection at the moment of a change. Then the call failed with `Closed` or `TimedOut`, and nobody knew if Kafka made the change. Less than 1000 is `InvalidInput`.
+- **Waits because of a limit (quota):** if Kafka tells a client to wait, the client does this before its next request, or asks another broker. Before, it sent the request at once and got no answer in this time, so a call could fail with `TimedOut` too early, and after a change nobody knew if Kafka made it. `Consumer.poll` reads from the other brokers in this time. `NetworkStats.throttle_ms` is the sum of these times.
 - `PartitionMetadata.leader_epoch` is larger after each change of the leader of a partition.
 
 ### Fixed

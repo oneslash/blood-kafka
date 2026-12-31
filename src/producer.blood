@@ -524,7 +524,7 @@ fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     for (id, e) in failed { for n in waiting_for(batches, id) { batches[n].failed(e, false) } }
 
     // All brokers work at the same time.
-    let sent: Vec<(Vec<u64>, u64, i32)> = []
+    let sent: Vec<(Vec<u64>, u64, Sent)> = []
     for n in 0..peers.len() {
         let (id, i) = peers[n]
         let mine = waiting_for(batches, id)
@@ -534,14 +534,14 @@ fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
         try {
             let wait_ms = ms_until(p.answer_until(until))
             let s = p.cluster.peers[i].conn.send_produce(p.transaction.id, p.acks, requests(batches, mine), wait_ms)?
-            sent.push((move mine, i, s.id))
+            sent.push((move mine, i, s))
         } catch { e => for n in waiting_for(batches, id) { batches[n].failed(e, false) } }
     }
     // Each broker has all of this time for its answer.
     let deadline = p.answer_until(until)
-    for (mine, i, id) in sent {
+    for (mine, i, s) in sent {
         try {
-            let r = p.cluster.peers[i].conn.receive_produce(p.transaction.id, Sent { id, deadline })?
+            let r = p.cluster.peers[i].conn.receive_produce(p.transaction.id, Sent { deadline, ..s })?
             for n in mine { batches[n].use_answer(r) }
         } catch { e => for n in mine { batches[n].failed(e, true) } }
     }

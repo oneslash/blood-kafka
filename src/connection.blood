@@ -14,7 +14,8 @@ pub struct Config {
     pub client_id: str = "blood-kafka",
     /// For a `Producer`, a `Consumer` and an `Admin`, the time limit of one call. For a `Connection`, the time limit
     /// to open the TCP connection, for the TLS handshake, and for each request. The DNS lookup has no
-    /// time limit.
+    /// time limit. If the client is over a limit of Kafka (quota), a request of a `Connection` waits before it is sent,
+    /// at most for this time too.
     pub timeout_ms: u32 = 30_000,
     /// `.None` means no encryption.
     pub tls: Option<Tls> = .None,
@@ -48,16 +49,20 @@ pub linear struct Connection {
     priv idle_until: u64 = NO_LIMIT,
     /// All requests end at this time, also if `timeout_ms` is longer.
     priv until: u64 = NO_LIMIT,
+    /// The client is over a limit (quota), so Kafka does not read the next request before this time.
+    priv quiet_until: u64 = 0,
     /// For `NetworkStats`.
     priv requests: u64 = 0,
     priv sent_bytes: u64 = 0,
     priv received_bytes: u64 = 0,
+    priv throttle_ms: u64 = 0,
 }
 
 /// A request that has no answer yet.
 @derive(Copy)
 priv struct Sent {
     id: i32,
+    api_key: i16,
     deadline: u64,
 }
 
@@ -169,7 +174,9 @@ fn Connection.receive_produce(mut c: Connection, transactional_id: str, sent: Se
     fails { Error }
 {
     let version = produce_version(c.apis, transactional_id)?
-    ProduceResponse.decode(version, c.receive_response(sent)?)?
+    let r = ProduceResponse.decode(version, c.receive_response(sent)?)?
+    c.be_quiet(r.throttle_time_ms)
+    r
 }
 
 /// Gets a new producer ID. Each broker can do this if `transactional_id` is empty. If not, this broker must
@@ -607,7 +614,9 @@ priv fn Connection.api_versions(mut c: Connection, version: i16) -> ApiVersions
 {
     let w = c.request(API_VERSIONS, version)
     write_api_versions(mut w)
-    ApiVersions.decode(c.round_trip(move w, 0)?)?
+    let v = ApiVersions.decode(c.round_trip(move w, 0)?)?
+    c.be_quiet(v.throttle_time_ms)
+    v
 }
 
 /// The newest version that the broker and we (`min` to `max`) support.
@@ -659,6 +668,7 @@ priv fn Connection.send_request(mut c: Connection, move request: std.bytes.Bytes
     let size = request.len() - 4
     if size > std.i32.MAX.to_u64() { fail .InvalidInput }
     request.put_u32_be(0, size.to_u32())
+    c.wait_for_broker(c.deadline(0))?
     let deadline = c.deadline(wait_ms)
     // The broker gets nothing, so the connection is still usable.
     if std.sys.Clock.now() >= deadline { fail .TimedOut }
@@ -669,7 +679,51 @@ priv fn Connection.send_request(mut c: Connection, move request: std.bytes.Bytes
     c.idle_until = deadline_after(c.max_idle_ms.to_u64())
     c.requests += 1
     c.send(request, deadline)?
-    Sent { id, deadline }
+    Sent { id, api_key: std.bytes.load_u16_be(request.view_of(), 4).to_i16(), deadline }
+}
+
+/// Waits until Kafka reads requests again. If this is not before `until`, it fails at once with `TimedOut`. Kafka got
+/// nothing, and the connection is still usable.
+fn Connection.wait_for_broker(c: Connection, until: u64) needs { std.sys.Clock } fails { Error } {
+    if std.sys.Clock.now() >= c.quiet_until { return }
+    if c.quiet_until >= until { fail .TimedOut }
+    sleep_until(c.quiet_until)
+    if std.tasks.scope_cancelled() { fail .Closed }
+}
+
+/// `quiet_until`, or when to stop using the connection if that is earlier.
+fn Connection.quiet_until_at_most(c: Connection) -> u64 {
+    std.num.min(c.quiet_until, std.num.min(c.idle_until, c.login_until))
+}
+
+/// Kafka does not read the next request for this time.
+fn Connection.be_quiet(mut c: Connection, throttle_time_ms: i32) needs { std.sys.Clock } {
+    if throttle_time_ms <= 0 { return }
+    c.quiet_until = std.num.max(c.quiet_until, deadline_after(throttle_time_ms.to_u64()))
+    c.throttle_ms += throttle_time_ms.to_u64()
+}
+
+/// How long Kafka does not read the next request, in milliseconds. For a wrong answer, this is 0.
+priv fn throttle_time_in(api_key: i16, frame: [u8]) -> i32 {
+    let r = std.bytes.Reader.new(frame)
+    let found: Result<i32, Error> = try {
+        let _correlation_id = read_i32(mut r)?
+        match api_key {
+            // It is at another place, see `receive_produce` and `api_versions`.
+            PRODUCE | API_VERSIONS => .Ok(0),
+            // They do not have it.
+            SASL_HANDSHAKE | SASL_AUTHENTICATE | WRITE_TXN_MARKERS => .Ok(0),
+            OFFSET_DELETE => {
+                let _error_code = read_i16(mut r)?
+                .Ok(read_i32(mut r)?)
+            }
+            _ => {
+                skip_tags(mut r)?
+                .Ok(read_i32(mut r)?)
+            }
+        }
+    } catch { e => .Err(e) }
+    if found is .Ok(ms) { ms } else { 0 }
 }
 
 /// When a step that starts now must end.
@@ -687,6 +741,7 @@ fn Connection.receive_response(mut c: Connection, sent: Sent) -> Vec<u8>
     let frame = c.receive(length.to_u64(), sent.deadline)?
     if std.bytes.load_u32_be(frame, 0) != sent.id.to_u32() { fail .Malformed }
     c.usable = true
+    c.be_quiet(throttle_time_in(sent.api_key, frame))
     frame
 }
 

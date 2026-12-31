@@ -281,6 +281,9 @@ fn Consumer.close_until(move c: Consumer, until: u64)
 
 /// Returns the new records of all partitions. Empty if there are none after `limits.max_wait_ms`.
 ///
+/// If this client is over a limit of Kafka (quota), a broker does not read requests for some time. This is not an error:
+/// `poll` reads only from the other brokers then, and returns no records if there is no other one.
+///
 /// If a leader moved or a connection broke, it tries one more time with new metadata. It also does
 /// this every 5 minutes, to find new partitions. All this takes at most `connection.timeout_ms` more.
 /// Only a DNS lookup can take longer.
@@ -334,6 +337,11 @@ priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> V
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { PollError }
 {
+    // No leader reads a request now, because this client is over a limit. This is not a problem.
+    let quiet = c.quiet_until()
+    sleep_until(std.num.min(quiet, wait_until))
+    if std.sys.Clock.now() < quiet { return [] }
+
     c.retry = std.sys.Clock.now() >= c.valid_until
     let records: Vec<PartitionRecords> = []
     // A leader that does not answer leaves time to find the new one.
@@ -347,6 +355,13 @@ priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> V
     }
     if records.is_empty() && c.problem.take() is .Some(e) { fail e }
     records
+}
+
+/// When the first of the leaders reads the next request. This can be in the past.
+priv fn Consumer.quiet_until(c: Consumer) -> u64 {
+    let first = NO_LIMIT
+    for p in c.positions { first = std.num.min(first, c.cluster.leader_quiet_until(p.leader)) }
+    if first == NO_LIMIT { 0 } else { first }
 }
 
 /// Saves the position of all partitions, so call it after you used all records from `poll`.
@@ -608,7 +623,7 @@ priv fn Consumer.find_all_offsets(mut c: Consumer, start: Start, until: u64)
     fails { Error }
 {
     while true {
-        c.find_offsets(start, until)
+        c.find_offsets(start, until, false)
         let .Some(e) = c.problem.take() else { return }
         if !is_partition_moving(e.error) || !can_wait(until) { fail e.error }
         std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
@@ -786,8 +801,17 @@ priv fn Consumer.leaders(mut c: Consumer, has_offset: bool) -> Vec<i32> {
     ids
 }
 
-/// Uses `start` for the positions without an offset. Leaves time for the next step.
-priv fn Consumer.find_offsets(mut c: Consumer, start: Start, until: u64)
+/// Same as `leaders`, without those that do not read requests now, because this client is over a limit.
+priv fn Consumer.reading_leaders(mut c: Consumer, has_offset: bool) -> Vec<i32> needs { std.sys.Clock } {
+    let ids = c.leaders(has_offset)
+    let now = std.sys.Clock.now()
+    ids.retain { id => c.cluster.leader_quiet_until(id) <= now }
+    ids
+}
+
+/// Uses `start` for the positions without an offset. Leaves time for the next step. With `only_reading`, it does not
+/// wait for leaders that do not read requests now.
+priv fn Consumer.find_offsets(mut c: Consumer, start: Start, until: u64, only_reading: bool)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let time: i64 = match start {
@@ -801,7 +825,7 @@ priv fn Consumer.find_offsets(mut c: Consumer, start: Start, until: u64)
             return
         }
     }
-    let ids = c.leaders(false)
+    let ids = if only_reading { c.reading_leaders(false) } else { c.leaders(false) }
     for n in 0..ids.len() {
         try { c.find_offsets_of(ids[n], time, share(until, ids.len() - n + 1))? } catch { e => c.report(e, .None) }
     }
@@ -875,8 +899,8 @@ priv fn checked(
 priv fn Consumer.poll_once(mut c: Consumer, mut records: Vec<PartitionRecords>, wait_until: u64, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
-    c.find_offsets(c.start, until)
-    let (peers, failed) = c.cluster.leaders(c.leaders(true), until)
+    c.find_offsets(c.start, until, true)
+    let (peers, failed) = c.cluster.leaders(c.reading_leaders(true), until)
     for (_, e) in failed { c.report(e, .None) }
 
     let limits = c.limits
@@ -1108,6 +1132,12 @@ priv fn Consumer.update_group(mut c: Consumer, until: u64) -> Option<Error>
     if !c.share { return .None }
     c.removed = .None
     if std.sys.Clock.now() < c.group_try_at { return .None }
+    // The coordinator does not read a request now, because this client is over a limit.
+    if c.coordinator is .Some(a) && c.cluster.quiet_until(a) > std.sys.Clock.now() {
+        c.group_try_at = c.cluster.quiet_until(a)
+        c.member.heartbeat_at = std.num.max(c.member.heartbeat_at, c.group_try_at)
+        return .None
+    }
     let done: Result<(), Error> = try { .Ok(c.follow_group(until)?) } catch { e => .Err(e) }
     let .Err(e) = done else {
         c.group_fails_at = NO_LIMIT

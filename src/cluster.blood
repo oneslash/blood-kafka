@@ -254,14 +254,34 @@ fn Cluster.ask_all<T>(
     all
 }
 
-/// For questions that each broker can answer. The open connections are first.
+/// For questions that each broker can answer. The open connections are first. The brokers that do not read requests
+/// now, because the client is over a limit, are last.
 fn Cluster.addresses(mut c: Cluster) -> Vec<Address> needs { std.sys.Poll, std.sys.Clock } {
     c.check_peers()
+    let now = std.sys.Clock.now()
     let all: Vec<Address> = []
-    for p in c.peers { if p.conn.usable { all.push(p.address.clone()) } }
-    for n in c.nodes { if !all.contains(n.address) { all.push(n.address.clone()) } }
-    for a in c.hosts { if !all.contains(a) { all.push(a.clone()) } }
+    let quiet: Vec<Address> = []
+    for p in c.peers {
+        if !p.conn.usable { continue }
+        if p.conn.quiet_until > now { quiet.push(p.address.clone()) } else { all.push(p.address.clone()) }
+    }
+    for n in c.nodes { if !all.contains(n.address) && !quiet.contains(n.address) { all.push(n.address.clone()) } }
+    for a in c.hosts { if !all.contains(a) && !quiet.contains(a) { all.push(a.clone()) } }
+    all.append_move(move quiet)
     all
+}
+
+/// When Kafka reads the next request to this address. This can be in the past, and it is 0 without a connection. If the
+/// connection is too old before that, the next request gets a new one.
+fn Cluster.quiet_until(c: Cluster, a: Address) -> u64 {
+    let .Some(i) = c.peers.find_index { p => p.address == a } else { return 0 }
+    if c.peers[i].conn.usable { c.peers[i].conn.quiet_until_at_most() } else { 0 }
+}
+
+/// Same as `quiet_until`, for the broker with this `node_id`.
+fn Cluster.leader_quiet_until(c: Cluster, id: i32) -> u64 {
+    let .Some(i) = c.nodes.find_index { n => n.id == id } else { return 0 }
+    c.quiet_until(c.nodes[i].address)
 }
 
 /// Finds the connections that are not usable any more.
@@ -275,6 +295,8 @@ fn Cluster.check_peers(mut c: Cluster) needs { std.sys.Poll, std.sys.Clock } {
 ///
 /// Kafka closes connections that nobody uses, and it can end a login. After a request on such a connection, nobody
 /// knows if Kafka did the work. So this checks the connection. Call it again if there was a long step since then.
+///
+/// If the client is over a limit, this waits until Kafka reads the next request, or fails if that is after `until`.
 fn Cluster.peer(mut c: Cluster, a: Address, until: u64) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -283,6 +305,10 @@ fn Cluster.peer(mut c: Cluster, a: Address, until: u64) -> u64
     if std.tasks.scope_cancelled() { fail .Closed }
     if c.peers.find_index({ p => p.address == a }) is .Some(i) {
         c.peers[i].conn.check()
+        if c.peers[i].conn.usable && c.peers[i].conn.quiet_until > std.sys.Clock.now() {
+            c.peers[i].conn.wait_for_broker(until)?
+            c.peers[i].conn.check()
+        }
         if c.peers[i].conn.usable {
             c.peers[i].conn.until = until
             return i
@@ -357,6 +383,15 @@ fn Cluster.leaders(mut c: Cluster, ids: [i32], until: u64) -> (Vec<(i32, u64)>, 
 fn Cluster.connect_all(mut c: Cluster, all: [Address], until: u64) -> Vec<Result<u64, Error>>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
+    // Wait only one time for all brokers, and not if this takes too much time from the others.
+    let longest = end_of_try(until)
+    let quiet: u64 = 0
+    for a in all {
+        let end = c.quiet_until(a)
+        if end < longest { quiet = std.num.max(quiet, end) }
+    }
+    sleep_until(quiet)
+
     let problems: Vec<Option<Error>> = []
     for n in 0..all.len() {
         try {

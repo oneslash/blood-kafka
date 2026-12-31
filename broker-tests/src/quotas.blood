@@ -140,11 +140,55 @@ priv fn kafka_slows_down(mut a: kafka.Admin)
             if longest > 1_500_000_000 { break }
         }
         assert (longest > 1_500_000_000) == is_slow
+        // The client knew about each wait.
+        assert if is_slow { p.stats().network.throttle_ms > 1500 } else { p.stats().network.throttle_ms == 0 }
     }
     let none = kafka.QuotaChange { target: slow.target.clone(), reset: ["producer_byte_rate"] }
     quotas_work(a.change_quotas([none.clone()])?, [none.clone()])
     let _ = quotas_after(mut a, kafka.QuotaFilter {}, [])?
+    poll_waits(mut a)?
     check_results(a.delete_topics(["quotas"])?, [(0, "quotas")])
+}
+
+/// `poll` returns no records while Kafka lets the consumer wait, and has no problem. It loses no records.
+priv fn poll_waits(mut a: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let slow = kafka.QuotaChange { target: .Client(.Name("slow")), set: [("consumer_byte_rate", 50_000.0)] }
+    quotas_work(a.change_quotas([slow.clone()])?, [slow.clone()])
+    let _ = quotas_after(mut a, kafka.QuotaFilter {}, [slow.clone()])?
+    let end = a.find_offsets(["quotas"], .Latest)?[0].offset
+    let c = kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:19092"],
+        topics: [kafka.ConsumerTopic { name: "quotas" }],
+        start: .Earliest,
+        connection: kafka.Config { client_id: "slow" },
+    })?
+    defer c.close()
+    let (next, waits) = (0i64, 0u64)
+    let start = std.sys.Clock.now()
+    // Again from the start, until Kafka lets the client wait.
+    while waits < 2 {
+        assert std.sys.Clock.now() - start < 60_000_000_000
+        let before = c.stats().network.requests
+        let records = c.poll() catch { e => fail e.error }
+        if records.is_empty() && c.stats().network.requests == before { waits += 1 }
+        for p in records {
+            for n in 0..p.records.len() {
+                assert p.records.record(n).offset == next
+                next += 1
+            }
+        }
+        if next == end {
+            c.seek("quotas", 0, 0)?
+            next = 0
+        }
+    }
+    assert c.stats().problems == 0 && c.stats().network.throttle_ms > 0
+    let none = kafka.QuotaChange { target: slow.target.clone(), reset: ["consumer_byte_rate"] }
+    quotas_work(a.change_quotas([none.clone()])?, [none.clone()])
+    let _ = quotas_after(mut a, kafka.QuotaFilter {}, [])?
 }
 
 /// Over the limit for new partitions, Kafka does not create the topic, and the client must wait.
