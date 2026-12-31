@@ -1,0 +1,61 @@
+/// Our admin client deletes old records.
+namespace broker_tests
+
+priv const POLICY_VIOLATION: i16 = 44
+
+priv fn test_delete_records()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
+    defer a.close()
+    // Each broker is the leader of one partition.
+    let topics = [
+        kafka.NewTopic { name: "admin-r", brokers: [[1, 2], [2, 1]] },
+        kafka.NewTopic { name: "admin-k", settings: [("cleanup.policy", "compact")] },
+    ]
+    check_results(a.create_topics(topics)?, [(0, "admin-r"), (0, "admin-k")])
+    // The next clients can ask any broker, so both must know the topics.
+    for host in ["localhost:19092", "localhost:19093"] {
+        let b = kafka.Admin.open(kafka.AdminConfig { hosts: [host.clone()] })?
+        defer b.close()
+        assert leaders_after(mut b, "admin-r", 2)? == [1, 2]
+        let _ = leaders_after(mut b, "admin-k", 1)?
+    }
+    let p = open_producer()?
+    defer p.close()
+    let _ = send_numbers(mut p, "admin-r", 1, 200)?
+
+    let wanted = [
+        kafka.RecordsBefore { topic: "admin-r", partition: 1, offset: .None },
+        kafka.RecordsBefore { topic: "admin-x", partition: 0, offset: .None },
+        kafka.RecordsBefore { topic: "admin-r", partition: 0, offset: .Some(10) },
+        kafka.RecordsBefore { topic: "admin-k", partition: 0, offset: .None },
+        kafka.RecordsBefore { topic: "admin-r", partition: 2, offset: .None },
+    ]
+    let results = a.delete_records(wanted)?
+    assert results.len() == 5 && results[0].topic == "admin-r" && results[0].partition == 1
+    let .Some(end) = results[0].first_offset else { fail kafka.Error.NoOffset }
+    assert end > 0 && end < 190
+    assert results[2].first_offset == .Some(10) && results[2].error is .None
+    for (i, code) in [(1u64, UNKNOWN_TOPIC), (3, POLICY_VIOLATION), (4, UNKNOWN_TOPIC)] {
+        assert results[i].error is .Some(e) && e.code == code && results[i].first_offset is .None
+    }
+    let java = in_container("${TOOLS}/kafka-get-offsets.sh ${SERVER} --topic admin-r --time -2")?
+    assert java.contains("admin-r:0:10\n") && java.contains("admin-r:1:${end}\n")
+
+    // The offset is after the end, or already deleted.
+    let results = a.delete_records([
+        kafka.RecordsBefore { topic: "admin-r", partition: 0, offset: .Some(1000) },
+        kafka.RecordsBefore { topic: "admin-r", partition: 1, offset: .Some(1) },
+    ])?
+    assert results[0].error is .Some(e) && e.code == OFFSET_OUT_OF_RANGE && results[1].first_offset == .Some(end)
+
+    // A consumer gets only the records that are left: the numbers of partition 0 after the first 10.
+    let c = open("admin-r", "admin-r", .Earliest, kafka.FetchLimits {})?
+    defer c.close()
+    assert read(mut c, (200 - end - 10).to_u64())?.len() == (200 - end - 10).to_u64()
+    let _ = send_numbers(mut p, "admin-r", 201, 210)?
+    assert read(mut c, 10)? == numbers(201, 210)
+    check_results(a.delete_topics(["admin-r", "admin-k"])?, [(0, "admin-r"), (0, "admin-k")])
+}

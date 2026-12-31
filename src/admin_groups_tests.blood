@@ -305,6 +305,15 @@ test "the groups of all brokers" {
         assert a.groups()? == [listing("b", "classic")]
         assert one.requests()?.len() == 2 && two.requests()?.len() == 1
 
+        // All brokers start again. An empty list would be wrong.
+        let nobody = b"\x00\x00\x00\x00\x00\x01\x00\xff\xff\xff\xff\x01\x00\x00\x00"
+        one.answer(nobody)
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(listed(0, [("b", "classic")]))
+        two.answer(listed(0, []))
+        assert a.groups()? == [listing("b", "classic")]
+        assert one.requests()?.len() == 3 && two.requests()?.len() == 1
+
         // Without broker 2, the list would not be complete, so broker 1 does not need to answer.
         std.sys.Net.shutdown_write(two.fd)?
         for _ in 0..20 { one.answer(metadata_with(TOPIC_ID, [1, 1])) }

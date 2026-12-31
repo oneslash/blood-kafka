@@ -1,0 +1,197 @@
+/// Deletes the oldest records of partitions.
+namespace kafka
+
+priv const DELETE_RECORDS: i16 = 21
+
+/// For `Admin.delete_records`.
+pub struct RecordsBefore {
+    pub topic: str,
+    pub partition: i32,
+    /// The first record that stays. `.None` deletes all records that the partition has now.
+    pub offset: Option<i64>,
+}
+
+/// The result for one partition.
+@derive(Eq, Show)
+pub struct DeletedRecords {
+    pub topic: str,
+    pub partition: i32,
+    /// The offset of the first record that the partition still has, or of the next new one. `.None` if there is an
+    /// error.
+    pub first_offset: Option<i64>,
+    /// The error code is for example 1 if the partition does not have this offset yet, or 44 if the topic does not
+    /// allow it, because its `cleanup.policy` is only "compact".
+    pub error: Option<AdminError>,
+}
+
+/// Deletes all records before an offset. This cannot be undone. Each partition can be in `partitions` only one time.
+/// Returns one result for each partition, in the order of the call.
+///
+/// A consumer with a saved offset before the new first one starts again as `ConsumerConfig.start` says.
+pub fn Admin.delete_records(mut a: Admin, partitions: [RecordsBefore]) -> Vec<DeletedRecords>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    for i in 0..partitions.len() {
+        let p = partitions[i]
+        // -1 is the end of the partition for Kafka.
+        if p.partition < 0 || (p.offset ?? 0) < 0 { fail .InvalidInput }
+        for other in partitions[0..i] {
+            if other.topic == p.topic && other.partition == p.partition { fail .InvalidInput }
+        }
+    }
+    let until = a.until()
+    let results: Vec<Option<DeletedRecords>> = []
+    for _ in partitions { results.push(.None) }
+    while results.contains(.None) {
+        let left: Vec<u64> = []
+        for i in 0..results.len() { if results[i] is .None { left.push(i) } }
+        // Kafka did nothing for the partitions in `moving`, and a later try can help.
+        let moving: Vec<(u64, i16)> = []
+        let problem: Option<Error> = .None
+        let brokers = a.leaders_of(partitions, left, end_of_try(until), mut results, mut moving, mut problem)
+        a.delete_from(partitions, brokers, until, mut results, mut moving, mut problem)?
+        if !results.contains(.None) { break }
+        if problem is .Some(e) {
+            wait_after(e, until)?
+        } else if can_wait(until) {
+            sleep_until(deadline_after(TRY_AGAIN_MS))
+        } else {
+            // The error codes say why.
+            for (i, code) in moving { results[i] = .Some(not_deleted(partitions[i], code)) }
+            break
+        }
+    }
+    let all: Vec<DeletedRecords> = []
+    for r in move results {
+        let .Some(d) = move r else { fail .Malformed }
+        all.push(move d)
+    }
+    all
+}
+
+/// The leaders of the partitions in `left`, with the index of their connection and the indexes of their partitions.
+priv fn Admin.leaders_of(
+    mut a: Admin,
+    partitions: [RecordsBefore],
+    left: [u64],
+    end: u64,
+    mut results: Vec<Option<DeletedRecords>>,
+    mut moving: Vec<(u64, i16)>,
+    mut problem: Option<Error>,
+) -> Vec<(u64, Vec<u64>)>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let names: Vec<str> = []
+    for i in left { if !names.contains(partitions[i].topic) { names.push(partitions[i].topic.clone()) } }
+    a.cluster.check_peers()
+    // The leader of each partition in `left`.
+    let found: Vec<(u64, i32)> = []
+    try {
+        let m = a.cluster.metadata(names, share(end, 2))?
+        for i in left {
+            let leader: Result<i32, Error> = try {
+                .Ok(leader_of(topic_metadata(m, partitions[i].topic)?, partitions[i].partition)?)
+            } catch { e => .Err(e) }
+            match leader {
+                .Ok(-1) => moving.push((i, LEADER_NOT_AVAILABLE)),
+                .Ok(id) => found.push((i, id)),
+                .Err(.Broker(LEADER_NOT_AVAILABLE)) => moving.push((i, LEADER_NOT_AVAILABLE)),
+                .Err(.Broker(code)) => results[i] = .Some(not_deleted(partitions[i], code)),
+                .Err(e) => problem = .Some(e),
+            }
+        }
+    } catch { e => {
+        problem = .Some(e)
+        return []
+    } }
+    let ids: Vec<i32> = []
+    for (_, id) in found { if !ids.contains(id) { ids.push(id) } }
+    let (peers, failed) = a.cluster.leaders(ids, end)
+    for (_, e) in failed { problem = .Some(clearer(problem, e)) }
+    let brokers: Vec<(u64, Vec<u64>)> = []
+    for (id, peer) in peers {
+        let mine: Vec<u64> = []
+        for (i, leader) in found { if leader == id { mine.push(i) } }
+        brokers.push((peer, move mine))
+    }
+    brokers
+}
+
+/// Sends one request to each broker at the same time. Fails if an answer is lost, because then Kafka could have
+/// deleted the records.
+priv fn Admin.delete_from(
+    mut a: Admin,
+    partitions: [RecordsBefore],
+    brokers: Vec<(u64, Vec<u64>)>,
+    until: u64,
+    mut results: Vec<Option<DeletedRecords>>,
+    mut moving: Vec<(u64, i16)>,
+    mut problem: Option<Error>,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    // To connect to the other brokers can take long.
+    a.cluster.check_peers()
+    let waiting: Vec<(u64, Vec<u64>, Sent)> = []
+    for (peer, mine) in brokers {
+        let asked: Vec<PartitionOffset> = []
+        for i in mine {
+            let p = partitions[i]
+            let topic = Topic { name: p.topic.clone(), id: NO_TOPIC_ID }
+            asked.push(PartitionOffset { topic: move topic, partition: p.partition, offset: p.offset ?? -1 })
+        }
+        a.cluster.peers[peer].conn.until = until
+        // Without the full request, Kafka does nothing.
+        try { waiting.push((peer, mine.clone(), a.cluster.peers[peer].conn.send_delete_records(asked)?)) } catch {
+            e => problem = .Some(clearer(problem, e))
+        }
+    }
+    let lost: Option<Error> = .None
+    for (peer, mine, sent) in waiting {
+        try {
+            let answers = a.cluster.peers[peer].conn.receive_delete_records(sent)?
+            if answers.len() != mine.len() { fail Error.Malformed }
+            for i in mine {
+                let p = partitions[i]
+                let .Some(n) = answers.find_index { r => r.partition == p.partition && r.topic == .Name(p.topic.clone()) } else {
+                    fail Error.Malformed
+                }
+                match answers[n].error_code {
+                    0 => results[i] = .Some(DeletedRecords {
+                        topic: p.topic.clone(), partition: p.partition, first_offset: .Some(answers[n].offset), error: .None,
+                    }),
+                    // This broker is not the leader any more.
+                    UNKNOWN_TOPIC_OR_PARTITION | NOT_LEADER => moving.push((i, answers[n].error_code)),
+                    code => results[i] = .Some(not_deleted(p, code)),
+                }
+            }
+        } catch { e => lost = .Some(clearer(lost, e)) }
+    }
+    if lost is .Some(e) { fail e }
+}
+
+priv fn not_deleted(p: RecordsBefore, code: i16) -> DeletedRecords {
+    DeletedRecords { topic: p.topic.clone(), partition: p.partition, first_offset: .None, error: admin_error(code, "") }
+}
+
+/// The topics of DeleteRecords, v2. The offset -1 is the end of the partition.
+priv fn write_delete_records(mut w: std.bytes.Bytes, partitions: [PartitionOffset], work_ms: u32) {
+    write_topics(mut w, false, partitions, { mut w, p =>
+        write_i32(mut w, p.partition)
+        write_i64(mut w, p.offset)
+        write_no_tags(mut w)
+    })
+    w.push_u32_be(work_ms)
+    write_no_tags(mut w)
+}
+
+priv fn decode_delete_records(frame: [u8]) -> Vec<OffsetResult> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let results = read_topics(DELETE_RECORDS, false, frame, mut r)?
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    results
+}

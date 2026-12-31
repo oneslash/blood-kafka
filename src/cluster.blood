@@ -194,6 +194,8 @@ fn Cluster.groups(mut c: Cluster, until: u64) -> Vec<GroupListing>
     let _ = c.metadata([], share(until, 2), true)?
     let ids: Vec<i32> = []
     for n in c.nodes { ids.push(n.id) }
+    // All brokers are starting or stopping. An empty list would say that there are no groups.
+    if ids.is_empty() { fail .Broker(COORDINATOR_NOT_AVAILABLE) }
     let problem: Option<Error> = .None
     let (brokers, failed) = c.leaders(ids, until)
     for (_, e) in failed { problem = .Some(clearer(problem, e)) }

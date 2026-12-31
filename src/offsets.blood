@@ -256,6 +256,7 @@ priv fn read_partition(api_key: i16, mut r: std.bytes.Reader) -> (i16, i64) fail
         return (error_code, offset)
     }
     let offset = read_i64(mut r)?
+    if api_key == DELETE_RECORDS { return (read_i16(mut r)?, offset) }
     let _leader_epoch = read_i32(mut r)?
     skip_nullable(mut r)? // metadata
     (read_i16(mut r)?, offset)
