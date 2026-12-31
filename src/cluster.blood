@@ -108,7 +108,10 @@ fn Cluster.controller(mut c: Cluster, until: u64) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    c.check_peers()
     let id = c.metadata([], until, true)?.controller
+    // This can take long. An error after the request would not say if Kafka made the change.
+    c.check_peers()
     c.leader(id, until)?
 }
 

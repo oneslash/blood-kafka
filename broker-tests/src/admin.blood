@@ -8,7 +8,7 @@ priv const INVALID_REPLICATION_FACTOR: i16 = 38
 priv const INVALID_ASSIGNMENT: i16 = 39
 priv const INVALID_CONFIG: i16 = 40
 
-priv fn test_admin(mut c: kafka.Connection)
+priv fn test_admin()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
 {
@@ -61,7 +61,7 @@ priv fn test_admin(mut c: kafka.Connection)
     assert leaders_after(mut a, "admin-c", 4)? == [2, 1, 1, 2]
     assert leaders_after(mut a, "admin-d", 2)?.len() == 2
 
-    let old = topic_named(mut c, "admin-c")?
+    let old = a.metadata(["admin-c"])?.topics[0].topic.clone()
     check_results(
         a.delete_topics(["admin-x", "admin-c", "admin-a", "admin-d"])?,
         [(UNKNOWN_TOPIC, "admin-x"), (0, "admin-c"), (0, "admin-a"), (0, "admin-d")],

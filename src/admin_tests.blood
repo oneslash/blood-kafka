@@ -24,7 +24,6 @@ priv fn changed(api_key: i16, topics: [(str, i16, str)]) -> Vec<u8> {
             } else {
                 // No settings, and why.
                 w.push_bytes(b"\x00\x01\x00\x02\x00\x1d")
-                continue
             }
         } else {
             write_no_tags(mut w)
@@ -32,6 +31,12 @@ priv fn changed(api_key: i16, topics: [(str, i16, str)]) -> Vec<u8> {
     }
     write_no_tags(mut w)
     w.into_vec()
+}
+
+priv fn without_controller() -> Vec<u8> {
+    let m = metadata_with(TOPIC_ID, [1, 1])
+    for i in 45..49u64 { m[i] = 0xff }
+    m
 }
 
 priv fn ok(topic: str) -> TopicResult { TopicResult { topic: topic.clone(), error: .None } }
@@ -171,9 +176,7 @@ test "the admin client tries again only if Kafka did nothing" {
         assert one.requests()?.len() == 4
 
         // There is no controller, and then there is one.
-        let none = metadata_with(TOPIC_ID, [1, 1])
-        for i in 45..49u64 { none[i] = 0xff }
-        one.answer(none)
+        one.answer(without_controller())
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(changed(DELETE_TOPICS, [("a", 0, "")]))
         assert delete(mut a, ["a"]) == .Ok([ok("a")])
@@ -207,6 +210,7 @@ test "the admin client does not use a closed connection" {
         assert delete(mut a, ["a"]) == .Err(.HostNotFound)
         assert one.requests()?.is_empty() && !two.requests()?.is_empty()
 
+        assert a.stats().requests == a.cluster.network_stats().requests && a.stats().requests > 0
         std.sys.Net.shutdown_write(two.fd)?
         let error: Option<Error> = try {
             let _ = a.metadata(["a"])?
@@ -231,6 +235,73 @@ test "the admin client does not try again after a wrong answer" {
     }
 }
 
+test "the login of the controller ends while the client asks for it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // Before the second try, and during the first one: then broker 3 does not answer.
+        for slow in [false, true] {
+            let a = admin()
+            defer a.close()
+            a.cluster.nodes.push(Node { id: 3, address: address_of(3) })
+            let three = fake_broker(mut a.cluster, 3)?
+            defer three.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            a.cluster.peers[2].conn.login_until = deadline_after(50)
+            if !slow { three.answer(without_controller()) }
+            for _ in 0..20 { two.answer(metadata_with(TOPIC_ID, [1, 1])) }
+            assert delete(mut a, ["a"]) == .Err(.HostNotFound)
+            assert one.requests()?.is_empty()
+        }
+    }
+}
+
+test "the admin client does not wait after a permanent error" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        a.cluster.nodes.truncate(1)
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        for _ in 0..2 {
+            let refused = metadata_with(TOPIC_ID, [1, 1])
+            // CLUSTER_AUTHORIZATION_FAILED, for the full answer.
+            refused[refused.len() - 2] = 31
+            one.answer(refused)
+        }
+        assert delete(mut a, ["a"]) == .Err(.Broker(31))
+        assert one.requests()?.len() == 1
+        let error: Option<Error> = try {
+            let _ = a.metadata(["a"])?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.Broker(31)) && one.requests()?.len() == 1
+
+        // Without an answer, it connects again. Here this is not possible.
+        let again: Option<Error> = try {
+            let _ = a.metadata(["a"])?
+            .None
+        } catch { e => .Some(e) }
+        assert again == .Some(.HostNotFound) && one.requests()?.len() == 1
+    }
+}
+
+test "the admin client does not send a change without time for it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        a.cluster.peers[0].conn.until = deadline_after(1)
+        let error: Option<Error> = try {
+            let _ = a.cluster.peers[0].conn.change_topics(DELETE_TOPICS, b"\x01", .None)?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.TimedOut) && one.requests()?.is_empty()
+    }
+}
+
 test "calls that do not need Kafka" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let a = admin()
@@ -242,6 +313,11 @@ test "calls that do not need Kafka" {
         // Kafka selects the brokers, or the caller does.
         assert create(mut a, [NewTopic { name: "a", partitions: .Some(1), brokers: [[1]] }]) == .Err(.InvalidInput)
         assert create(mut a, [NewTopic { name: "a", replicas: .Some(1), brokers: [[1]] }]) == .Err(.InvalidInput)
+        // Kafka would use its default for -1.
+        for n in [0i16, -1] {
+            assert create(mut a, [NewTopic { name: "a", partitions: .Some(n.to_i32()) }]) == .Err(.InvalidInput)
+            assert create(mut a, [NewTopic { name: "a", replicas: .Some(n) }]) == .Err(.InvalidInput)
+        }
         assert one.requests()?.is_empty()
 
         one.answer(metadata_with(TOPIC_ID, [1, 1]))

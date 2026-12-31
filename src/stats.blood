@@ -2,7 +2,7 @@
 /// read them does not ask Kafka.
 namespace kafka
 
-/// All connections of a producer or a consumer together.
+/// All connections of a producer, a consumer or an admin client together.
 @derive(Copy, Eq, Show)
 pub struct NetworkStats {
     /// Connections that were ready for requests, after TLS and the login.

@@ -15,7 +15,7 @@ pub struct AdminConfig {
 /// For `Admin.create_topics`.
 pub struct NewTopic {
     pub name: str,
-    /// `.None` is the default of the brokers.
+    /// At least 1. `.None` is the default of the brokers.
     pub partitions: Option<i32> = .None,
     /// How many brokers have a copy of each partition. `.None` is the default of the brokers.
     pub replicas: Option<i16> = .None,
@@ -72,6 +72,8 @@ pub struct TopicResult {
 /// (Kafka needed too much time).
 ///
 /// After a change, it can take a moment until all brokers know it.
+///
+/// Each call takes at most `connection.timeout_ms`, and only a DNS lookup can take longer.
 pub linear struct Admin {
     priv cluster: Cluster,
 }
@@ -101,9 +103,15 @@ pub fn Admin.metadata(mut a: Admin, names: [str]) -> Metadata
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    a.cluster.check_peers()
-    a.cluster.metadata(names, a.until())?
+    let until = a.until()
+    loop {
+        a.cluster.check_peers()
+        try { return a.cluster.metadata(names, end_of_try(until))? } catch { e => wait_after(e, until)? }
+    }
 }
+
+/// The connections, the requests and the bytes. See "Monitoring" in the README.
+pub fn Admin.stats(a: Admin) -> NetworkStats { a.cluster.network_stats() }
 
 /// Creates topics. Kafka does not change a topic that exists: its result has the error code 36.
 pub fn Admin.create_topics(mut a: Admin, topics: [NewTopic], mode: AdminMode = .Apply) -> Vec<TopicResult>
@@ -112,6 +120,8 @@ pub fn Admin.create_topics(mut a: Admin, topics: [NewTopic], mode: AdminMode = .
 {
     let names: Vec<str> = []
     for t in topics {
+        // Kafka would use its default for -1.
+        if (t.partitions ?? 1) < 1 || (t.replicas ?? 1) < 1 { fail .InvalidInput }
         if !t.brokers.is_empty() && (t.partitions is .Some(_) || t.replicas is .Some(_)) { fail .InvalidInput }
         names.push(t.name.clone())
     }
@@ -154,7 +164,6 @@ priv fn Admin.change(mut a: Admin, api_key: i16, names: [str], topics: [u8], mod
 {
     if names.is_empty() { return [] }
     let until = a.until()
-    a.cluster.check_peers()
     loop {
         // Kafka did nothing until now, so all errors here are safe for a new try.
         let found: Result<u64, Error> = try { .Ok(a.cluster.controller(end_of_try(until))?) } catch { e => .Err(e) }
@@ -166,11 +175,22 @@ priv fn Admin.change(mut a: Admin, api_key: i16, names: [str], topics: [u8], mod
                 // The controller moved to another broker, which did not get the request.
                 let moved = results.find_index({ r => !(r.error is .Some(e) && e.code == NOT_CONTROLLER) }) is .None
                 if !moved || !can_wait(until) { return results }
+                sleep_until(deadline_after(TRY_AGAIN_MS))
             }
-            .Err(e) => if !can_retry(e) || !can_wait(until) { fail e }
+            .Err(e) => wait_after(e, until)?
         }
-        sleep_until(deadline_after(TRY_AGAIN_MS))
     }
+}
+
+/// Waits for the next try, or fails if it cannot help.
+priv fn wait_after(e: Error, until: u64) needs { std.sys.Clock } fails { Error } {
+    let can_help = match e {
+        // There is no controller at the moment, or we do not know its address yet.
+        .Broker(code) => code == LEADER_NOT_AVAILABLE,
+        _ => can_retry(e),
+    }
+    if !can_help || !can_wait(until) { fail e }
+    sleep_until(deadline_after(TRY_AGAIN_MS))
 }
 
 /// Kafka can send the results in another order.

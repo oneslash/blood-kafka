@@ -59,7 +59,7 @@ pub fn broker_tests.main()
     let can_share = can_share_partitions()?
     test_sharing(can_share)?
     test_exactly_once(can_share)?
-    test_admin(mut c)?
+    test_admin()?
     passed("our admin client creates, changes and deletes topics")
     answer_is_late()?
     passed("the answer is late, and Kafka does not store the same record two times")

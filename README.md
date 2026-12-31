@@ -342,7 +342,7 @@ pub fn main()
 ```blood
 namespace app
 
-pub fn app.main()
+pub fn main()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { kafka.Error }
 {
@@ -375,6 +375,7 @@ pub fn app.main()
 - `create_topics(topics, .OnlyCheck)` and `add_partitions(topics, .OnlyCheck)` change nothing. Kafka only says what
   would happen.
 - `metadata(["orders"])` returns the partitions of a topic, and `metadata([])` returns all topics.
+- Each call ends after at most `connection.timeout_ms`, by default 30 seconds. Only a DNS lookup can take longer.
 - If a call fails with an error like `TimedOut` or `Closed`, Kafka can have done the work. Then the same call again
   can say that a topic exists (36), or that it does not exist (3) after `delete_topics`.
 - After a change, it can take a moment until all brokers know it.
@@ -395,11 +396,11 @@ std.sys.Stdio.eprintln("${s.records / std.num.max(s.batches, 1)} records in each
 - Any task can call `queue.stats()`. If `used_bytes` is often near `max_bytes`, Kafka is slower than your tasks.
 - For the consumer, look at `problems`, and at `lag()` of each partition in `consumer.partitions()`.
 - `network` has the connections, the requests and the bytes. Many new `connections` mean that brokers or the
-  network have problems. Kafka also closes connections that nobody uses for some time, by default 10 minutes.
+  network have problems. `admin.stats()` returns only these numbers. Kafka also closes connections that nobody uses for some time, by default 10 minutes.
 
 ## TLS and login
 
-`ProducerConfig` and `ConsumerConfig` both have a `connection`:
+`ProducerConfig`, `ConsumerConfig` and `AdminConfig` have a `connection`:
 
 ```blood
 connection: kafka.Config {

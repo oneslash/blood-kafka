@@ -12,7 +12,7 @@ const NO_LIMIT: u64 = std.u64.MAX
 
 pub struct Config {
     pub client_id: str = "blood-kafka",
-    /// For a `Producer` and a `Consumer`, the time limit of one call. For a `Connection`, the time limit
+    /// For a `Producer`, a `Consumer` and an `Admin`, the time limit of one call. For a `Connection`, the time limit
     /// to open the TCP connection, for the TLS handshake, and for each request. The DNS lookup has no
     /// time limit.
     pub timeout_ms: u32 = 30_000,
@@ -354,7 +354,10 @@ fn Connection.change_topics(mut c: Connection, api_key: i16, topics: [u8], mode:
     w.push_bytes(topics)
     // How long Kafka can work. This leaves time for the answer.
     let now = std.sys.Clock.now()
-    w.push_u32_be(((std.num.max(c.deadline(0), now) - now) / 2_000_000).to_u32())
+    let work_ms = ((std.num.max(c.deadline(0), now) - now) / 2_000_000).to_u32()
+    // Better no request than one without a known result.
+    if work_ms == 0 { fail .TimedOut }
+    w.push_u32_be(work_ms)
     if mode is .Some(m) { w.push_byte(if m == .OnlyCheck { 1 } else { 0 }) }
     write_no_tags(mut w)
     decode_topic_results(api_key, c.round_trip(move w, 0)?)?
