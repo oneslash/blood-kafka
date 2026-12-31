@@ -550,6 +550,35 @@ test "abort has one time limit, and asks again for the epoch" {
     }
 }
 
+test "the coordinator stops after it saved the new epoch" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = transactional()
+        defer p.close()
+        p.transaction.open = true
+        p.transaction.coordinator = .Some(address_of(1))
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        one.answer(ended_with(0))
+        // Broker 1 has epoch 1 now, but does not say it. Broker 2 refuses epoch 0.
+        let lost = epoch_is(-1)
+        lost[6] = NOT_COORDINATOR.to_u8()
+        one.answer(lost)
+        one.answer(coordinator_is(2))
+        let fenced = epoch_is(-1)
+        fenced[6] = 90
+        two.answer(fenced)
+        assert abort_of_producer(mut p) == .Some(.Broker(90))
+        // It never asks without the old epoch, because this could stop a newer producer with the same ID.
+        assert one.requests()? == [ends(0, false), inits(FIRST), finds()] && two.requests()? == [inits(FIRST)]
+        // The transaction is over, so there is nothing to do in `close`.
+        assert !p.transaction.open && send_error(mut p, ["x"]) == .Some(.Broker(90))
+        p.leave_transaction(deadline_after(100))?
+        assert two.requests()?.is_empty()
+    }
+}
+
 test "close aborts an open transaction" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let done = transactional()

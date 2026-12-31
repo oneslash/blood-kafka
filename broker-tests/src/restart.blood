@@ -40,6 +40,7 @@ priv fn rolling_restart(can_share: bool)
     let copies: Vec<u64> = []
     let from_group: Vec<u64> = []
     let (from_x, from_y): (u64, u64) = (0, 0)
+    let (aborts, fenced): (u64, u64) = (0, 0)
     let end = std.sys.Clock.now() + 120 * SECOND
     scope {
         let running = fork { q.run { move _, _ => { let _ = lost.fetch_add(1, .SeqCst) } } }
@@ -61,7 +62,16 @@ priv fn rolling_restart(can_share: bool)
             t.commit()?
             if first % 20 == 0 {
                 write(mut t, "restarts-transactions", ["${first}", "${first + 1}"])?
-                t.abort()?
+                aborts += 1
+                // Kafka can save the new epoch and lose the answer. Then a program needs a new producer.
+                try { t.abort()? } catch {
+                    kafka.Error.Broker(PRODUCER_FENCED) => {
+                        fenced += 1
+                        let old = std.mem.replace<kafka.Producer>(mut t, open_transactional("restarts", 60_000)?)
+                        old.close()
+                    }
+                    e => fail e
+                }
             }
             copy_numbers(mut w)?
             let _ = count_numbers(mut c, mut copies)?
@@ -73,6 +83,8 @@ priv fn rolling_restart(can_share: bool)
         q.flush()?
     }
     assert lost.load(.SeqCst) == 0
+    // The coordinator moves at most three times: with each restart, and at the end to the preferred broker.
+    assert fenced <= 3 && fenced < aborts
     queue_kept_order(copies.len())?
     let r = open_reader("restarts-transactions")?
     defer r.close()
