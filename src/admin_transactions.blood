@@ -260,22 +260,25 @@ fn Admin.try_hanging_transactions(mut a: Admin, names: [str], newest: i64, end: 
     old.retain { t => t.last_timestamp <= newest }
     if old.is_empty() { return [] }
 
-    // While a coordinator moves, its transactions can be on no broker for a moment, and Kafka does not say it. A broker
-    // that did not hear of the move still has the old state. So all brokers must agree on the leaders, and nothing may
-    // change before all questions have an answer.
+    // While a coordinator moves, its transactions can be on no broker for a moment, and Kafka does not say it. The old
+    // one can still have the old state, also when it knows the new leader already. So all brokers must agree on the
+    // leaders, only the leaders may have the state, and nothing may change before all questions have an answer.
     let brokers: Vec<i32> = []
     for n in a.cluster.nodes { brokers.push(n.id) }
     let leaders = a.cluster.state_leaders(brokers, end)?
     let tests = test_ids(leaders.len())
     if tests.is_empty() { fail .Malformed }
+    let wanted: Vec<i32> = []
+    for id in tests { wanted.push(leaders[state_partition(id, leaders.len())].1) }
     let (before, _) = a.cluster.describe_everywhere(brokers, tests, [], end)?
+    if before != wanted { fail .Broker(NOT_COORDINATOR) }
     let producers: Vec<i64> = []
     for t in old { if !producers.contains(t.producer_id) { producers.push(t.producer_id) } }
     let ids: Vec<str> = []
     for t in a.cluster.transactions(brokers, producers, end)? { ids.push(t.id.clone()) }
     let (after, known) = a.cluster.describe_everywhere(brokers, tests, ids, end)?
     // The epoch also shows a partition that moved away and came back.
-    if before != after || a.cluster.state_leaders(brokers, end)? != leaders { fail .Broker(NOT_COORDINATOR) }
+    if after != wanted || a.cluster.state_leaders(brokers, end)? != leaders { fail .Broker(NOT_COORDINATOR) }
     old.retain { t => known.find_index({ d => is_part_of(t, d) }) is .None }
     if old.is_empty() { return [] }
 
@@ -304,10 +307,13 @@ fn Cluster.state_leaders(mut c: Cluster, brokers: Vec<i32>, until: u64) -> Vec<(
                 fail .Broker(COORDINATOR_NOT_AVAILABLE)
             }
             let leaders: Vec<(i32, i32, i32)> = []
-            for p in topic_metadata(m, STATE_TOPIC)?.partitions {
-                leaders.push((p.partition, p.leader, p.leader_epoch))
+            let topic = topic_metadata(m, STATE_TOPIC) catch { e =>
+                // The topic is new, and this broker did not hear of it yet.
+                fail if e == .Broker(UNKNOWN_TOPIC_OR_PARTITION) { Error.Broker(COORDINATOR_NOT_AVAILABLE) } else { e }
             }
+            for p in topic.partitions { leaders.push((p.partition, p.leader, p.leader_epoch)) }
             leaders.sort_by { x, y => x.0.cmp(y.0) }
+            for i in 0..leaders.len() { if leaders[i].0 != i.to_i32() { fail .Malformed } }
             if all is .Some(others) && others != leaders { fail .Broker(NOT_COORDINATOR) }
             all = .Some(move leaders)
         }
@@ -376,6 +382,14 @@ priv fn test_ids(partitions: u64) -> Vec<str> {
         ids.push("blood-kafka-test-${id}")
     }
     ids
+}
+
+/// The partition with the state of this ID. Kafka uses the hash of a Java string, which is the same for ASCII.
+priv fn state_partition(id: [u8], partitions: u64) -> u64 {
+    let hash = 0u64
+    for b in id { hash = (hash * 31 + b.to_u64()) % 0x1_0000_0000 }
+    let positive = if hash == 0x8000_0000 { 0 } else if hash > 0x8000_0000 { 0x1_0000_0000 - hash } else { hash }
+    positive % partitions
 }
 
 /// The coordinator knows that this producer has a transaction in this partition.

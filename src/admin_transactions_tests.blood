@@ -101,12 +101,13 @@ priv fn both_know(mut one: FakeBroker, mut two: FakeBroker, leaders: [i32], epoc
     two.answer(leaders_known([2, 1], leaders, epoch))
 }
 
-/// What one broker says about the test IDs and about others. `owners` has the broker with the state of each test ID.
+/// What one broker says about the test IDs and about others. `owners` has the broker with each part of the state.
 priv fn state_at(broker: i32, owners: [i32], others: Vec<(str, i16, i64, Vec<i32>)>, topic: str = "t") -> Vec<u8> {
     let all: Vec<(str, i16, i64, Vec<i32>)> = []
     let ids = test_ids(owners.len())
     for n in 0..owners.len() {
-        let code = if owners[n] == broker { TRANSACTIONAL_ID_NOT_FOUND } else { NOT_COORDINATOR }
+        let owner = owners[state_partition(ids[n], owners.len())]
+        let code = if owner == broker { TRANSACTIONAL_ID_NOT_FOUND } else { NOT_COORDINATOR }
         all.push((ids[n].clone(), code, 0, []))
     }
     for o in others { all.push(o.clone()) }
@@ -115,10 +116,10 @@ priv fn state_at(broker: i32, owners: [i32], others: Vec<(str, i16, i64, Vec<i32
 
 /// The start of `hanging_transactions`. Producer 1 has an old transaction in "t", and the state of all transactions has
 /// two partitions.
-priv fn before_the_state(mut one: FakeBroker, mut two: FakeBroker) needs { std.sys.Net } {
+priv fn before_the_state(mut one: FakeBroker, mut two: FakeBroker, leaders: [i32] = [1, 2]) needs { std.sys.Net } {
     one.answer(metadata_with(TOPIC_ID, [1]))
     one.answer(producers_in([(0, 0, [(1, 10, 0)])]))
-    both_know(mut one, mut two, [1, 2])
+    both_know(mut one, mut two, leaders)
 }
 
 /// DescribeProducers for one topic: the partition, the error code, and for each producer its ID, the first offset
@@ -571,6 +572,18 @@ test "without all coordinators, nobody knows if a transaction hangs" {
         both_know(mut one, mut two, [])
         assert hanging(mut a, 0) == .Err(.Malformed)
         assert one.requests()?.len() == 6 && two.requests()?.len() == 2
+        // Partition 1 is missing.
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(producers_in([(0, 0, [(1, 10, 0)])]))
+        let gap = leaders_known([1, 2], [1, 2])
+        // The last byte of its number. After it, there are 12 bytes of this partition and 6 of the answer.
+        let at = gap.len() - 6 - 12 - 1
+        assert gap[at] == 1
+        gap[at] = 2
+        one.answer(gap)
+        two.answer(gap)
+        assert hanging(mut a, 0) == .Err(.Malformed)
+        assert one.requests()?.len() == 3 && two.requests()?.len() == 1
 
         // 53: we may not see all IDs.
         let ids = test_ids(2)
@@ -650,8 +663,13 @@ test "a coordinator moves, and its transactions are on no broker for a moment" {
             one.answer(leaders_known([1, 2], [1, 2]))
             two.answer(leaders_known(known, [1, 2]))
         }
+        // Broker 2 did not hear of the topic with the state yet.
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(producers_in([(0, 0, [(1, 10, 0)])]))
+        one.answer(leaders_known([1, 2], [1, 2]))
+        two.answer(leaders_known([1, 2], [], 0, UNKNOWN_TOPIC_OR_PARTITION))
         // Then broker 1 has the transaction.
-        before_the_state(mut one, mut two)
+        before_the_state(mut one, mut two, [1, 1])
         one.answer(state_at(1, [1, 1], []))
         two.answer(state_at(2, [1, 1], []))
         one.answer(transactions_listed(0, [("one", 1, "Ongoing")]))
@@ -659,9 +677,9 @@ test "a coordinator moves, and its transactions are on no broker for a moment" {
         two.answer(transactions_listed(0, [(ids[0].clone(), 1, "Empty")]))
         one.answer(state_at(1, [1, 1], [("one", 0, 1, [0])]))
         two.answer(state_at(2, [1, 1], [("one", NOT_COORDINATOR, 0, [])]))
-        both_know(mut one, mut two, [1, 2])
+        both_know(mut one, mut two, [1, 1])
         assert hanging(mut a, 0) == .Ok([])
-        assert one.requests()?.len() == 6 + 4 + 3 * 3 + 7 && two.requests()?.len() == 4 + 2 + 3 + 5
+        assert one.requests()?.len() == 6 + 4 + 4 * 3 + 7 && two.requests()?.len() == 4 + 2 + 4 + 5
     }
 }
 
@@ -732,19 +750,34 @@ test "a broker is behind, and another one has the state already" {
         two.answer(transactions_listed(0, [("one", 1, "Empty")]))
         one.answer(state_at(1, [1, 1], [("one", 0, 1, [0])]))
         two.answer(state_at(2, [1, 2], [("one", 0, 1, [])]))
+        // Both know the new leader, or that there is none. But broker 1 does not have the state yet, and broker 2 still has
+        // the old one.
+        for leader in [1i32, -1] {
+            before_the_state(mut one, mut two, [1, leader])
+            one.answer(state_at(1, [1, 2], []))
+            two.answer(state_at(2, [1, 2], []))
+        }
+        // The same, but only after the list.
+        before_the_state(mut one, mut two, [1, 1])
+        one.answer(state_at(1, [1, 1], []))
+        two.answer(state_at(2, [1, 1], []))
+        one.answer(transactions_listed(0, []))
+        two.answer(transactions_listed(0, []))
+        one.answer(state_at(1, [1, 2], []))
+        two.answer(state_at(2, [1, 2], []))
         // Now it knows.
-        before_the_state(mut one, mut two)
+        before_the_state(mut one, mut two, [1, 1])
         one.answer(state_at(1, [1, 1], []))
         two.answer(state_at(2, [1, 1], []))
         one.answer(transactions_listed(0, []))
         two.answer(transactions_listed(0, []))
         one.answer(state_at(1, [1, 1], []))
         two.answer(state_at(2, [1, 1], []))
-        both_know(mut one, mut two, [1, 2])
+        both_know(mut one, mut two, [1, 1])
         one.answer(metadata_with(TOPIC_ID, [1]))
         one.answer(producers_in([(0, 0, [(1, 10, 0)])]))
         assert hanging(mut a, 0) == .Ok([open_in(0, 1, 10, 0)])
-        assert one.requests()?.len() == 4 + 6 + 9 && two.requests()?.len() == 2 + 4 + 5
+        assert one.requests()?.len() == 4 + 6 + 2 * 4 + 6 + 9 && two.requests()?.len() == 2 + 4 + 2 * 2 + 4 + 5
     }
 }
 
@@ -800,14 +833,6 @@ test "each step can use all the time of its try" {
         let result: Result<Vec<GroupListing>, Error> = try { .Ok(a.cluster.groups(end)?) } catch { e => .Err(e) }
         assert result == .Err(.TimedOut) && std.sys.Clock.now() >= end
     }
-}
-
-/// The partition with the state of this ID. Kafka uses the hash of a Java string, which is the same for ASCII.
-priv fn state_partition(id: [u8], partitions: u64) -> u64 {
-    let hash = 0u64
-    for b in id { hash = (hash * 31 + b.to_u64()) % 0x1_0000_0000 }
-    let positive = if hash == 0x8000_0000 { 0 } else if hash > 0x8000_0000 { 0x1_0000_0000 - hash } else { hash }
-    positive % partitions
 }
 
 test "the test IDs are in all partitions" {

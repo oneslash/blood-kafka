@@ -15,7 +15,8 @@ pub struct PartitionMetadata {
     pub error_code: i16,
     /// The `node_id` of the leader, or -1 if there is no leader.
     pub leader: i32,
-    /// Kafka adds 1 each time when the partition gets a leader or loses it.
+    /// Kafka makes it larger each time when the partition gets a leader or loses it, and sometimes also if the leader
+    /// stays the same.
     pub leader_epoch: i32 = -1,
     /// The `node_id` of each broker that must have a copy. The first one is the preferred leader.
     pub replicas: Vec<i32> = [],
