@@ -1,0 +1,215 @@
+/// Deletes the oldest records of partitions.
+namespace kafka
+
+priv const DELETE_RECORDS: i16 = 21
+
+/// For `Admin.delete_records`. Kafka does not allow a negative partition or offset.
+pub struct RecordsBefore {
+    pub topic: str,
+    pub partition: i32,
+    /// The first record that stays. `.None` deletes all records that the partition has now. If the leader moves
+    /// during the call, this can include records that arrive during the call.
+    pub offset: Option<i64>,
+}
+
+/// The result for one partition.
+@derive(Eq, Show)
+pub struct DeletedRecords {
+    pub topic: str,
+    pub partition: i32,
+    /// The offset of the first record that the partition still has, or of the next new one. `.None` if there is an
+    /// error.
+    pub first_offset: Option<i64>,
+    /// For example `Broker(1)` if the partition does not have this offset yet, or `Broker(44)` if the topic does not
+    /// allow it, because its `cleanup.policy` is only "compact".
+    ///
+    /// After `Broker(7)`, and after an error that is not `Broker`, for example `TimedOut` or `Closed`, Kafka can have
+    /// deleted the records. In rare cases, this is also true after `Broker(3)`, `Broker(5)`, `Broker(6)` and
+    /// `Broker(56)`: if the leader changes or fails while it waits for the other brokers with a copy.
+    pub error: Option<Error>,
+}
+
+/// Deletes all records before an offset. This cannot be undone. Each partition can be in `partitions` only one time.
+///
+/// Returns one result for each partition, in the order of the call, also if some or all brokers do not answer. The
+/// call itself fails only with `InvalidInput`, and then it deletes nothing.
+///
+/// If you do not know if Kafka deleted the records, you can call it again. With an offset, this is safe. But with
+/// `.None`, it can also delete newer records.
+///
+/// A consumer with a saved offset before the new first one starts again as `ConsumerConfig.start` says.
+pub fn Admin.delete_records(mut a: Admin, partitions: [RecordsBefore]) -> Vec<DeletedRecords>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let results: Vec<DeletedRecords> = []
+    // The indexes of the partitions without a final result.
+    let left: Vec<u64> = []
+    for i in 0..partitions.len() {
+        let p = partitions[i]
+        // -1 is the end of the partition for Kafka.
+        if p.partition < 0 || (p.offset ?? 0) < 0 { fail .InvalidInput }
+        for other in partitions[0..i] {
+            if other.topic == p.topic && other.partition == p.partition { fail .InvalidInput }
+        }
+        results.push(DeletedRecords {
+            topic: p.topic.clone(), partition: p.partition, first_offset: .None, error: .None,
+        })
+        left.push(i)
+    }
+    let until = a.until()
+    while !left.is_empty() {
+        let next: Vec<u64> = []
+        let brokers = a.leaders_of(partitions, left, end_of_try(until), mut results, mut next)
+        a.delete_from(partitions, brokers, until, mut results, mut next)
+        // Without a new try, the results have the errors of the last ones.
+        if next.is_empty() || !can_wait(until) { break }
+        sleep_until(deadline_after(TRY_AGAIN_MS))
+        left = move next
+    }
+    results
+}
+
+/// Kafka did nothing for this partition in this try. An error code of Kafka says more than a later broken connection,
+/// but an error that ends the tries is always the result.
+priv fn DeletedRecords.not_done(mut d: DeletedRecords, e: Error) {
+    let is_broken = !(e is .Broker(_)) && can_help(e)
+    if !is_broken || !(d.error is .Some(.Broker(_))) { d.error = .Some(e) }
+}
+
+/// The leaders of the partitions in `left`, as the index of their connection and the indexes of their partitions.
+/// The partitions in `next` need a new try.
+priv fn Admin.leaders_of(
+    mut a: Admin,
+    partitions: [RecordsBefore],
+    left: [u64],
+    end: u64,
+    mut results: Vec<DeletedRecords>,
+    mut next: Vec<u64>,
+) -> Vec<(u64, Vec<u64>)>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let names: Vec<str> = []
+    for i in left { if !names.contains(partitions[i].topic) { names.push(partitions[i].topic.clone()) } }
+    a.cluster.check_peers()
+    let problems: Vec<(u64, Error)> = []
+    // The leader of each partition.
+    let found: Vec<(u64, i32)> = []
+    try {
+        let m = a.cluster.metadata(names, share(end, 2))?
+        for i in left {
+            try {
+                found.push((i, leader_of(topic_metadata(m, partitions[i].topic)?, partitions[i].partition)?))
+            } catch { e => problems.push((i, e)) }
+        }
+    } catch { e => for i in left { problems.push((i, e)) } }
+    let ids: Vec<i32> = []
+    for (_, id) in found { if !ids.contains(id) { ids.push(id) } }
+    // The metadata can take long.
+    a.cluster.check_peers()
+    // Without a leader, the ID is -1, and no broker has it.
+    let (peers, failed) = a.cluster.leaders(ids, end)
+    for (id, e) in failed {
+        for (i, leader) in found { if leader == id { problems.push((i, e)) } }
+    }
+    for (i, e) in problems {
+        results[i].not_done(e)
+        if can_help(e) { next.push(i) }
+    }
+    let brokers: Vec<(u64, Vec<u64>)> = []
+    for (id, peer) in peers {
+        let mine: Vec<u64> = []
+        for (i, leader) in found { if leader == id { mine.push(i) } }
+        brokers.push((peer, move mine))
+    }
+    brokers
+}
+
+/// Sends one request to each broker at the same time. If an answer is lost, there is no new try, because then Kafka
+/// could have deleted the records.
+priv fn Admin.delete_from(
+    mut a: Admin,
+    partitions: [RecordsBefore],
+    brokers: Vec<(u64, Vec<u64>)>,
+    until: u64,
+    mut results: Vec<DeletedRecords>,
+    mut next: Vec<u64>,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    // To connect to the other brokers can take long too.
+    a.cluster.check_peers()
+    let waiting: Vec<(u64, Vec<u64>, Sent)> = []
+    for (peer, mine) in brokers {
+        let asked: Vec<PartitionOffset> = []
+        for i in mine {
+            let p = partitions[i]
+            let topic = Topic { name: p.topic.clone(), id: NO_TOPIC_ID }
+            asked.push(PartitionOffset { topic: move topic, partition: p.partition, offset: p.offset ?? -1 })
+        }
+        a.cluster.peers[peer].conn.until = until
+        // Without the full request, Kafka does nothing.
+        try { waiting.push((peer, mine.clone(), a.cluster.peers[peer].conn.send_delete_records(asked)?)) } catch { e =>
+            for i in mine {
+                results[i].not_done(e)
+                if can_help(e) { next.push(i) }
+            }
+        }
+    }
+    for (peer, mine, sent) in waiting {
+        try {
+            let answers = a.cluster.peers[peer].conn.receive_delete_records(sent)?
+            for (i, n) in same_partitions(partitions, mine, answers)? {
+                match answers[n].error_code {
+                    0 => {
+                        results[i].first_offset = .Some(answers[n].offset)
+                        results[i].error = .None
+                    }
+                    // This broker is not the leader any more.
+                    UNKNOWN_TOPIC_OR_PARTITION | LEADER_NOT_AVAILABLE | NOT_LEADER => {
+                        results[i].not_done(.Broker(answers[n].error_code))
+                        next.push(i)
+                    }
+                    code => results[i].error = .Some(.Broker(code)),
+                }
+            }
+        } catch { e => for i in mine { results[i].error = .Some(e) } }
+    }
+}
+
+/// The index of the answer for each partition in `mine`.
+priv fn same_partitions(partitions: [RecordsBefore], mine: [u64], answers: [OffsetResult]) -> Vec<(u64, u64)>
+    fails { Error }
+{
+    if answers.len() != mine.len() { fail .Malformed }
+    let all: Vec<(u64, u64)> = []
+    for i in mine {
+        let p = partitions[i]
+        let .Some(n) = answers.find_index { r => r.partition == p.partition && r.topic == .Name(p.topic.clone()) } else {
+            fail .Malformed
+        }
+        if answers[n].error_code == 0 && answers[n].offset < 0 { fail .Malformed }
+        all.push((i, n))
+    }
+    all
+}
+
+/// The topics of DeleteRecords, v2. The offset -1 is the end of the partition.
+priv fn write_delete_records(mut w: std.bytes.Bytes, partitions: [PartitionOffset], work_ms: u32) {
+    write_topics(mut w, false, partitions, { mut w, p =>
+        write_i32(mut w, p.partition)
+        write_i64(mut w, p.offset)
+        write_no_tags(mut w)
+    })
+    w.push_u32_be(work_ms)
+    write_no_tags(mut w)
+}
+
+priv fn decode_delete_records(frame: [u8]) -> Vec<OffsetResult> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let results = read_topics(DELETE_RECORDS, false, frame, mut r)?
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    results
+}

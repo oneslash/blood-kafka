@@ -1,4 +1,5 @@
-/// Creates, changes and deletes topics, and reads their settings. The groups are in `admin_groups`.
+/// Creates, changes and deletes topics, and reads their settings. The groups are in
+/// `admin_groups`, and `admin_records` deletes records.
 namespace kafka
 
 priv const CREATE_TOPICS: i16 = 19
@@ -258,16 +259,20 @@ priv fn Admin.change(mut a: Admin, api_key: i16, names: [str], topics: [u8], mod
 
 /// Waits for the next try, or fails if it cannot help.
 priv fn wait_after(e: Error, until: u64) needs { std.sys.Clock } fails { Error } {
-    let can_help = match e {
-        // There is no controller at the moment, or we do not know its address yet.
+    if !can_help(e) || !can_wait(until) { fail e }
+    sleep_until(deadline_after(TRY_AGAIN_MS))
+}
+
+/// A new try can help, if Kafka did nothing until now.
+priv fn can_help(e: Error) -> bool {
+    match e {
+        // There is no controller or leader at the moment, or we do not know its address yet.
         .Broker(LEADER_NOT_AVAILABLE) => true,
         // A broker starts, or gets the groups of another one.
         .Broker(COORDINATOR_LOAD_IN_PROGRESS | COORDINATOR_NOT_AVAILABLE | NOT_COORDINATOR) => true,
         .Broker(_) => false,
         _ => can_retry(e),
     }
-    if !can_help || !can_wait(until) { fail e }
-    sleep_until(deadline_after(TRY_AGAIN_MS))
 }
 
 /// Kafka can send the results in another order.

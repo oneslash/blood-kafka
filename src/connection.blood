@@ -413,15 +413,39 @@ fn Connection.change_topics(mut c: Connection, api_key: i16, topics: [u8], mode:
     let _ = common_version(c.apis, api_key, version, version)?
     let w = c.request(api_key, version)
     w.push_bytes(topics)
-    // How long Kafka can work. This leaves time for the answer.
-    let now = std.sys.Clock.now()
-    let work_ms = ((std.num.max(c.deadline(0), now) - now) / 2_000_000).to_u32()
-    // Better no request than one without a known result.
-    if work_ms == 0 { fail .TimedOut }
+    let work_ms = c.work_ms()?
     if api_key != INCREMENTAL_ALTER_CONFIGS { w.push_u32_be(work_ms) }
     if mode is .Some(m) { w.push_byte(if m == .OnlyCheck { 1 } else { 0 }) }
     write_no_tags(mut w)
     decode_topic_results(api_key, c.round_trip(move w, 0)?)?
+}
+
+/// How long Kafka can work on a change. This leaves time for the answer.
+priv fn Connection.work_ms(c: Connection) -> u32 needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    let work_ms = ((std.num.max(c.deadline(0), now) - now) / 2_000_000).to_u32()
+    // Better no request than one without a known result.
+    if work_ms == 0 { fail .TimedOut }
+    work_ms
+}
+
+/// Deletes the records before the offsets. This broker must be the leader of all the partitions. Call
+/// `receive_delete_records` before any other request.
+fn Connection.send_delete_records(mut c: Connection, partitions: [PartitionOffset]) -> Sent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, DELETE_RECORDS, 2, 2)?
+    let w = c.request(DELETE_RECORDS, version)
+    write_delete_records(mut w, partitions, c.work_ms()?)
+    c.send_request(move w, 0)?
+}
+
+fn Connection.receive_delete_records(mut c: Connection, sent: Sent) -> Vec<OffsetResult>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    decode_delete_records(c.receive_response(sent)?)?
 }
 
 /// Gets all settings of these topics.

@@ -1,0 +1,474 @@
+/// Uses the simulated brokers of `consumer_tests`.
+namespace kafka
+
+priv const POLICY_VIOLATION: i16 = 44
+
+/// The answer about the topic "t": the partition, the first offset and the error code.
+priv fn records_deleted(partitions: [(i32, i64, i16)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00\x02\x02t")
+    write_len(mut w, partitions.len())
+    for (partition, offset, code) in partitions {
+        write_i32(mut w, partition)
+        write_i64(mut w, offset)
+        write_i16(mut w, code)
+        write_no_tags(mut w)
+    }
+    w.push_bytes(b"\x00\x00")
+    w.into_vec()
+}
+
+priv fn before(partition: i32, offset: Option<i64>) -> RecordsBefore { RecordsBefore { topic: "t", partition, offset } }
+
+priv fn deleted_until(partition: i32, offset: i64) -> DeletedRecords {
+    DeletedRecords { topic: "t", partition, first_offset: .Some(offset), error: .None }
+}
+
+priv fn refused_records(partition: i32, code: i16) -> DeletedRecords {
+    DeletedRecords { topic: "t", partition, first_offset: .None, error: .Some(.Broker(code)) }
+}
+
+/// Kafka can have deleted the records, or the broker was never there.
+priv fn no_answer(partition: i32, e: Error) -> DeletedRecords {
+    DeletedRecords { topic: "t", partition, first_offset: .None, error: .Some(e) }
+}
+
+/// Partition 0 of the topics "t" and "u", both on broker 1.
+priv fn metadata_of_two_topics() -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00\x02\x00\x00\x00\x01\x09broker-1\x00\x00\x23\x84\x00\x00\x00\x00\x00\x00\x01\x03")
+    for name in ["t", "u"] {
+        w.push_bytes(b"\x00\x00")
+        write_bytes(mut w, name)
+        w.push_bytes(TOPIC_ID)
+        w.push_bytes(b"\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x01\x01\x01\x00\x80\x00\x00\x00\x00")
+    }
+    w.push_bytes(b"\x00\x00\x00")
+    w.into_vec()
+}
+
+priv fn delete_records_error(mut a: Admin, partitions: [RecordsBefore]) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let _ = a.delete_records(partitions)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+/// The partitions and the offsets in the request to delete records.
+priv fn asked_to_delete(partitions: [(i32, i64)], work_ms: u32) -> (i16, i16, Vec<u8>) {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x02\x02t")
+    write_len(mut w, partitions.len())
+    for (partition, offset) in partitions {
+        write_i32(mut w, partition)
+        write_i64(mut w, offset)
+        write_no_tags(mut w)
+    }
+    write_no_tags(mut w)
+    w.push_u32_be(work_ms)
+    write_no_tags(mut w)
+    (DELETE_RECORDS, 2, w.into_vec())
+}
+
+test "the request and the answer to delete records" {
+    let w = std.bytes.Bytes.new()
+    let partitions: Vec<PartitionOffset> = []
+    for (name, partition, offset) in [("t", 1i32, 5i64), ("u", 0, -1)] {
+        partitions.push(PartitionOffset { topic: Topic { name: name.clone(), id: NO_TOPIC_ID }, partition, offset })
+    }
+    write_delete_records(mut w, partitions, 300)
+    assert w.view_of() == b"\x03\x02t\x02\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x02u\x02\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x01\x2c\x00"
+
+    let frame = b"\x00\x00\x00\x07".to_vec()
+    for b in records_deleted([(1, 5, 0), (0, -1, 6)]) { frame.push(b) }
+    let results = decode_delete_records(frame)?
+    assert results.len() == 2 && results[0].topic == .Name("t") && results[0].partition == 1
+    assert results[0].offset == 5 && results[0].error_code == 0 && results[1].error_code == 6
+    let wrong: Vec<Vec<u8>> = []
+    for n in 0..frame.len() { wrong.push(frame[0..n].to_vec()) }
+    frame.push(0)
+    wrong.push(move frame)
+    for f in wrong {
+        let read: Result<Vec<OffsetResult>, Error> = try { .Ok(decode_delete_records(f)?) } catch { e => .Err(e) }
+        assert read is .Err(_)
+    }
+}
+
+test "delete the records of two brokers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+
+        one.answer(metadata_with(TOPIC_ID, [1, 2, 1, 1]))
+        one.answer(records_deleted([(3, -1, POLICY_VIOLATION), (0, 9, 0), (2, 0, 0)]))
+        two.answer(records_deleted([(1, 30, 0)]))
+        // Partition 7 does not exist.
+        let partitions = [before(1, .None), before(0, .Some(9)), before(7, .Some(1)), before(2, .Some(0)), before(3, .Some(4))]
+        assert a.delete_records(partitions)? == [
+            deleted_until(1, 30), deleted_until(0, 9), refused_records(7, UNKNOWN_TOPIC_OR_PARTITION), deleted_until(2, 0),
+            refused_records(3, POLICY_VIOLATION),
+        ]
+        // Kafka can work for half of the time.
+        let sent = one.requests_with_version()?
+        assert sent.len() == 2 && sent[1] == asked_to_delete([(0, 9), (2, 0), (3, 4)], 500)
+        assert two.requests_with_version()? == [asked_to_delete([(1, -1)], 500)]
+
+        one.answer(metadata_without_topic())
+        assert a.delete_records([before(0, .None)])? == [refused_records(0, UNKNOWN_TOPIC_OR_PARTITION)]
+        assert one.requests()?.len() == 1
+    }
+}
+
+test "calls to delete records that do not need Kafka" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        assert a.delete_records([])?.is_empty()
+        // Kafka would use the end of the partition for -1.
+        assert delete_records_error(mut a, [before(0, .Some(-1))]) == .Some(.InvalidInput)
+        assert delete_records_error(mut a, [before(-1, .None)]) == .Some(.InvalidInput)
+        let twice = [before(0, .Some(1)), before(1, .Some(1)), before(0, .None)]
+        assert delete_records_error(mut a, twice) == .Some(.InvalidInput)
+        assert one.requests()?.is_empty()
+    }
+}
+
+test "the leader moves before it deletes records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+
+        // Partition 0 moves to broker 2, and partition 1 has no leader at first. Partition 2 is done after one try.
+        one.answer(metadata_with(TOPIC_ID, [1, -1, 1]))
+        one.answer(records_deleted([(0, -1, NOT_LEADER), (2, 8, 0)]))
+        one.answer(metadata_with(TOPIC_ID, [2, 2, 1]))
+        two.answer(records_deleted([(0, -1, UNKNOWN_TOPIC_OR_PARTITION), (1, 6, 0)]))
+        one.answer(metadata_with(TOPIC_ID, [2, 2, 1]))
+        two.answer(records_deleted([(0, 5, 0)]))
+        let partitions = [before(0, .Some(5)), before(1, .Some(6)), before(2, .Some(8))]
+        assert a.delete_records(partitions)? == [deleted_until(0, 5), deleted_until(1, 6), deleted_until(2, 8)]
+        assert one.requests()?.len() == 4
+        let sent = two.requests()?
+        assert sent.len() == 2 && sent[1].1 == asked_to_delete([(0, 5)], 400).2
+
+        // At the end of the time limit, the error code says why.
+        for _ in 0..20 { one.answer(metadata_with(TOPIC_ID, [-1])) }
+        assert a.delete_records([before(0, .None)])? == [refused_records(0, LEADER_NOT_AVAILABLE)]
+        let _ = one.requests()?
+        assert two.requests()?.is_empty()
+    }
+}
+
+test "a broker does not answer after it got the request to delete records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // No answer, or an answer without the partition.
+        let answers: Vec<(Option<Vec<u8>>, Error)> = [
+            (.None, .TimedOut), (.Some(records_deleted([])), .Malformed), (.Some(records_deleted([(3, 0, 0)])), .Malformed),
+            (.Some(records_deleted([(0, 3, 0), (1, 3, 0)])), .Malformed), (.Some(records_deleted([(0, -1, 0)])), .Malformed),
+        ]
+        for (answer, want) in answers {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            // There is time for a new try.
+            a.cluster.peers[1].conn.timeout_ms = 300
+            for _ in 0..5 { one.answer(metadata_with(TOPIC_ID, [2, 1])) }
+            if answer is .Some(body) { two.answer(body) }
+            // Kafka could have deleted the records, and could have newer ones now.
+            assert a.delete_records([before(0, .None)])? == [no_answer(0, want)]
+            assert one.requests()?.len() == 1 && two.requests()?.len() == 1
+        }
+
+        // Broker 2 closed its connection, so it does not get the request.
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        std.sys.Net.shutdown_write(two.fd)?
+        one.answer(metadata_with(TOPIC_ID, [2]))
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(records_deleted([(0, 3, 0)]))
+        assert a.delete_records([before(0, .None)])? == [deleted_until(0, 3)]
+        assert two.requests()?.is_empty() && one.requests()?.len() == 3
+    }
+}
+
+test "all brokers get the request to delete records, also if one is lost" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        two.answer(records_deleted([(1, 4, 0)]))
+        let results = a.delete_records([before(0, .None), before(1, .None)])?
+        assert results == [no_answer(0, .TimedOut), deleted_until(1, 4)]
+        // The connection to broker 2 has no open answer, so it still works.
+        two.answer(metadata_with(TOPIC_ID, [2]))
+        two.answer(records_deleted([(0, 4, 0)]))
+        assert a.delete_records([before(0, .Some(4))])? == [deleted_until(0, 4)]
+        assert two.requests()?.len() == 3
+    }
+}
+
+test "delete the records of two topics" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // Topic "t" is new, and has no leader at first.
+        one.answer(metadata_with_error(LEADER_NOT_AVAILABLE))
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(records_deleted([(0, 2, 0)]))
+        assert a.delete_records([before(0, .None)])? == [deleted_until(0, 2)]
+        let _ = one.requests()?
+
+        one.answer(metadata_of_two_topics())
+        // "u" is before "t".
+        one.answer(b"\x00\x00\x00\x00\x00\x03\x02u\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x00\x02t\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00")
+        let u = RecordsBefore { topic: "u", partition: 0, offset: .Some(7) }
+        let results = a.delete_records([before(0, .Some(5)), u])?
+        assert results.len() == 2 && results[0] == deleted_until(0, 5)
+        assert results[1].topic == "u" && results[1].first_offset == .Some(7)
+        // Each topic is only one time in the question, also with two partitions.
+        let _ = one.requests()?
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(records_deleted([(0, 5, 0), (1, 6, 0)]))
+        assert a.delete_records([before(0, .None), before(1, .None)])? == [deleted_until(0, 5), deleted_until(1, 6)]
+        let question = std.bytes.Bytes.new()
+        write_metadata(mut question, ["t"])
+        let sent = one.requests()?
+        assert sent.len() == 2 && sent[0] == (METADATA, question.into_vec()) && sent[1].0 == DELETE_RECORDS
+    }
+}
+
+test "a broker is not there to delete records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for login_ends in [true, false] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            if login_ends {
+                // The login of broker 2 is over before the metadata arrives.
+                a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 50_000_000
+            } else {
+                std.sys.Net.shutdown_write(two.fd)?
+            }
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 100_000_000 })
+            one.answer(metadata_with(TOPIC_ID, [1, 2]))
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            one.answer(records_deleted([(0, 5, 0)]))
+            for _ in 0..20 { one.answer(metadata_with(TOPIC_ID, [1, 2])) }
+            // It tries to connect again, which is not possible here.
+            let results = a.delete_records([before(0, .None), before(1, .None)])?
+            assert results == [deleted_until(0, 5), no_answer(1, .HostNotFound)]
+            assert two.requests()?.is_empty()
+            // Partition 0 is done after the first try.
+            let deletes: u64 = 0
+            for (api_key, _) in one.requests()? { if api_key == DELETE_RECORDS { deletes += 1 } }
+            assert deletes == 1
+        }
+
+        // Broker 1 closed its connection, so it does not get the question for the leaders.
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        std.sys.Net.shutdown_write(one.fd)?
+        two.answer(metadata_with(TOPIC_ID, [2]))
+        two.answer(records_deleted([(0, 5, 0)]))
+        assert a.delete_records([before(0, .Some(5))])? == [deleted_until(0, 5)]
+        assert one.requests()?.is_empty()
+    }
+}
+
+test "one partition has a problem, and the others still lose their old records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+
+        // The metadata does not have the topic "u".
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(records_deleted([(0, 5, 0)]))
+        let results = a.delete_records([RecordsBefore { topic: "u", partition: 0, offset: .None }, before(0, .None)])?
+        assert results.len() == 2 && results[0].topic == "u" && results[0].error == .Some(.Malformed)
+        assert results[1] == deleted_until(0, 5) && one.requests()?.len() == 2
+
+        // Broker 1 is not the leader of partition 0 any more, and later no broker answers. The error code says why.
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        one.answer(records_deleted([(0, -1, NOT_LEADER)]))
+        two.answer(records_deleted([(1, 6, 0)]))
+        assert a.delete_records([before(0, .None), before(1, .None)])? == [refused_records(0, NOT_LEADER), deleted_until(1, 6)]
+        assert two.requests()?[0].0 == DELETE_RECORDS
+    }
+}
+
+test "error codes for deleted records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // After 7, the leader has deleted its records, but another broker with a copy has not. 56 is a broken disk.
+        for code in [REQUEST_TIMED_OUT, 56i16, 29] {
+            one.answer(metadata_with(TOPIC_ID, [1]))
+            one.answer(records_deleted([(0, -1, code)]))
+            assert a.delete_records([before(0, .None)])? == [refused_records(0, code)]
+            assert one.requests()?.len() == 2
+        }
+        // After these codes, it asks for the leader again.
+        for code in [UNKNOWN_TOPIC_OR_PARTITION, LEADER_NOT_AVAILABLE, NOT_LEADER] {
+            one.answer(metadata_with(TOPIC_ID, [1]))
+            one.answer(records_deleted([(0, -1, code)]))
+            one.answer(metadata_with(TOPIC_ID, [1]))
+            one.answer(records_deleted([(0, 5, 0)]))
+            assert a.delete_records([before(0, .Some(5))])? == [deleted_until(0, 5)]
+            assert one.requests()?.len() == 4
+        }
+        // The leader is not in the list of brokers.
+        for _ in 0..20 { one.answer(metadata_with(TOPIC_ID, [3])) }
+        assert a.delete_records([before(0, .None)])? == [refused_records(0, LEADER_NOT_AVAILABLE)]
+        for (api_key, _) in one.requests()? { assert api_key == METADATA }
+    }
+}
+
+test "a broker closes the connection after it got the request to delete records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        for _ in 0..5 { one.answer(metadata_with(TOPIC_ID, [2])) }
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 50_000_000 })
+        std.sys.Net.shutdown_write(two.fd)?
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert a.delete_records([before(0, .None)])? == [no_answer(0, .Closed)]
+        assert one.requests()?.len() == 1 && two.requests()?.len() == 1
+    }
+}
+
+test "no broker says who can delete the records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // Broker 1 has no answer in time, and broker 2 has one.
+        two.answer(metadata_with(TOPIC_ID, [2]))
+        two.answer(records_deleted([(0, 5, 0)]))
+        assert a.delete_records([before(0, .Some(5))])? == [deleted_until(0, 5)]
+        // Now broker 2 has none too. The names of the brokers have no address here.
+        let results = a.delete_records([before(0, .None), before(1, .None)])?
+        assert results == [no_answer(0, .HostNotFound), no_answer(1, .HostNotFound)]
+        for (api_key, _) in one.requests()? { assert api_key == METADATA }
+    }
+}
+
+test "the login of a broker ends before it can delete records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // There is no time for a second try.
+        a.cluster.config.timeout_ms = 120
+        a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 10_000_000
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
+        one.answer(metadata_with(TOPIC_ID, [2]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        // It connects again in the same try, which is not possible here.
+        assert a.delete_records([before(0, .None)])? == [no_answer(0, .HostNotFound)]
+        assert one.requests()?.len() == 1 && two.requests()?.is_empty()
+    }
+}
+
+test "a broker does not know the request to delete records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        a.cluster.peers[1].conn.apis = []
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        one.answer(records_deleted([(0, 5, 0)]))
+        let results = a.delete_records([before(0, .None), before(1, .None)])?
+        assert results == [deleted_until(0, 5), no_answer(1, .UnsupportedVersion)]
+        assert one.requests()?.len() == 2 && two.requests()?.is_empty()
+    }
+}
+
+test "the last error says why the records are not deleted" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // The first error is temporary, and the second one is final.
+        for (first, second) in [
+            (COORDINATOR_NOT_AVAILABLE, UNKNOWN_TOPIC_OR_PARTITION), (LEADER_NOT_AVAILABLE, 29i16),
+        ] {
+            one.answer(metadata_with_error(first))
+            one.answer(metadata_with_error(second))
+            assert a.delete_records([before(0, .None)])? == [refused_records(0, second)]
+            assert one.requests()?.len() == 2
+        }
+        // The new metadata does not have the topic.
+        let u = RecordsBefore { topic: "u", partition: 0, offset: .None }
+        one.answer(metadata_of_two_topics())
+        one.answer(b"\x00\x00\x00\x00\x00\x02\x02u\x02\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x00\x06\x00\x00\x00")
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        let results = a.delete_records([u])?
+        assert results.len() == 1 && results[0].error == .Some(.Malformed) && one.requests()?.len() == 3
+
+        // The leader moves, and then there is no leader.
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(records_deleted([(0, -1, NOT_LEADER)]))
+        for _ in 0..9 { one.answer(metadata_with(TOPIC_ID, [-1])) }
+        assert a.delete_records([before(0, .None)])? == [refused_records(0, LEADER_NOT_AVAILABLE)]
+        let _ = one.requests()?
+
+        // The new leader does not answer, so it can have deleted the records.
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(records_deleted([(0, -1, NOT_LEADER)]))
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        assert a.delete_records([before(0, .None)])? == [no_answer(0, .TimedOut)]
+        assert one.requests()?.len() == 4
+    }
+}
