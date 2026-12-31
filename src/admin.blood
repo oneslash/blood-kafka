@@ -1,7 +1,7 @@
 /// Creates, changes and deletes topics, and reads their settings. The groups are in
 /// `admin_groups`, their offsets in `admin_offsets`, the access rules in `admin_access`, the brokers in
-/// `admin_brokers`, the limits for clients in `admin_quotas`, the SCRAM passwords in `admin_scram`, and
-/// `admin_records` deletes records.
+/// `admin_brokers`, the limits for clients in `admin_quotas`, the SCRAM passwords in `admin_scram`, the moves
+/// of partitions in `admin_moves`, and `admin_records` deletes records.
 namespace kafka
 
 priv const CREATE_TOPICS: i16 = 19
@@ -248,6 +248,16 @@ fn Admin.ask_once(mut a: Admin, api_key: i16, min: i16, max: i16, body: [u8]) ->
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    let i = a.peer_for_change()?
+    a.cluster.peers[i].conn.ask(api_key, min, max, body)?
+}
+
+/// The index of an open connection to any broker, for a request that is sent only one time. It has all the time that
+/// is left.
+fn Admin.peer_for_change(mut a: Admin) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
     let until = a.until()
     loop {
         // Kafka did nothing until now, so all errors here are safe for a new try.
@@ -255,7 +265,7 @@ fn Admin.ask_once(mut a: Admin, api_key: i16, min: i16, max: i16, body: [u8]) ->
         match found {
             .Ok(i) => {
                 a.cluster.peers[i].conn.until = until
-                return a.cluster.peers[i].conn.ask(api_key, min, max, body)?
+                return i
             }
             .Err(e) => wait_after(e, until)?
         }

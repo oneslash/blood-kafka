@@ -1,0 +1,189 @@
+/// Our admin client moves partitions to other brokers, and elects leaders.
+namespace broker_tests
+
+priv const NOT_IN_SYNC: i16 = 80
+priv const NO_ELECTION: i16 = 84
+priv const NO_MOVE: i16 = 85
+
+/// There are no moves before, and none at the end.
+priv fn test_moves()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+    defer a.close()
+    check_results(a.create_topics([kafka.NewTopic { name: "reassign", brokers: [[1], [2]] }])?, [(0, "reassign")])
+    let _ = replicas_after(mut a, 0, [1])?
+    let _ = replicas_after(mut a, 1, [2])?
+    fill_moves()?
+    assert a.running_moves()?.is_empty()
+
+    // Each partition has its own result.
+    let moves = [
+        move_to(2, .Some([1])),
+        move_to(0, .Some([2])),
+        move_to(1, .None),
+        kafka.PartitionMove { topic: "no-such-topic", partition: 0, brokers: .Some([1]) },
+    ]
+    check_moved(a.move_partitions(moves)?, [UNKNOWN_TOPIC, 0, NO_MOVE, UNKNOWN_TOPIC])
+    for wrong in [[9i32].to_vec(), [1, 1], []] {
+        check_moved(a.move_partitions([move_to(1, .Some(wrong.clone()))])?, [INVALID_ASSIGNMENT])
+    }
+    assert replicas_after(mut a, 0, [2])?.leader == 2
+    assert a.running_moves()?.is_empty()
+    // The records moved too.
+    assert offset_of(mut a, .Earliest, 0)? == 0 && offset_of(mut a, .Latest, 0)? == 3
+
+    // One more copy, on the new preferred leader. It gets the partition only with an election.
+    check_moved(a.move_partitions([move_to(0, .Some([1, 2]))])?, [0])
+    assert replicas_after(mut a, 0, [1, 2])?.leader == 2
+    let results = a.elect_leaders([("reassign", 7), ("reassign", 0), ("reassign", 1)])?
+    check_moved(results, [UNKNOWN_TOPIC, 0, NO_ELECTION])
+    assert results[0].partition == 7 && results[1].partition == 0 && results[2].partition == 1
+    leader_after(mut a, 0, 1)?
+    for election in [kafka.LeaderElection.Preferred, .Unclean] {
+        check_moved(a.elect_leaders([("reassign", 0)], election)?, [NO_ELECTION])
+    }
+    // Another order needs no move, and the leader stays.
+    check_moved(a.move_partitions([move_to(0, .Some([2, 1]))])?, [0])
+    assert a.running_moves()?.is_empty()
+    assert replicas_after(mut a, 0, [2, 1])?.leader == 1
+    slow_move(mut a)?
+    check_results(a.delete_topics(["reassign"])?, [(0, "reassign")])
+}
+
+/// Kafka sends at most 1 MB at once, and with this limit it then waits. So the move of 4 MB needs a long time.
+priv fn slow_move(mut a: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let (rate, slow) = ("leader.replication.throttled.rate", "leader.replication.throttled.replicas")
+    let limit = [kafka.TopicChange { topic: "reassign", set: [(slow.clone(), "*")] }]
+    check_results(a.change_settings(limit)?, [(0, "reassign")])
+    // Broker 2 sends the records, so it must know the limit. It learns the rate last.
+    change_two(mut a, kafka.BrokerChange { broker: .Some(2), set: [(rate.clone(), "1")] })?
+    rate_after(mut a, rate)?
+
+    let running = kafka.RunningMove { topic: "reassign", partition: 1, brokers: [1, 2], adding: [1], removing: [2] }
+    {
+        // Broker 2 is not the controller, and sends our requests to it.
+        let two = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
+        defer two.close()
+        let _ = settings_after(mut two, "reassign", [slow.clone()])?
+        check_moved(two.move_partitions([move_to(1, .Some([1]))])?, [0])
+        assert two.running_moves()? == [running.clone()]
+        check_moved(two.elect_leaders([("reassign", 0)])?, [0])
+    }
+    leader_after(mut a, 0, 2)?
+    assert a.running_moves()? == [running.clone()]
+    let shown = in_container("${TOOLS}/kafka-reassign-partitions.sh ${SERVER} --list")?
+    assert shown.contains("reassign-1: replicas: 1,2. adding: 1. removing: 2.")
+    // Broker 1 is the preferred leader now, but it does not have all records.
+    check_moved(a.elect_leaders([("reassign", 1)])?, [NOT_IN_SYNC])
+    check_moved(a.move_partitions([move_to(1, .None)])?, [0])
+    assert a.running_moves()?.is_empty()
+    assert replicas_after(mut a, 1, [2])?.leader == 2
+
+    // Start it again, and end it without the limit.
+    check_moved(a.move_partitions([move_to(1, .Some([1]))])?, [0])
+    assert a.running_moves()? == [running]
+    change_two(mut a, kafka.BrokerChange { broker: .Some(2), reset: [rate.clone()] })?
+    check_results(a.change_settings([kafka.TopicChange { topic: "reassign", reset: [slow.clone()] }])?, [(0, "reassign")])
+    assert replicas_after(mut a, 1, [1])?.leader == 1
+    assert a.running_moves()?.is_empty()
+    assert offset_of(mut a, .Earliest, 1)? == 0 && offset_of(mut a, .Latest, 1)? == 5
+    setting_after(mut a, .Some(2), rate, .None)?
+}
+
+/// Changes a setting of broker 2. It closes a connection after 2 seconds without a request, and a change is sent only
+/// one time, so the change follows right after another request.
+priv fn change_two(mut a: kafka.Admin, change: kafka.BrokerChange)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let _ = a.broker_settings(.Some(2))?
+    assert a.change_broker_settings(change)? is .None
+}
+
+/// Waits until broker 2 has its own value. Kafka 3.8 and 4.0 use this setting, but do not show the value.
+priv fn rate_after(mut a: kafka.Admin, name: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for _ in 0..100 {
+        if setting_in(a.broker_settings(.Some(2))?, name) is .Some(s) && s.source == .Broker { return () }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}
+
+/// 3 small records for partition 0, and 5 large ones for partition 1.
+priv fn fill_moves()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let p = kafka.Producer.open(kafka.ProducerConfig { hosts: ["localhost:19092"] })?
+    defer p.close()
+    for (partition, count, size) in [(0i32, 3u64, 10u64), (1, 5, 900_000)] {
+        let value: Vec<u8> = Vec.filled(size, 7)
+        for _ in 0..count {
+            let record = kafka.ProducerRecord.new("reassign", .None, .Some(value), [])
+            record.partition = .Some(partition)
+            assert p.send([record])?[0].offset is .Ok(_)
+        }
+    }
+}
+
+priv fn move_to(partition: i32, brokers: Option<Vec<i32>>) -> kafka.PartitionMove {
+    kafka.PartitionMove { topic: "reassign", partition, brokers: brokers.clone() }
+}
+
+/// The results must have these codes, in this order.
+priv fn check_moved(results: [kafka.PartitionResult], codes: [i16]) needs { std.sys.Stdio } {
+    let same = results.len() == codes.len()
+    for i in 0..std.num.min(results.len(), codes.len()) {
+        let code: i16 = if results[i].error is .Some(e) { e.code } else { 0 }
+        same = same && code == codes[i]
+    }
+    if !same { for r in results { std.sys.Stdio.eprintln("${r}") } }
+    assert same
+}
+
+/// Waits until exactly these brokers have a copy of the partition with all records.
+priv fn replicas_after(mut a: kafka.Admin, partition: i32, want: [i32]) -> kafka.PartitionMetadata
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for _ in 0..300 {
+        for t in a.metadata(["reassign"])?.topics {
+            for p in t.partitions {
+                if p.partition == partition && p.leader > 0 && p.replicas == want && p.in_sync.len() == want.len() {
+                    return p.clone()
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}
+
+priv fn leader_after(mut a: kafka.Admin, partition: i32, leader: i32)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for _ in 0..100 {
+        for p in a.metadata(["reassign"])?.topics[0].partitions {
+            if p.partition == partition && p.leader == leader { return () }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}
+
+priv fn offset_of(mut a: kafka.Admin, start: kafka.Start, partition: i32) -> i64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for o in a.find_offsets(["reassign"], start)? { if o.partition == partition { return o.offset } }
+    fail .NoOffset
+}

@@ -1,0 +1,248 @@
+/// Uses the simulated brokers of `consumer_tests`.
+namespace kafka
+
+priv fn move_of(topic: str, partition: i32, brokers: Option<Vec<i32>>) -> PartitionMove {
+    PartitionMove { topic: topic.clone(), partition, brokers: brokers.clone() }
+}
+
+priv fn moved(topic: str, partition: i32, code: i16, message: str) -> PartitionResult {
+    PartitionResult { topic: topic.clone(), partition, error: admin_error(code, message.clone()) }
+}
+
+/// The answer to a change, with one result for each topic entry. The errors have a text.
+priv fn partition_results(has_text: bool, code: i16, results: Vec<(str, Vec<(i32, i16)>)>) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00")
+    write_i16(mut w, code)
+    if has_text { if code == 0 { write_null(mut w) } else { write_bytes(mut w, "all") } }
+    write_len(mut w, results.len())
+    for (topic, partitions) in results {
+        write_bytes(mut w, topic)
+        write_len(mut w, partitions.len())
+        for (partition, error_code) in partitions {
+            write_i32(mut w, partition)
+            write_i16(mut w, error_code)
+            if error_code == 0 { write_null(mut w) } else { write_bytes(mut w, "no") }
+            write_no_tags(mut w)
+        }
+        write_no_tags(mut w)
+    }
+    write_no_tags(mut w)
+    w.into_vec()
+}
+
+priv fn decoded_moved(partitions: [(str, i32)], has_text: bool, frame: [u8]) -> Result<Vec<PartitionResult>, Error> {
+    try { .Ok(decode_partition_results(partitions, has_text, frame)?) } catch { e => .Err(e) }
+}
+
+priv fn decoded_running(frame: [u8]) -> Result<Vec<RunningMove>, Error> {
+    try { .Ok(decode_running_moves(frame)?) } catch { e => .Err(e) }
+}
+
+priv fn move_result(mut a: Admin, moves: [PartitionMove]) -> Result<Vec<PartitionResult>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.move_partitions(moves)?) } catch { e => .Err(e) }
+}
+
+priv fn elect_result(mut a: Admin, partitions: [(str, i32)]) -> Result<Vec<PartitionResult>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.elect_leaders(partitions)?) } catch { e => .Err(e) }
+}
+
+priv fn running_result(mut a: Admin) -> Result<Vec<RunningMove>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.running_moves()?) } catch { e => .Err(e) }
+}
+
+/// Partitions 1 and 0 of "a", and partition 2 of "b".
+priv const RUNNING: [u8; 70] =
+    b"\x00\x00\x00\x00\x00\x00\x00\x00\x03\x02a\x03\x00\x00\x00\x01\x03\x00\x00\x00\x02\x00\x00\x00\x01\x02\x00\x00\x00\x02\x02\x00\x00\x00\x01\x00\x00\x00\x00\x00\x02\x00\x00\x00\x03\x01\x01\x00\x00\x02b\x02\x00\x00\x00\x02\x02\x00\x00\x00\x07\x02\x00\x00\x00\x07\x01\x00\x00\x00"
+
+test "the results of partitions in an answer" {
+    let partitions: Vec<(str, i32)> = [("a", 1), ("b", 1), ("a", 0)]
+    for has_text in [true, false] {
+        // Kafka has no order.
+        let frame = with_id(partition_results(has_text, 0, [("b", [(1, 0)]), ("a", [(0, 0), (1, 39)])]))
+        assert decode_partition_results(partitions, has_text, frame)? ==
+            [moved("a", 1, 39, "no"), moved("b", 1, 0, ""), moved("a", 0, 0, "")]
+        for n in 0..frame.len() { assert decoded_moved(partitions, has_text, frame[0..n]) is .Err(_) }
+        frame.push(0)
+        assert decoded_moved(partitions, has_text, frame) == .Err(.Malformed)
+
+        // An error for the whole request, with and without the partitions.
+        let text = if has_text { "all" } else { "" }
+        let refused = with_id(partition_results(has_text, 31, []))
+        assert decode_partition_results(partitions, has_text, refused)? ==
+            [moved("a", 1, 31, text), moved("b", 1, 31, text), moved("a", 0, 31, text)]
+        let both = with_id(partition_results(has_text, 31, [("a", [(1, 7), (0, 0)])]))
+        assert decode_partition_results(partitions, has_text, both)? ==
+            [moved("a", 1, 7, "no"), moved("b", 1, 31, text), moved("a", 0, 31, text)]
+
+        // With an error for the whole request, there can be fewer results, but no other ones.
+        for wrong in [[("a", [(1i32, 7i16), (1, 0)].to_vec())].to_vec(), [("a", [(2, 7)])], [("c", [(1, 7)])]] {
+            let frame = with_id(partition_results(has_text, 31, wrong))
+            assert decoded_moved(partitions, has_text, frame) == .Err(.Malformed)
+        }
+
+        // One is missing, one is too much, another partition or topic, and the same one two times.
+        for wrong in [
+            [("a", [(1i32, 0i16), (0, 0)].to_vec())].to_vec(),
+            [("a", [(1, 0), (0, 0)]), ("b", [(1, 0), (2, 0)])],
+            [("a", [(1, 0), (2, 0)]), ("b", [(1, 0)])],
+            [("a", [(1, 0), (0, 0)]), ("c", [(1, 0)])],
+            [("a", [(1, 0), (0, 0), (0, 0)])],
+        ] {
+            let frame = with_id(partition_results(has_text, 0, wrong.clone()))
+            assert decoded_moved(partitions, has_text, frame) == .Err(.Malformed)
+        }
+    }
+}
+
+test "the running moves in an answer" {
+    let frame = with_id(RUNNING)
+    assert decode_running_moves(frame)? == [
+        RunningMove { topic: "a", partition: 1, brokers: [2, 1], adding: [2], removing: [1] },
+        RunningMove { topic: "a", partition: 0, brokers: [3], adding: [], removing: [] },
+        RunningMove { topic: "b", partition: 2, brokers: [7], adding: [7], removing: [] },
+    ]
+    for n in 0..frame.len() { assert decoded_running(frame[0..n]) is .Err(_) }
+    frame.push(0)
+    assert decoded_running(frame) == .Err(.Malformed)
+    let refused = with_id(b"\x00\x00\x00\x00\x00\x00\x1f\x03no\x01\x00")
+    for n in 0..refused.len() - 2 { assert decoded_running(refused[0..n]) is .Err(e) && !(e is .Broker(_)) }
+    assert decoded_running(refused) == .Err(.Broker(31))
+}
+
+test "move partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(partition_results(true, 0, [("a", [(1, 0), (0, 39)]), ("b", [(0, 85)])]))
+        let moves = [move_of("a", 1, .Some([2, 1])), move_of("b", 0, .None), move_of("a", 0, .Some([3]))]
+        assert a.move_partitions(moves)? == [moved("a", 1, 0, ""), moved("b", 0, 85, "no"), moved("a", 0, 39, "no")]
+        // Kafka has 500 ms. Each topic is there one time.
+        let body = b"\x00\x00\x01\xf4\x03\x02a\x03\x00\x00\x00\x01\x03\x00\x00\x00\x02\x00\x00\x00\x01\x00".to_vec()
+        for b in b"\x00\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x02b\x02\x00\x00\x00\x00\x00\x00\x00\x00" { body.push(b) }
+        assert one.requests_with_version()? == [(MOVE_PARTITIONS, 0i16, body)]
+
+        // Kafka gets none of these.
+        assert move_result(mut a, []) == .Ok([])
+        let twice = [move_of("a", 1, .Some([2])), move_of("b", 1, .Some([2])), move_of("a", 1, .None)]
+        assert move_result(mut a, twice) == .Err(.InvalidInput)
+        assert one.requests()?.is_empty()
+    }
+}
+
+test "elect leaders" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let partitions: Vec<(str, i32)> = [("a", 1), ("b", 0), ("a", 0)]
+        for (election, first) in [(LeaderElection.Preferred, 0u8), (.Unclean, 1)] {
+            one.answer(partition_results(false, 0, [("a", [(1, 0), (0, 84)]), ("b", [(0, 0)])]))
+            assert a.elect_leaders(partitions, election)? ==
+                [moved("a", 1, 0, ""), moved("b", 0, 0, ""), moved("a", 0, 84, "no")]
+            let body: Vec<u8> = [first]
+            for b in b"\x03\x02a\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00\x02b\x02\x00\x00\x00\x00\x00\x00\x00\x01\xf4\x00" {
+                body.push(b)
+            }
+            assert one.requests_with_version()? == [(ELECT_LEADERS, 2i16, body)]
+        }
+        // Without a kind, it is the safe one.
+        one.answer(partition_results(false, 0, [("b", [(0, 0)])]))
+        assert elect_result(mut a, [("b", 0)]) == .Ok([moved("b", 0, 0, "")])
+        assert one.requests()?[0].1[0] == 0
+
+        assert elect_result(mut a, []) == .Ok([])
+        assert elect_result(mut a, [("a", 1), ("a", 1)]) == .Err(.InvalidInput)
+        assert elect_result(mut a, [("a", 1), ("b", 0), ("a", 0), ("a", 0)]) == .Err(.InvalidInput)
+        assert one.requests()?.is_empty()
+    }
+}
+
+test "list the running moves" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(RUNNING.to_vec())
+        assert a.running_moves()?.len() == 3
+        assert one.requests_with_version()? == [(LIST_MOVES, 0i16, b"\x00\x00\x00\xfa\x00\x00".to_vec())]
+        one.answer(b"\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00".to_vec())
+        assert running_result(mut a) == .Ok([])
+        one.answer(b"\x00\x00\x00\x00\x00\x00\x1f\x03no\x01\x00".to_vec())
+        assert running_result(mut a) == .Err(.Broker(31))
+        assert one.requests()?.len() == 2
+
+        // Version 1 of ElectLeaders has other bytes.
+        for api in mut a.cluster.peers[0].conn.apis { if api.api_key == ELECT_LEADERS { api.max_version = 1 } }
+        assert elect_result(mut a, [("b", 0)]) == .Err(.UnsupportedVersion)
+        assert one.requests()?.is_empty()
+    }
+}
+
+test "new tries for the moves of partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for action in ["list", "move", "elect"] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            // Broker 1 gets the request but does not answer, and there is time for a new try.
+            if action != "list" { a.cluster.peers[0].conn.timeout_ms = 200 }
+            let good = partition_results(action == "move", 0, [("b", [(0, 0)])])
+            two.answer(if action == "list" { RUNNING.to_vec() } else { good })
+            if action == "list" {
+                assert a.running_moves()?.len() == 3
+            } else {
+                // Kafka can have done the work, so the request is not sent again.
+                let result = if action == "move" {
+                    move_result(mut a, [move_of("b", 0, .Some([1]))])
+                } else {
+                    elect_result(mut a, [("b", 0)])
+                }
+                assert result == .Err(.TimedOut)
+                assert two.requests()?.is_empty()
+            }
+            assert one.requests()?.len() == 1
+        }
+    }
+}
+
+test "the time of Kafka for the moves of partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // Half of the time that is left for this connection.
+        a.cluster.peers[0].conn.timeout_ms = 200
+        one.answer(partition_results(true, 0, [("b", [(0, 0)])]))
+        assert move_result(mut a, [move_of("b", 0, .None)]) == .Ok([moved("b", 0, 0, "")])
+        one.answer(partition_results(false, 0, [("b", [(0, 0)])]))
+        assert elect_result(mut a, [("b", 0)]) == .Ok([moved("b", 0, 0, "")])
+        one.answer(RUNNING.to_vec())
+        assert a.running_moves()?.len() == 3
+        let sent = one.requests()?
+        assert sent[0].1[0..4] == b"\x00\x00\x00\x64"
+        assert sent[1].1[sent[1].1.len() - 5..] == b"\x00\x00\x00\x64\x00"
+        assert sent[2].1[0..4] == b"\x00\x00\x00\x64"
+
+        // Without time for the answer, Kafka gets no request.
+        a.cluster.config.timeout_ms = 1
+        assert move_result(mut a, [move_of("b", 0, .None)]) == .Err(.TimedOut)
+        assert elect_result(mut a, [("b", 0)]) == .Err(.TimedOut)
+        assert running_result(mut a) == .Err(.TimedOut)
+        assert one.requests()?.is_empty()
+    }
+}
