@@ -71,7 +71,8 @@ fn Transaction.failed(mut t: Transaction, e: Error) { if t.is_used() && t.proble
 ///
 /// `Broker(47)`, `Broker(49)` and `Broker(90)` mean that a newer producer has the same `transactional_id`,
 /// that the transaction was open for longer than `transaction_timeout_ms`, or that Kafka forgot the ID because
-/// nobody used it for some days. Then this producer cannot work any more. Close it.
+/// nobody used it for some days. Then this producer cannot work any more. Close it, and open a new one if no other
+/// program uses the ID.
 ///
 /// Fails with `InvalidInput` if the producer has no `transactional_id`, or after an unknown result of
 /// `commit_with_offsets`. Then call `commit_with_offsets` again.
@@ -149,6 +150,9 @@ priv fn Producer.end_with_commit(mut p: Producer, until: u64)
 /// It has the same time limit as `commit`. After an error, you can call it again. But after `Broker(47)`,
 /// `Broker(49)` or `Broker(90)`, this producer cannot work any more, see `commit`. If you cannot know if Kafka
 /// did the last `commit`, `abort` fails with the error of this `commit`.
+///
+/// In rare cases, `abort` also fails with `Broker(47)` or `Broker(90)` if a broker stops at the same time, and there is
+/// no newer producer. Kafka did the abort then.
 pub fn Producer.abort(mut p: Producer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -234,7 +238,11 @@ fn Producer.add_partitions(mut p: Producer, batches: [Batch], until: u64)
     p.transaction.partitions.append_move(move new)
 }
 
-/// Asks until there is an answer. All questions can be asked again without harm.
+/// Asks until there is an answer. It is safe to ask a question again.
+///
+/// A coordinator that stops can save the new epoch of an `Init` and still answer with `NOT_COORDINATOR`. The next
+/// coordinator then refuses our old epoch. For Kafka and for us, this looks the same as a newer producer with our ID.
+/// So we must not ask for a new epoch without the old one, because this would stop the newer producer.
 priv fn Producer.ask_coordinator(mut p: Producer, question: TransactionRequest, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
