@@ -1,0 +1,117 @@
+/// Our admin client lists, sets and deletes the SCRAM passwords of users, and Kafka uses them for logins.
+namespace broker_tests
+
+priv const NO_SUCH_PASSWORD: i16 = 91
+
+/// Before, bob has a password for both mechanisms, from the tool of Kafka. The same at the end.
+priv fn test_scram(trusted: kafka.Tls)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
+    defer a.close()
+    let one = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+    defer one.close()
+    let bob = [scram_of("bob", .Sha256, 4096), scram_of("bob", .Sha512, 4096)]
+    scram_after(mut a, .None, bob)?
+    assert a.scram_passwords(.Some("nobody"))?.is_empty()
+
+    // Two new users. The second name has the special characters of SCRAM.
+    let special = "a=b,c"
+    let first = [
+        kafka.NewScramPassword { user: "carol", password: std.Redacted.new("first"), rounds: 16384 },
+        kafka.NewScramPassword { user: special.clone(), password: std.Redacted.new("pä,ss="), mechanism: .Sha256 },
+    ]
+    scram_works(a.set_scram_passwords(first)?, ["carol", special.clone()])
+    let carol = scram_of("carol", .Sha512, 16384)
+    let all = bob.to_vec()
+    all.push(carol.clone())
+    all.push(scram_of(special, .Sha256, 4096))
+    scram_after(mut a, .None, all)?
+    scram_after(mut one, .Some("carol"), [carol.clone()])?
+    login_after(trusted, .ScramSha512, "carol", "first", true)?
+    login_after(trusted, .ScramSha256, special, "pä,ss=", true)?
+    // Only for the mechanism of the password.
+    login_after(trusted, .ScramSha256, "carol", "first", false)?
+    let shown = in_container("${TOOLS}/kafka-configs.sh ${SERVER} --describe --entity-type users --entity-name carol")?
+    assert shown.contains("SCRAM-SHA-512=iterations=16384")
+
+    // A password for the other mechanism does not change the first one.
+    let other = kafka.NewScramPassword { user: "carol", password: std.Redacted.new("other"), mechanism: .Sha256 }
+    scram_works(a.set_scram_passwords([other])?, ["carol"])
+    let carol_256 = scram_of("carol", .Sha256, 4096)
+    scram_after(mut a, .Some("carol"), [carol_256.clone(), carol.clone()])?
+    login_after(trusted, .ScramSha256, "carol", "other", true)?
+    login_after(trusted, .ScramSha512, "carol", "first", true)?
+
+    // A new password replaces the old one.
+    let second = kafka.NewScramPassword { user: "carol", password: std.Redacted.new("second") }
+    scram_works(a.set_scram_passwords([second])?, ["carol"])
+    login_after(trusted, .ScramSha512, "carol", "second", true)?
+    login_after(trusted, .ScramSha512, "carol", "first", false)?
+    login_after(trusted, .ScramSha256, "carol", "other", true)?
+    scram_after(mut a, .Some("carol"), [carol_256.clone(), scram_of("carol", .Sha512, 4096)])?
+
+    // Delete one that exists and one that does not.
+    let c = kafka.Connection.connect(HOST, SECURE_PORT, secure(trusted, .ScramSha512, "carol", "second"))?
+    defer c.close()
+    let start = std.sys.Clock.now()
+    let results = a.delete_scram_passwords([
+        kafka.OldScramPassword { user: special.clone() },
+        kafka.OldScramPassword { user: "carol" },
+    ])?
+    assert results.len() == 2 && results[0].user == special && results[1].user == "carol"
+    assert results[0].error is .Some(e) && e.code == NO_SUCH_PASSWORD && !e.message.is_empty()
+    assert results[1].error is .None
+    login_after(trusted, .ScramSha512, "carol", "second", false)?
+    // The open connection still works. In `compose.yml`, its login is good for 2 seconds.
+    if std.sys.Clock.now() - start < SECOND { assert c.metadata(["records"])?.topics[0].error_code == 0 }
+    login_after(trusted, .ScramSha256, "carol", "other", true)?
+    scram_after(mut a, .Some("carol"), [carol_256])?
+
+    let rest = [
+        kafka.OldScramPassword { user: "carol", mechanism: .Sha256 },
+        kafka.OldScramPassword { user: special.clone(), mechanism: .Sha256 },
+    ]
+    scram_works(a.delete_scram_passwords(rest)?, ["carol", special.clone()])
+    login_after(trusted, .ScramSha256, "carol", "other", false)?
+    scram_after(mut a, .None, bob)?
+    for r in a.delete_scram_passwords(rest)? { assert r.error is .Some(e) && e.code == NO_SUCH_PASSWORD }
+}
+
+priv fn scram_of(user: str, mechanism: kafka.ScramMechanism, rounds: u32) -> kafka.ScramPassword {
+    kafka.ScramPassword { user: user.clone(), mechanism, rounds }
+}
+
+priv fn scram_works(results: [kafka.ScramResult], users: [str]) {
+    assert results.len() == users.len()
+    for i in 0..users.len() { assert results[i].user == users[i] && results[i].error is .None }
+}
+
+/// Waits until the broker has exactly these passwords.
+priv fn scram_after(mut a: kafka.Admin, user: Option<str>, want: [kafka.ScramPassword])
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for _ in 0..100 {
+        let found = a.scram_passwords(user)?
+        let same = found.len() == want.len()
+        for p in want { if !found.contains(p) { same = false } }
+        if same { return () }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}
+
+/// Waits until broker 1 takes or refuses this password.
+priv fn login_after(trusted: kafka.Tls, mechanism: kafka.Mechanism, user: str, password: str, works: bool)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let want: Option<kafka.Error> = if works { .None } else { .Some(.Broker(LOGIN_FAILED)) }
+    for _ in 0..100 {
+        if connect_error(HOST, secure(trusted, mechanism, user, password)) == want { return () }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}

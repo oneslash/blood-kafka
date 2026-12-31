@@ -39,11 +39,7 @@ fn Scram.prove(s: Scram, password: str, challenge: str) -> ScramProof fails { Er
     let rounds = std.num.parse_u32(scram_value(parts[2], "i=")?) catch { _ => fail Error.Malformed }
     if rounds < MIN_ROUNDS || rounds > MAX_ROUNDS { fail .Malformed }
 
-    let salted = if s.sha512 {
-        std.crypto.pbkdf2_hmac_sha512(password, salt, rounds, 64) catch { _ => fail Error.Malformed }
-    } else {
-        std.crypto.pbkdf2_hmac_sha256(password, salt, rounds, 32) catch { _ => fail Error.Malformed }
-    }
+    let salted = salted_password(s.sha512, password, salt, rounds)?
     // "biws" is "n,," in base64.
     let last = "c=biws,r=${full_nonce}"
     let messages = "${s.first},${challenge},${last}"
@@ -55,6 +51,14 @@ fn Scram.prove(s: Scram, password: str, challenge: str) -> ScramProof fails { Er
     ScramProof {
         message: "${last},p=${std.enc.base64_str(proof, .Standard)}",
         answer: "v=${std.enc.base64_str(signature, .Standard)}",
+    }
+}
+
+priv fn salted_password(sha512: bool, password: str, salt: [u8], rounds: u32) -> Vec<u8> fails { Error } {
+    if sha512 {
+        std.crypto.pbkdf2_hmac_sha512(password, salt, rounds, 64) catch { _ => fail Error.Malformed }
+    } else {
+        std.crypto.pbkdf2_hmac_sha256(password, salt, rounds, 32) catch { _ => fail Error.Malformed }
     }
 }
 

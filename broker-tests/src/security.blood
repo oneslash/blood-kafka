@@ -36,6 +36,8 @@ priv fn test_security()
     passed("a wrong password, a wrong host and an unknown authority are errors")
     login_ends(trusted)?
     passed("the consumer and the producer log in again after Kafka ends the login")
+    test_scram(trusted)?
+    passed("our admin client lists, sets and deletes SCRAM passwords, and Kafka uses them")
     test_access(trusted)?
     passed("our admin client lists, adds and deletes access rules, and Kafka uses them")
 }

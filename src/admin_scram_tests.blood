@@ -1,0 +1,227 @@
+/// Uses the simulated brokers of `consumer_tests`. The expected passwords are from Python's `hashlib`.
+namespace kafka
+
+/// The list of the passwords of bob (both mechanisms) and eve (one that we do not know).
+priv const SCRAM_LIST: [u8; 46] =
+    b"\x00\x00\x00\x00\x00\x00\x00\x00\x03\x04bob\x00\x00\x00\x03\x01\x00\x00\x10\x00\x00\x02\x00\x00\x40\x00\x00\x00\x04eve\x00\x00\x00\x02\x07\x00\x00\x20\x00\x00\x00\x00"
+
+/// The body of the request in "set SCRAM passwords", as base64.
+priv const SET_REQUEST_1: str =
+    "AQMEYm9iAQAAE4gh4iCoOXsdza9ueJ5qobll9AbEXRiACUVP+Iu4qHJMgewhYrpxvcwshHbAfzgcozTN4J0xUlKdxs"
+priv const SET_REQUEST_2: str =
+    "CYNxnsNgipHAoABGV2ZQIAABAAIeIgqDl7Hc2vbnieaqG5ZfQGxF0YgAlFT/iLuKhyTIHsQQkaB+FRE5LTdDuJUhSI"
+priv const SET_REQUEST_3: str =
+    "228TaSM7wATtybtyuFNWkSFu4eR/9HEhO5k6sUZjlc+2R9q+a3XTEQyQUwfZ44Cprv4AAA=="
+
+priv fn scram_password(user: str, mechanism: ScramMechanism, rounds: u32) -> ScramPassword {
+    ScramPassword { user: user.clone(), mechanism, rounds }
+}
+
+priv fn new_password(user: str, password: str, mechanism: ScramMechanism, rounds: u32) -> NewScramPassword {
+    NewScramPassword { user: user.clone(), password: std.Redacted.new(password.clone()), mechanism, rounds }
+}
+
+/// The answer to a change. The errors have a text.
+priv fn scram_results(results: [(str, i16)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00")
+    write_len(mut w, results.len())
+    for (user, code) in results {
+        write_bytes(mut w, user)
+        write_i16(mut w, code)
+        if code == 0 { write_null(mut w) } else { write_bytes(mut w, "no") }
+        write_no_tags(mut w)
+    }
+    write_no_tags(mut w)
+    w.into_vec()
+}
+
+priv fn decoded_scram_list(user: Option<str>, frame: [u8]) -> Result<Vec<ScramPassword>, Error> {
+    try { .Ok(decode_scram_passwords(user, frame)?) } catch { e => .Err(e) }
+}
+
+priv fn decoded_scram_results(users: [str], frame: [u8]) -> Result<Vec<ScramResult>, Error> {
+    try { .Ok(decode_scram_results(users, frame)?) } catch { e => .Err(e) }
+}
+
+priv fn scram_list(mut a: Admin, user: Option<str>) -> Result<Vec<ScramPassword>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.scram_passwords(user)?) } catch { e => .Err(e) }
+}
+
+priv fn set_scram(mut a: Admin, passwords: [NewScramPassword]) -> Result<Vec<ScramResult>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.set_scram_passwords(passwords)?) } catch { e => .Err(e) }
+}
+
+priv fn delete_scram(mut a: Admin, passwords: [OldScramPassword]) -> Result<Vec<ScramResult>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.delete_scram_passwords(passwords)?) } catch { e => .Err(e) }
+}
+
+test "the SCRAM passwords in an answer" {
+    let frame = with_id(SCRAM_LIST)
+    assert decode_scram_passwords(.None, frame)? == [
+        scram_password("bob", .Sha256, 4096),
+        scram_password("bob", .Sha512, 16384),
+        scram_password("eve", .Other(7), 8192),
+    ]
+    for n in 0..frame.len() { assert decoded_scram_list(.None, frame[0..n]) is .Err(_) }
+    // Another user than in the question.
+    assert decoded_scram_list(.Some("bob"), frame) == .Err(.Malformed)
+    frame.push(0)
+    assert decoded_scram_list(.None, frame) == .Err(.Malformed)
+
+    // No such user, and other errors of one user.
+    for (code, want) in [(91u8, Result<Vec<ScramPassword>, Error>.Ok([])), (92, .Err(.Broker(92)))] {
+        let one = b"\x00\x00\x00\x00\x00\x00\x00\x00\x02\x04eve\x00".to_vec()
+        one.push(code)
+        for b in b"\x03no\x01\x00\x00" { one.push(b) }
+        assert decoded_scram_list(.Some("eve"), with_id(one)) == want
+    }
+    // Fewer than 0 rounds.
+    let negative = with_id(b"\x00\x00\x00\x00\x00\x00\x00\x00\x02\x04eve\x00\x00\x00\x02\x01\xff\xff\xff\xff\x00\x00\x00")
+    assert decoded_scram_list(.None, negative) == .Err(.Malformed)
+    let refused = with_id(b"\x00\x00\x00\x00\x00\x00\x1f\x03no\x01\x00")
+    for n in 0..refused.len() - 2 { assert decoded_scram_list(.None, refused[0..n]) is .Err(e) && !(e is .Broker(_)) }
+    assert decoded_scram_list(.None, refused) == .Err(.Broker(31))
+}
+
+test "the results of changed SCRAM passwords in an answer" {
+    let users = ["bob", "eve", "zoe"]
+    // Kafka has no order.
+    let frame = with_id(scram_results([("zoe", 0), ("bob", 93), ("eve", 0)]))
+    assert decode_scram_results(users, frame)? == [
+        ScramResult { user: "bob", error: .Some(AdminError { code: 93, message: "no" }) },
+        ScramResult { user: "eve", error: .None },
+        ScramResult { user: "zoe", error: .None },
+    ]
+    for n in 0..frame.len() { assert decoded_scram_results(users, frame[0..n]) is .Err(_) }
+    frame.push(0)
+    assert decoded_scram_results(users, frame) == .Err(.Malformed)
+    // One is missing, one is too much, another user, and the same one two times.
+    for wrong in [
+        [("bob", 0i16)].to_vec(),
+        [("bob", 0), ("eve", 0), ("zoe", 0)],
+        [("bob", 0), ("zoe", 0)],
+        [("bob", 0), ("bob", 0)],
+    ] { assert decoded_scram_results(["bob", "eve"], with_id(scram_results(wrong))) == .Err(.Malformed) }
+}
+
+test "list the SCRAM passwords" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(SCRAM_LIST.to_vec())
+        assert a.scram_passwords()?.len() == 3
+        // An empty list is all users.
+        assert one.requests_with_version()? == [(DESCRIBE_SCRAM, 0i16, b"\x01\x00".to_vec())]
+        one.answer(b"\x00\x00\x00\x00\x00\x00\x00\x00\x02\x04eve\x00\x5b\x03no\x01\x00\x00".to_vec())
+        assert a.scram_passwords(.Some("eve"))?.is_empty()
+        assert one.requests_with_version()? == [(DESCRIBE_SCRAM, 0i16, b"\x02\x04eve\x00\x00".to_vec())]
+        one.answer(b"\x00\x00\x00\x00\x00\x00\x1f\x03no\x01\x00".to_vec())
+        assert scram_list(mut a, .None) == .Err(.Broker(31))
+        assert one.requests()?.len() == 1
+    }
+}
+
+test "set SCRAM passwords" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(scram_results([("eve", 93), ("bob", 0)]))
+        let eve = NewScramPassword { user: "eve", password: std.Redacted.new("pä,ss") }
+        assert a.set_scram_passwords([new_password("bob", "pencil", .Sha256, 5000), eve])? == [
+            ScramResult { user: "bob", error: .None },
+            ScramResult { user: "eve", error: .Some(AdminError { code: 93, message: "no" }) },
+        ]
+        let sent = one.requests_with_version()?
+        assert sent.len() == 1 && sent[0].0 == ALTER_SCRAM && sent[0].1 == 0
+        // Two users with a salt of 32 bytes. The simulated random bytes are always the same.
+        assert std.enc.base64_str(sent[0].2, .Standard) == "${SET_REQUEST_1}${SET_REQUEST_2}${SET_REQUEST_3}"
+
+        // Kafka gets none of these.
+        assert set_scram(mut a, []) == .Ok([])
+        let good = new_password("bob", "pencil", .Sha512, 4096)
+        for wrong in [
+            // The same user, also with another mechanism.
+            new_password("bob", "pencil", .Sha256, 4096),
+            new_password("", "pencil", .Sha256, 4096),
+            new_password("a\0b", "pencil", .Sha256, 4096),
+            new_password("eve", "", .Sha256, 4096),
+            new_password("eve", "a\0b", .Sha256, 4096),
+            new_password("eve", "pencil", .Other(1), 4096),
+            new_password("eve", "pencil", .Sha256, 4095),
+            new_password("eve", "pencil", .Sha256, 16385),
+        ] { assert set_scram(mut a, [good.clone(), wrong.clone()]) == .Err(.InvalidInput) }
+        assert one.requests()?.is_empty()
+        for rounds in [4096u32, 16384] {
+            one.answer(scram_results([("bob", 0)]))
+            assert set_scram(mut a, [new_password("bob", "pencil", .Sha512, rounds)]) is .Ok(_)
+        }
+    }
+}
+
+test "delete SCRAM passwords" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(scram_results([("eve", 91), ("bob", 0)]))
+        let bob = OldScramPassword { user: "bob" }
+        let eve = OldScramPassword { user: "eve", mechanism: .Sha256 }
+        assert a.delete_scram_passwords([bob.clone(), eve])? == [
+            ScramResult { user: "bob", error: .None },
+            ScramResult { user: "eve", error: .Some(AdminError { code: 91, message: "no" }) },
+        ]
+        assert one.requests_with_version()? == [
+            (ALTER_SCRAM, 0i16, b"\x03\x04bob\x02\x00\x04eve\x01\x00\x01\x00".to_vec()),
+        ]
+
+        assert delete_scram(mut a, []) == .Ok([])
+        for wrong in [
+            OldScramPassword { user: "bob", mechanism: .Sha256 },
+            OldScramPassword { user: "" },
+            OldScramPassword { user: "a\0b" },
+            OldScramPassword { user: "zoe", mechanism: .Other(2) },
+        ] { assert delete_scram(mut a, [bob.clone(), wrong.clone()]) == .Err(.InvalidInput) }
+        assert one.requests()?.is_empty()
+    }
+}
+
+test "new tries for the SCRAM passwords" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for action in ["list", "set", "delete"] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            // Broker 1 gets the request but does not answer, and there is time for a new try.
+            a.cluster.peers[0].conn.timeout_ms = if action == "list" { 1000 } else { 200 }
+            two.answer(if action == "list" { SCRAM_LIST.to_vec() } else { scram_results([("bob", 0)]) })
+            if action == "list" {
+                assert a.scram_passwords()?.len() == 3
+            } else {
+                // Kafka can have made the change, so it is not sent again.
+                let result = if action == "set" {
+                    set_scram(mut a, [new_password("bob", "pencil", .Sha256, 4096)])
+                } else {
+                    delete_scram(mut a, [OldScramPassword { user: "bob" }])
+                }
+                assert result == .Err(.TimedOut)
+                assert two.requests()?.is_empty()
+            }
+            assert one.requests()?.len() == 1
+        }
+    }
+}
