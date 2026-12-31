@@ -6,6 +6,10 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 ## [Unreleased]
 
+### Added
+
+- **Passwords of users:** `Admin.scram_passwords` lists the SCRAM passwords of users (without the password itself), `Admin.set_scram_passwords` sets passwords, also for new users, and `Admin.delete_scram_passwords` deletes them. See "Passwords of users" in the README.
+
 ## [0.4.0] - 2026-12-31
 
 Needs Blood 0.0.28.

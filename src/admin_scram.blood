@@ -1,0 +1,232 @@
+/// The SCRAM passwords of users in Kafka. DescribeUserScramCredentials and AlterUserScramCredentials v0.
+namespace kafka
+
+priv const DESCRIBE_SCRAM: i16 = 50
+priv const ALTER_SCRAM: i16 = 51
+
+/// Kafka does not take more. `MIN_ROUNDS` is the least.
+priv const MAX_NEW_ROUNDS: u32 = 16384
+priv const SALT_SIZE: u64 = 32
+
+/// Error code of Kafka: the user has no such password.
+priv const NO_SUCH_PASSWORD: i16 = 91
+
+@derive(Copy, Eq, Show)
+pub enum ScramMechanism {
+    /// For a `Login` with `.ScramSha256`.
+    Sha256,
+    /// For a `Login` with `.ScramSha512`.
+    Sha512,
+    /// Another one of a newer Kafka, with its number. You cannot set or delete it.
+    Other(u8),
+}
+
+/// A password that a user has in Kafka. Kafka never shows the password. A user can have one for each mechanism.
+@derive(Eq, Show)
+pub struct ScramPassword {
+    /// Without "User:".
+    pub user: str,
+    pub mechanism: ScramMechanism,
+    /// How often the password was hashed.
+    pub rounds: u32,
+}
+
+/// For `Admin.set_scram_passwords`.
+pub struct NewScramPassword {
+    /// Without "User:".
+    pub user: str,
+    pub password: std.Redacted<str>,
+    /// A login with it only works if the brokers allow this mechanism (`sasl.enabled.mechanisms`). Kafka does not check
+    /// this here.
+    pub mechanism: ScramMechanism = .Sha512,
+    /// How often to hash the password, from 4096 to 16384. With more, it is harder to guess the password from the data
+    /// of Kafka, but each login takes longer.
+    pub rounds: u32 = 4096,
+}
+
+/// For `Admin.delete_scram_passwords`.
+@derive(Eq, Show)
+pub struct OldScramPassword {
+    /// Without "User:".
+    pub user: str,
+    /// A password for the other mechanism stays, and the user can still log in with it.
+    pub mechanism: ScramMechanism,
+}
+
+@derive(Eq, Show)
+pub struct ScramResult {
+    pub user: str,
+    /// `.None` if it worked.
+    pub error: Option<AdminError>,
+}
+
+/// Lists the SCRAM passwords of one user (without "User:") or of all users, in no fixed order. For a user without one,
+/// the list is empty.
+/// Users of other logins, for example PLAIN, are not here.
+///
+/// It fails with `Broker(31)` if you may not see them.
+pub fn Admin.scram_passwords(mut a: Admin, user: Option<str> = .None) -> Vec<ScramPassword>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let w = std.bytes.Bytes.new()
+    match user {
+        .Some(name) => {
+            write_len(mut w, 1)
+            write_bytes(mut w, name)
+            write_no_tags(mut w)
+        }
+        // All users. Null means the same, but then a broker (3.8 to 4.4) does not answer a client without permission:
+        // it has a NullPointerException.
+        .None => write_len(mut w, 0),
+    }
+    write_no_tags(mut w)
+    let until = a.until()
+    loop {
+        try {
+            let i = a.open_peer(until)?
+            return decode_scram_passwords(user, a.cluster.peers[i].conn.ask(DESCRIBE_SCRAM, 0, 0, w.view_of())?)?
+        } catch { e => wait_after(e, until)? }
+    }
+}
+
+/// Sets the SCRAM passwords of users. If a user already has one for this mechanism, the new one replaces it. A new user
+/// needs nothing else.
+///
+/// Each user can be in `passwords` only one time, so use two calls for two mechanisms. If something is wrong with one
+/// of them, for example an empty name or password, it fails with `InvalidInput` and changes nothing.
+///
+/// Returns one result for each user, in the order of `passwords`, for example with the code 31 if you may not change
+/// them. After the codes 7 (Kafka needed too much time) and -1, Kafka can have set the password.
+///
+/// If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have set the passwords, and this
+/// function does not send them again. You can call it again with the same passwords.
+///
+/// Use this only with TLS. It does not send the passwords, but somebody who can read the request can log in as the
+/// users. It can take a moment until all brokers know a new password.
+pub fn Admin.set_scram_passwords(mut a: Admin, passwords: [NewScramPassword]) -> Vec<ScramResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if passwords.is_empty() { return [] }
+    let users: Vec<str> = []
+    for p in passwords {
+        check_scram_user(mut users, p.user)?
+        let password = p.password.expose()
+        // `Login` cannot use these either.
+        if password.is_empty() || std.text.contains(password, "\0") { fail .InvalidInput }
+        if p.rounds < MIN_ROUNDS || p.rounds > MAX_NEW_ROUNDS { fail .InvalidInput }
+        let _ = p.mechanism.known_code()?
+    }
+    let w = std.bytes.Bytes.new()
+    write_len(mut w, 0) // nothing to delete
+    write_len(mut w, passwords.len())
+    for p in passwords {
+        write_bytes(mut w, p.user)
+        w.push_byte(p.mechanism.known_code()?)
+        write_i32(mut w, p.rounds.to_i32())
+        let salt = random_bytes(SALT_SIZE)?
+        write_bytes(mut w, salt)
+        write_bytes(mut w, salted_password(p.mechanism == .Sha512, p.password.expose(), salt, p.rounds)?)
+        write_no_tags(mut w)
+    }
+    write_no_tags(mut w)
+    decode_scram_results(users, a.ask_once(ALTER_SCRAM, 0, 0, w.view_of())?)?
+}
+
+/// Deletes SCRAM passwords, so that nobody can log in with them any more. It can take a moment until all brokers know
+/// this. Open connections can still work until their next login. A password of the same user for the other mechanism
+/// stays, and also the access rules and the limits of the user.
+///
+/// Each user can be in `passwords` only one time, so use two calls for two mechanisms. If something is wrong with one
+/// of them, for example an empty name, it fails with `InvalidInput` and changes nothing.
+///
+/// Returns one result for each user, in the order of `passwords`, for example with the code 91 if there is no such
+/// password, and 31 if you may not delete it. After the codes 7 (Kafka needed too much time) and -1, Kafka can have
+/// deleted it.
+///
+/// If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have deleted the passwords, and this
+/// function does not try again. If you call it again, a password of the first call can have the code 91.
+pub fn Admin.delete_scram_passwords(mut a: Admin, passwords: [OldScramPassword]) -> Vec<ScramResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if passwords.is_empty() { return [] }
+    let users: Vec<str> = []
+    let w = std.bytes.Bytes.new()
+    write_len(mut w, passwords.len())
+    for p in passwords {
+        check_scram_user(mut users, p.user)?
+        write_bytes(mut w, p.user)
+        w.push_byte(p.mechanism.known_code()?)
+        write_no_tags(mut w)
+    }
+    write_len(mut w, 0) // nothing to set
+    write_no_tags(mut w)
+    decode_scram_results(users, a.ask_once(ALTER_SCRAM, 0, 0, w.view_of())?)?
+}
+
+/// Kafka refuses all changes of a user that is there two times.
+priv fn check_scram_user(mut users: Vec<str>, user: str) fails { Error } {
+    if user.is_empty() || std.text.contains(user, "\0") { fail .InvalidInput }
+    for u in users { if u == user { fail .InvalidInput } }
+    users.push(user.clone())
+}
+
+priv fn ScramMechanism.known_code(m: ScramMechanism) -> u8 fails { Error } {
+    match m { .Sha256 => 1, .Sha512 => 2, .Other(_) => fail .InvalidInput }
+}
+
+priv fn scram_mechanism(code: u8) -> ScramMechanism { match code { 1 => .Sha256, 2 => .Sha512, n => .Other(n) } }
+
+/// The answer to DescribeUserScramCredentials, v0.
+priv fn decode_scram_passwords(user: Option<str>, frame: [u8]) -> Vec<ScramPassword> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let code = read_i16(mut r)?
+    skip_nullable(mut r)? // message
+    if code != 0 { fail .Broker(code) }
+    let passwords: Vec<ScramPassword> = []
+    for _ in 0..read_len(mut r)? {
+        let name = read_string(frame, mut r)?
+        if user is .Some(u) && u != name { fail .Malformed }
+        let user_code = read_i16(mut r)?
+        skip_nullable(mut r)? // message
+        if user_code != 0 && user_code != NO_SUCH_PASSWORD { fail .Broker(user_code) }
+        for _ in 0..read_len(mut r)? {
+            let mechanism = scram_mechanism(read_u8(mut r)?)
+            let rounds = read_i32(mut r)?
+            skip_tags(mut r)?
+            if rounds < 0 { fail .Malformed }
+            passwords.push(ScramPassword { user: name.clone(), mechanism, rounds: rounds.to_u32() })
+        }
+        skip_tags(mut r)?
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    passwords
+}
+
+/// The answer to AlterUserScramCredentials, v0, in the order of `users`.
+priv fn decode_scram_results(users: [str], frame: [u8]) -> Vec<ScramResult> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let all: Vec<ScramResult> = []
+    // All users are different, so there is exactly one result for each.
+    if read_len(mut r)? != users.len() { fail .Malformed }
+    for _ in users {
+        let user = read_string(frame, mut r)?
+        let code = read_i16(mut r)?
+        let message = read_nullable_string(frame, mut r)? ?? ""
+        skip_tags(mut r)?
+        all.push(ScramResult { user: move user, error: admin_error(code, move message) })
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    let results: Vec<ScramResult> = []
+    for user in users {
+        let .Some(i) = all.find_index { x => x.user == user } else { fail .Malformed }
+        results.push(all[i].clone())
+    }
+    results
+}

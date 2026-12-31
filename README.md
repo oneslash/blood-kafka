@@ -19,11 +19,12 @@ without C libraries. It has a producer, a consumer and an admin client.
   partitions between the consumers of a group (Kafka 4.0 or newer), or you choose them.
 - **Admin client**: creates and deletes topics, adds partitions, reads and changes the settings of topics and brokers,
   deletes old records, and lists, describes and deletes groups. It also changes the offsets of groups, the access
-  rules (ACLs), and the limits for clients (quotas).
+  rules (ACLs), the limits for clients (quotas), and the passwords of users (SCRAM).
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
-- **Kafka versions**: CI tests it with Kafka 3.8.1, 4.0.0 and 4.4.0.
+- **Kafka versions**: CI tests it with Kafka 3.8.1, 4.0.0 and 4.4.0, all with KRaft. Clusters with ZooKeeper are not
+  tested.
 
 Not supported: the old group protocol of Kafka 3, TLS 1.2, client certificates, OAuth and Kerberos.
 
@@ -519,6 +520,34 @@ for q in admin.quotas(kafka.QuotaFilter { user: .Some(.Name("billing")) })? {
   `connection_creation_rate`, Kafka closes the new connection after some time.
 - If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
   it. You can make the same call again.
+
+## Passwords of users
+
+For logins with SCRAM, Kafka itself keeps the users. With an open `kafka.Admin`:
+
+```blood
+let billing = kafka.NewScramPassword { user: "billing", password: std.Redacted.new(move password) }
+let old = kafka.OldScramPassword { user: "reports", mechanism: .Sha256 }
+let results = admin.set_scram_passwords([billing])?
+for r in admin.delete_scram_passwords([old])? { results.push(r.clone()) }
+for r in results {
+    if r.error is .Some(e) { std.sys.Stdio.eprintln("${r.user}: ${e.message} (${e.code})") }
+}
+for p in admin.scram_passwords()? { std.sys.Stdio.eprintln("${p.user}: ${p.mechanism}, ${p.rounds} rounds") }
+```
+
+- **Set passwords only with TLS.** The password itself is not sent, but somebody who can read the request can log in as
+  the user.
+- `set_scram_passwords` makes a new user, or replaces the password of a user. The mechanism is `.Sha512` if you do not
+  say something else, and a user can have one password for each mechanism.
+- Each user can be there only one time in a call. For both mechanisms, make two calls. Each user has its own result, for
+  example with the code 91 if you delete a password that does not exist.
+- After a delete, nobody can log in with the password, but open connections can still work until their next login. A
+  password for the other mechanism stays, so look at `scram_passwords` to delete all of a user. The access rules stay
+  too.
+- It can take a moment until all brokers know a change.
+- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
+  it. You can make the same call again, but a second delete can have the code 91.
 
 ## Access rules
 
