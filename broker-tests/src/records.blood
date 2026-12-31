@@ -43,6 +43,14 @@ priv fn test_delete_records()
     }
     let java = in_container("${TOOLS}/kafka-get-offsets.sh ${SERVER} --topic admin-r --time -2")?
     assert java.contains("admin-r:0:10\n") && java.contains("admin-r:1:${end}\n")
+    // The partitions have different leaders.
+    let first = a.find_offsets(["admin-r"], .Earliest)?
+    assert first.len() == 2 && first[0].offset == 10 && first[1].offset == end
+    let missing: Option<kafka.Error> = try {
+        let _ = a.find_offsets(["admin-r", "admin-x"], .Latest)?
+        .None
+    } catch { e => .Some(e) }
+    assert missing == .Some(.Broker(UNKNOWN_TOPIC))
 
     // The offset is after the end, or already deleted.
     let results = a.delete_records([

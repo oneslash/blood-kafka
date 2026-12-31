@@ -92,6 +92,13 @@ priv fn test_group_offsets(mut a: kafka.Admin)
     }
     assert saved.len() == 3 && sum == 30
     assert a.group_offsets("admin-x")?.is_empty()
+    // Nobody has a record from the year 2100.
+    assert a.find_offsets(["admin-h"], .Latest)? == saved && a.find_offsets(["admin-h"], .Time(4_102_444_800_000))? == saved
+    for start in [kafka.Start.Earliest, .Time(0)] {
+        let first = a.find_offsets(["admin-h"], start)?
+        assert first.len() == 3
+        for i in 0..3u64 { assert first[i].partition == i.to_i32() && first[i].offset == 0 }
+    }
 
     // The group gets the first records of partition 1 again. Partition 9 does not exist.
     let back = [kafka.GroupOffset { topic: "admin-h", partition: 1, offset: 0 }]

@@ -75,6 +75,16 @@ priv fn commit_and_abort(mut r: kafka.Consumer)
     p.commit()? // nothing to do
     write(mut p, TOPIC, ["a", "b"])?
     for _ in 0..2 { assert r.poll()?.is_empty() }
+    {
+        // For the admin client, the end is before the open transaction or after it.
+        let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+        defer a.close()
+        for (isolation, want) in [(kafka.Isolation.ReadCommitted, 0i64), (.ReadUncommitted, 2)] {
+            let sum: i64 = 0
+            for o in a.find_offsets([TOPIC], .Latest, isolation)? { sum += o.offset }
+            assert sum == want
+        }
+    }
     write(mut p, TOPIC, ["c"])?
     p.commit()?
     assert read(mut r, 3)? == ["a", "b", "c"]

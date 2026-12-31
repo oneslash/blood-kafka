@@ -60,6 +60,11 @@ priv fn decode_list_offsets(frame: [u8]) -> Vec<OffsetResult> fails { Error } {
     results
 }
 
+priv fn answer_for(answers: [OffsetResult], p: PartitionOffset) -> Option<OffsetResult> {
+    let .Some(i) = answers.find_index { r => r.partition == p.partition && r.topic.matches(p.topic) } else { return .None }
+    .Some(answers[i].clone())
+}
+
 /// What a coordinator keeps the state of.
 @derive(Copy)
 priv enum CoordinatorOf {

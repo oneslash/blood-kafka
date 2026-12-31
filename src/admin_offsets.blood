@@ -1,7 +1,8 @@
-/// Reads and changes the saved offsets of groups.
+/// Reads and changes the saved offsets of groups, and finds offsets in topics.
 namespace kafka
 
-/// Where a group continues to read a partition. From `Admin.group_offsets`, and for `Admin.set_group_offsets`.
+/// Where a group continues to read a partition. From `Admin.group_offsets` and `Admin.find_offsets`, and for
+/// `Admin.set_group_offsets`.
 @derive(Eq, Show)
 pub struct GroupOffset {
     pub topic: str,
@@ -89,6 +90,85 @@ pub fn Admin.set_group_offsets(mut a: Admin, group: str, offsets: [GroupOffset])
     }
 }
 
+/// Where a new consumer would start in all partitions of these topics, sorted by topic and partition. You can use the
+/// result for `set_group_offsets`:
+/// - `.Earliest` is the first record that Kafka still has.
+/// - `.Latest` is the end, so the next new record. With `.ReadCommitted`, it is not after the first record of an open
+///   transaction.
+/// - `.Time` is the first record with this time or a later one, or the end if there is none.
+///
+/// It fails if a topic does not exist or if a broker does not answer, because then some partitions would be missing.
+/// A negative time and `.Fail` are `InvalidInput`.
+pub fn Admin.find_offsets(mut a: Admin, topics: [str], start: Start, isolation: Isolation = .ReadCommitted)
+    -> Vec<GroupOffset>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let time: i64 = match start {
+        .Earliest => FIRST_OFFSET,
+        .Latest => NEXT_OFFSET,
+        .Time(ms) => if ms < 0 { fail .InvalidInput } else { ms },
+        .Fail => fail .InvalidInput,
+    }
+    let names = without_copies(topics)
+    // No names would mean all topics.
+    if names.is_empty() { return [] }
+    let until = a.until()
+    loop {
+        try {
+            let (found, moving) = a.try_find_offsets(names, time, isolation, end_of_try(until))?
+            let .Some(e) = moving else { return found }
+            if !can_wait(until) { fail e }
+            sleep_until(deadline_after(TRY_AGAIN_MS))
+        } catch { e => wait_after(e, until)? }
+    }
+}
+
+/// Also returns an error if a leader does not have its partition any more, or not yet. Then some offsets are missing.
+priv fn Admin.try_find_offsets(mut a: Admin, names: [str], time: i64, isolation: Isolation, end: u64)
+    -> (Vec<GroupOffset>, Option<Error>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    a.cluster.check_peers()
+    let m = a.cluster.metadata(names, share(end, 2))?
+    // The leader of each partition.
+    let wanted: Vec<(i32, PartitionOffset)> = []
+    let ids: Vec<i32> = []
+    for name in names {
+        for p in topic_metadata(m, name)?.partitions {
+            let topic = Topic { name: name.clone(), id: NO_TOPIC_ID }
+            wanted.push((p.leader, PartitionOffset { topic: move topic, partition: p.partition, offset: time }))
+            if !ids.contains(p.leader) { ids.push(p.leader) }
+        }
+    }
+    // The metadata can take long.
+    a.cluster.check_peers()
+    // Without a leader, the ID is -1, and no broker has it.
+    let (peers, failed) = a.cluster.leaders(ids, end)
+    if !failed.is_empty() { fail failed[0].1 }
+    let all: Vec<GroupOffset> = []
+    let moving: Option<Error> = .None
+    for (id, i) in peers {
+        let mine: Vec<PartitionOffset> = []
+        for (leader, w) in wanted { if leader == id { mine.push(w.clone()) } }
+        for r in a.cluster.peers[i].conn.offsets_at(mine, isolation)? {
+            let e: Error = .Broker(r.error_code)
+            if r.error_code == 0 {
+                let .Name(topic) = r.topic.clone() else { fail .Malformed }
+                if r.offset < 0 { fail .Malformed }
+                all.push(GroupOffset { topic: move topic, partition: r.partition, offset: r.offset })
+            } else if is_partition_moving(e) {
+                moving = .Some(e)
+            } else {
+                fail e
+            }
+        }
+    }
+    sort_offsets(mut all)
+    (move all, move moving)
+}
+
 /// The index of an open connection to the coordinator of the group. The next request has the time of one try.
 priv fn Admin.coordinator_peer(mut a: Admin, group: str, until: u64) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
@@ -112,8 +192,12 @@ priv fn group_offsets_in(move answers: Vec<OffsetResult>) -> Vec<GroupOffset> fa
         // -1 means that there is no offset.
         if r.offset >= 0 { all.push(GroupOffset { topic: move topic, partition: r.partition, offset: r.offset }) }
     }
-    all.sort_by { x, y => if x.topic == y.topic { x.partition.cmp(y.partition) } else { x.topic.cmp(y.topic) } }
+    sort_offsets(mut all)
     all
+}
+
+priv fn sort_offsets(mut all: Vec<GroupOffset>) {
+    all.sort_by { x, y => if x.topic == y.topic { x.partition.cmp(y.partition) } else { x.topic.cmp(y.topic) } }
 }
 
 /// Kafka can send the results in another order.
@@ -121,10 +205,8 @@ priv fn offset_results(wanted: [PartitionOffset], answers: [OffsetResult]) -> Ve
     if answers.len() != wanted.len() { fail .Malformed }
     let results: Vec<GroupOffsetResult> = []
     for w in wanted {
-        let .Some(n) = answers.find_index { r => r.partition == w.partition && r.topic.matches(w.topic) } else {
-            fail .Malformed
-        }
-        let code = answers[n].error_code
+        let .Some(answer) = answer_for(answers, w) else { fail .Malformed }
+        let code = answer.error_code
         let error: Option<Error> = if code == 0 { .None } else { .Some(.Broker(code)) }
         results.push(GroupOffsetResult { topic: w.topic.name.clone(), partition: w.partition, error: move error })
     }
