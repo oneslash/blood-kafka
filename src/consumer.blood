@@ -813,12 +813,7 @@ priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64, until:
     fails { Error }
 {
     let i = c.cluster.leader(leader, until)?
-    // There can be no record with this time or a later one. Ask for the end first: a record that comes
-    // between the two requests is in the second answer, or after this end.
-    let ends: Vec<Checked> = if time >= 0 { c.offsets_at(i, leader, NEXT_OFFSET)? } else { [] }
-    for found in c.offsets_at(i, leader, time)? {
-        let r = found
-        if r.error_code == 0 && r.offset < 0 && ends.find_index({ e => e.position == r.position }) is .Some(n) { r = ends[n] }
+    for r in c.offsets_at(i, leader, time)? {
         if r.error_code != 0 {
             c.report(.Broker(r.error_code), .Some(r.position))
         } else if r.offset < 0 {
@@ -844,7 +839,7 @@ priv fn Consumer.offsets_at(mut c: Consumer, i: u64, leader: i32, time: i64) -> 
             wanted.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: time })
         }
     }
-    let results = c.cluster.peers[i].conn.list_offsets(wanted, c.isolation)?
+    let results = c.cluster.peers[i].conn.offsets_at(wanted, c.isolation)?
     checked(c.positions, wanted, move results)?
 }
 

@@ -269,6 +269,26 @@ fn Connection.list_offsets(mut c: Connection, partitions: [PartitionOffset], iso
     decode_list_offsets(c.round_trip(move w, 0)?)?
 }
 
+/// The same, but the result for a time without a record is the end of the partition. All partitions must have the
+/// same time, and there must be at least one. A negative offset without an error is a wrong answer.
+fn Connection.offsets_at(mut c: Connection, partitions: [PartitionOffset], isolation: Isolation) -> Vec<OffsetResult>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    // Ask for the end first: a record that comes between the two requests is in the second answer, or after this end.
+    let ends: Vec<OffsetResult> = []
+    if partitions[0].offset >= 0 {
+        let wanted: Vec<PartitionOffset> = []
+        for p in partitions {
+            wanted.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: NEXT_OFFSET })
+        }
+        ends = answers_for(partitions, c.list_offsets(wanted, isolation)?)?
+    }
+    let all = answers_for(partitions, c.list_offsets(partitions, isolation)?)?
+    for n in 0..ends.len() { if all[n].error_code == 0 && all[n].offset < 0 { all[n] = ends[n].clone() } }
+    all
+}
+
 /// Finds the broker that keeps the offsets of a group, or the state of a transaction. All brokers know it.
 fn Connection.find_coordinator(mut c: Connection, of: CoordinatorOf, key: str) -> Address
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }

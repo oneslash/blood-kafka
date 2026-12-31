@@ -322,6 +322,12 @@ priv fn start_from_a_time()
 
     let java = in_container("${TOOLS}/kafka-get-offsets.sh ${SERVER} --topic times --time ${hour_ago + 500}")?
     assert java.contains("times:0:1\n")
+    {
+        let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+        defer a.close()
+        let found = a.find_offsets(["times"], .Time(hour_ago + 500))?
+        assert found.len() == 2 && found[0].offset == 1 && found[1].offset == 1
+    }
     // There is no such record in partition 1, so it starts at the end.
     let c = open("times", "times", .Time(hour_ago + 500), kafka.FetchLimits {})?
     defer c.close()

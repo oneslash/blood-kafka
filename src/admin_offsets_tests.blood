@@ -65,6 +65,36 @@ priv fn set_error_of(mut a: Admin, offsets: [GroupOffset]) -> Option<Error>
     } catch { e => .Some(e) }
 }
 
+priv fn find_error(mut a: Admin, topics: [str], start: Start) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let _ = a.find_offsets(topics, start)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+/// The answer to ListOffsets for the topic "t": partition, error code and offset.
+priv fn found(partitions: [(i32, i16, i64)]) -> Vec<u8> { offsets_answer(LIST_OFFSETS, partitions) }
+
+/// The same for partition 0 of each topic, without errors: the topic and the offset.
+priv fn found_in(topics: [(str, i64)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_len(mut w, topics.len())
+    for (name, offset) in topics {
+        write_bytes(mut w, name)
+        write_len(mut w, 1)
+        write_i32(mut w, 0)
+        write_i16(mut w, 0)
+        write_i64(mut w, 0) // time
+        write_i64(mut w, offset)
+        write_i32(mut w, 0) // leader epoch
+        write_no_tags(mut w)
+        write_no_tags(mut w)
+    }
+    group_answer(w)
+}
+
 test "the saved offsets of a group" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let a = admin()
@@ -333,5 +363,257 @@ test "the versions for the offsets of a group" {
         one.answer(coordinators([("g", 1, 0)]))
         assert read_error(mut a) == .Some(.UnsupportedVersion)
         assert one.requests()?.len() == 1
+    }
+}
+
+test "find the offsets of all partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        let leaders = metadata_with(TOPIC_ID, [1, 2, 1])
+        for (start, time) in [(Start.Earliest, -2i64), (.Latest, -1)] {
+            one.answer(leaders)
+            one.answer(found([(2, 0, 7), (0, 0, 0)]))
+            two.answer(found([(1, 0, 5_000_000_000)]))
+            // A name can be there two times.
+            assert a.find_offsets(["t", "t"], start)? == [at("t", 0, 0), at("t", 1, 5_000_000_000), at("t", 2, 7)]
+            let sent = one.requests()?
+            assert sent.len() == 2 && sent[1] == (LIST_OFFSETS, list_of([(0, time), (2, time)]))
+            assert two.requests()? == [(LIST_OFFSETS, list_of([(1, time)]))]
+        }
+        // The partitions 0 and 1 have no record with this time, so they start at their end.
+        one.answer(leaders)
+        one.answer(found([(0, 0, 90), (2, 0, 92)]))
+        one.answer(found([(0, 0, -1), (2, 0, 7)]))
+        two.answer(found([(1, 0, 91)]))
+        two.answer(found([(1, 0, -1)]))
+        assert a.find_offsets(["t"], .Time(0), .ReadUncommitted)? == [at("t", 0, 90), at("t", 1, 91), at("t", 2, 7)]
+        let sent = one.requests()?
+        assert sent.len() == 3 && sent[1].1 == list_with([(0, -1), (2, -1)], .ReadUncommitted)
+        assert sent[2].1 == list_with([(0, 0), (2, 0)], .ReadUncommitted) && two.requests()?.len() == 2
+
+        // Two topics.
+        one.answer(metadata_of_two_topics())
+        one.answer(found_in([("u", 4), ("t", 9)]))
+        assert a.find_offsets(["u", "t"], .Earliest)? == [at("t", 0, 9), at("u", 0, 4)]
+    }
+}
+
+test "errors when the admin client finds offsets" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        assert find_error(mut a, ["t"], .Fail) == .Some(.InvalidInput)
+        assert find_error(mut a, ["t"], .Time(-1)) == .Some(.InvalidInput)
+        assert find_error(mut a, [], .Fail) == .Some(.InvalidInput)
+        assert a.find_offsets([], .Latest)?.is_empty() && one.requests()?.is_empty()
+        // The topic does not exist.
+        one.answer(metadata_without_topic())
+        assert find_error(mut a, ["t"], .Latest) == .Some(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
+        assert one.requests()?.len() == 1
+        let leaders = metadata_with(TOPIC_ID, [1, 1])
+        // 29: we may not read the topic. Then an answer without a partition, and wrong offsets.
+        for (answer, want) in [
+            (found([(0, 0, 1), (1, 29, -1)]), Error.Broker(29)),
+            (found([(0, 0, 1)]), .Malformed),
+            (found([(0, 0, 1), (2, 0, 1)]), .Malformed),
+            (found([(0, 0, 1), (1, 0, 1), (2, 0, 1)]), .Malformed),
+            (found([(0, 0, 1), (1, 0, -1)]), .Malformed),
+        ] {
+            one.answer(leaders)
+            one.answer(answer)
+            assert find_error(mut a, ["t"], .Latest) == .Some(want)
+            assert one.requests()?.len() == 2
+        }
+        // A wrong answer to the question for the end.
+        for answer in [
+            found([(0, 0, 80)]),
+            found([(0, 0, 80), (0, 0, 80)]),
+            found([(0, 0, 80), (1, 0, 80), (2, 0, 80)]),
+        ] {
+            one.answer(leaders)
+            one.answer(answer)
+            assert find_error(mut a, ["t"], .Time(5)) == .Some(.Malformed)
+            assert one.requests()?.len() == 2
+        }
+        one.answer(leaders)
+        one.answer(found([(0, 0, 80), (1, 0, -1)]))
+        one.answer(found([(0, 0, 40), (1, 0, -1)]))
+        assert find_error(mut a, ["t"], .Time(5)) == .Some(.Malformed)
+        assert one.requests()?.len() == 3
+        // A lasting error of one topic or partition ends the call, also if another one only needs a moment.
+        let start = std.sys.Clock.now()
+        for codes in [(LEADER_NOT_AVAILABLE, 29i16), (29, LEADER_NOT_AVAILABLE)] {
+            one.answer(metadata_of_two_topics(codes.0, codes.1))
+            assert find_error(mut a, ["t", "u"], .Latest) == .Some(.Broker(29))
+            assert one.requests()?.len() == 1
+        }
+        for answer in [found([(1, 29, -1), (2, NOT_LEADER, -1)]), found([(1, NOT_LEADER, -1), (2, 29, -1)])] {
+            one.answer(metadata_with(TOPIC_ID, [-1, 1, 1]))
+            one.answer(answer)
+            assert find_error(mut a, ["t"], .Latest) == .Some(.Broker(29))
+            assert one.requests()?.len() == 2
+        }
+        assert std.sys.Clock.now() == start
+        // The question for the end has an error, or the one for the time.
+        for (first, second) in [(29i16, 0i16), (0, 29)] {
+            one.answer(metadata_with(TOPIC_ID, [1]))
+            one.answer(found([(0, first, 5)]))
+            one.answer(found([(0, second, -1)]))
+            assert find_error(mut a, ["t"], .Time(5)) == .Some(.Broker(29))
+            assert one.requests()?.len() == 3
+        }
+    }
+}
+
+test "new tries when the admin client finds offsets" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // A broker does not know yet that it is the leader, or it is not the leader any more.
+        for code in [UNKNOWN_TOPIC_OR_PARTITION, NOT_LEADER, OFFSET_NOT_AVAILABLE] {
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(found([(0, 0, 3), (1, code, -1)]))
+            one.answer(metadata_with(TOPIC_ID, [1, 2]))
+            one.answer(found([(0, 0, 4)]))
+            two.answer(found([(1, 0, 5)]))
+            let start = std.sys.Clock.now()
+            assert a.find_offsets(["t"], .Latest)? == [at("t", 0, 4), at("t", 1, 5)]
+            assert std.sys.Clock.now() - start >= 100_000_000
+            assert one.requests()?.len() == 4 && two.requests()?.len() == 1
+        }
+        // The topic is gone in the next try.
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(found([(0, UNKNOWN_TOPIC_OR_PARTITION, -1)]))
+        one.answer(metadata_without_topic())
+        assert find_error(mut a, ["t"], .Latest) == .Some(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
+        assert one.requests()?.len() == 3
+        // Kafka does not know the end at the moment, and there is no record with this time.
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(found([(0, OFFSET_NOT_AVAILABLE, -1)]))
+        one.answer(found([(0, 0, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(found([(0, 0, 9)]))
+        one.answer(found([(0, 0, -1)]))
+        assert a.find_offsets(["t"], .Time(5))? == [at("t", 0, 9)]
+        assert one.requests()?.len() == 6
+        // One of two topics is not ready. The offset of the other one is not enough.
+        one.answer(metadata_of_two_topics(LEADER_NOT_AVAILABLE))
+        one.answer(found_in([("u", 4)]))
+        one.answer(metadata_of_two_topics())
+        one.answer(found_in([("u", 5), ("t", 9)]))
+        assert a.find_offsets(["t", "u"], .Latest)? == [at("t", 0, 9), at("u", 0, 5)]
+        assert one.requests()?.len() == 4
+        // A partition has no leader at the moment.
+        one.answer(metadata_with(TOPIC_ID, [-1]))
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(found([(0, 0, 3)]))
+        assert a.find_offsets(["t"], .Latest)? == [at("t", 0, 3)]
+        assert one.requests()?.len() == 3
+        // Without time for a new try.
+        a.cluster.config.timeout_ms = 90
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(found([(0, NOT_LEADER, -1)]))
+        assert find_error(mut a, ["t"], .Latest) == .Some(.Broker(NOT_LEADER))
+        assert one.requests()?.len() == 2
+    }
+}
+
+test "a leader that does not say its offsets" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // A slow answer is fine.
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 450_000_000 })
+        one.answer(found([(0, 0, 2)]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert a.find_offsets(["t"], .Latest)? == [at("t", 0, 2)]
+        assert one.requests()?.len() == 2
+        // The first try ends after at most 500 ms. Then broker 2 is the leader.
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        two.answer(metadata_with(TOPIC_ID, [2]))
+        two.answer(found([(0, 0, 3)]))
+        assert a.find_offsets(["t"], .Latest)? == [at("t", 0, 3)]
+        assert one.requests()?.len() == 2 && two.requests()?.len() == 2
+    }
+}
+
+test "a broker that cannot say who the leaders are" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for is_silent in [true, false] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            two.answer(metadata_with(TOPIC_ID, [2]))
+            two.answer(found([(0, 0, 3)]))
+            // If not, its login is over.
+            if !is_silent { a.cluster.peers[0].conn.login_until = 1 }
+            std.sys.Clock.sleep(std.time.millis(1))
+            let start = std.sys.Clock.now()
+            assert a.find_offsets(["t"], .Latest)? == [at("t", 0, 3)]
+            // Half of the first try is for the leaders, and broker 2 also needs time for the metadata.
+            let used = std.sys.Clock.now() - start
+            assert used <= 125_000_000 && (used > 0) == is_silent
+            assert one.requests()?.len() == (if is_silent { 1 } else { 0 }) && two.requests()?.len() == 2
+        }
+    }
+}
+
+test "the login of a leader ends before it gets a question about offsets" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // There is no time for a second try.
+        a.cluster.config.timeout_ms = 120
+        a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 10_000_000
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
+        one.answer(metadata_with(TOPIC_ID, [2]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        // It connects again in the same try, which is not possible here.
+        assert find_error(mut a, ["t"], .Latest) == .Some(.HostNotFound)
+        assert one.requests()?.len() == 1 && two.requests()?.is_empty()
+    }
+}
+
+test "the login of a leader ends while another one answers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        a.cluster.config.timeout_ms = 120
+        a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 10_000_000
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
+        one.answer(found([(0, 0, 1)]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert find_error(mut a, ["t"], .Latest) == .Some(.HostNotFound)
+        assert one.requests()?.len() == 2 && two.requests()?.is_empty()
     }
 }

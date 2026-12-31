@@ -1682,3 +1682,20 @@ test "a cancelled task does not wait in seek_all" {
         c.close()
     }
 }
+
+test "a wrong answer to the question for the end" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Time(5000), .None)
+        defer c.close()
+        for i in 0..2 {
+            c.positions[i].leader = 1
+            c.positions[i].offset = NO_OFFSET
+        }
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // Partition 1 is missing. The consumer does not ask for the time then, and gets no records.
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 80)]))
+        assert poll_summary(mut c) == .Err(.Malformed)
+        assert one.requests()?.len() == 1 && next_offsets(c) == (NO_OFFSET, NO_OFFSET)
+    }
+}

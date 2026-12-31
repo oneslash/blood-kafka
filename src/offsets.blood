@@ -60,6 +60,19 @@ priv fn decode_list_offsets(frame: [u8]) -> Vec<OffsetResult> fails { Error } {
     results
 }
 
+/// The answers in the order of `partitions`. Fails if they are not for exactly these partitions.
+priv fn answers_for(partitions: [PartitionOffset], answers: [OffsetResult]) -> Vec<OffsetResult> fails { Error } {
+    if answers.len() != partitions.len() { fail .Malformed }
+    let all: Vec<OffsetResult> = []
+    for p in partitions {
+        let .Some(i) = answers.find_index { r => r.partition == p.partition && r.topic.matches(p.topic) } else {
+            fail .Malformed
+        }
+        all.push(answers[i].clone())
+    }
+    all
+}
+
 /// What a coordinator keeps the state of.
 @derive(Copy)
 priv enum CoordinatorOf {

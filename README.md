@@ -419,22 +419,26 @@ for r in admin.delete_groups(["old-billing"]) {
   members, and `Broker(69)` if it does not exist. Each group has its own result, also if a broker does not answer. After
   an error like `TimedOut` or `Closed`, Kafka can have deleted the group.
 
-You can also see how far a group is, and change it. This makes the group read the records of partition 0 again:
+You can also see how far a group is, and change it. This makes the group read the records of the last hour again:
 
 ```blood
 for o in admin.group_offsets("billing")? {
     std.sys.Stdio.eprintln("${o.topic} ${o.partition}: the next record is ${o.offset}")
 }
 
-let start = kafka.GroupOffset { topic: "orders", partition: 0, offset: 0 }
-for r in admin.set_group_offsets("billing", [start])? {
+let hour_ago = std.sys.Clock.wall().ns / 1_000_000 - 3_600_000
+let start = admin.find_offsets(["orders"], .Time(hour_ago))?
+for r in admin.set_group_offsets("billing", start)? {
     if r.error is .Some(e) { std.sys.Stdio.eprintln("${r.topic} ${r.partition}: ${e}") }
 }
 ```
 
+- `find_offsets(["orders"], .Earliest)` returns the first record of each partition, and `.Latest` returns the end. The
+  group still has to read the records between `group_offsets` and the end.
 - Stop all consumers of the group before you change its offsets. If the group has members, the error is `Broker(25)`.
   But Kafka does not know the consumers without `share_partitions`, and their next commit replaces your change.
-- The other partitions stay as they are. A group that does not exist is created.
+- For one partition, use `[kafka.GroupOffset { topic: "orders", partition: 0, offset: 100 }]`. The other partitions stay
+  as they are. A group that does not exist is created.
 - After an error like `TimedOut` or `Closed`, Kafka can have saved the offsets. Look at `group_offsets` to see it.
 - By default, Kafka deletes offsets that were saved more than 7 days ago, if no member of the group reads the topic.
   This can also happen to consumers without `share_partitions` that have nothing new to commit for so long. For a group

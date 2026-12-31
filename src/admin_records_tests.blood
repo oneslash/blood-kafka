@@ -34,11 +34,11 @@ priv fn no_answer(partition: i32, e: Error) -> DeletedRecords {
 }
 
 /// Partition 0 of the topics "t" and "u", both on broker 1.
-priv fn metadata_of_two_topics() -> Vec<u8> {
+priv fn metadata_of_two_topics(code_of_t: i16 = 0, code_of_u: i16 = 0) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
     w.push_bytes(b"\x00\x00\x00\x00\x00\x02\x00\x00\x00\x01\x09broker-1\x00\x00\x23\x84\x00\x00\x00\x00\x00\x00\x01\x03")
-    for name in ["t", "u"] {
-        w.push_bytes(b"\x00\x00")
+    for (name, code) in [("t", code_of_t), ("u", code_of_u)] {
+        write_i16(mut w, code)
         write_bytes(mut w, name)
         w.push_bytes(TOPIC_ID)
         w.push_bytes(b"\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x01\x01\x01\x00\x80\x00\x00\x00\x00")
