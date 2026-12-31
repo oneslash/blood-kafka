@@ -586,7 +586,7 @@ test "error codes for deleted groups" {
         let one = fake_broker(mut a.cluster, 1)?
         defer one.close()
         // After these codes, there is a new try.
-        for code in [COORDINATOR_LOAD_IN_PROGRESS, COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR] {
+        for code in [COORDINATOR_LOAD_IN_PROGRESS, NOT_COORDINATOR] {
             one.answer(coordinators([("a", 1, 0), ("b", 1, 0)]))
             // The answers have another order.
             one.answer(deleted([("b", NON_EMPTY_GROUP), ("a", code)]))
@@ -595,8 +595,8 @@ test "error codes for deleted groups" {
             assert a.delete_groups(["a", "b"]) == [deletion("a", 0), deletion("b", NON_EMPTY_GROUP)]
             assert one.requests()?.len() == 4
         }
-        // All other ones are final. After 7, Kafka can have deleted the group.
-        for code in [REQUEST_TIMED_OUT, LEADER_NOT_AVAILABLE, GROUP_ID_NOT_FOUND] {
+        // All other ones are final. After 7 and 15, Kafka can have deleted the group.
+        for code in [REQUEST_TIMED_OUT, COORDINATOR_NOT_AVAILABLE, LEADER_NOT_AVAILABLE, GROUP_ID_NOT_FOUND] {
             one.answer(coordinators([("a", 1, 0)]))
             one.answer(deleted([("a", code)]))
             assert a.delete_groups(["a"]) == [deletion("a", code)]

@@ -419,6 +419,24 @@ for r in admin.delete_groups(["old-billing"]) {
   members, and `Broker(69)` if it does not exist. Each group has its own result, also if a broker does not answer. After
   an error like `TimedOut` or `Closed`, Kafka can have deleted the group.
 
+You can also see how far a group is, and change it. This makes the group read the records of partition 0 again:
+
+```blood
+for o in admin.group_offsets("billing")? {
+    std.sys.Stdio.eprintln("${o.topic} ${o.partition}: the next record is ${o.offset}")
+}
+
+let start = kafka.GroupOffset { topic: "orders", partition: 0, offset: 0 }
+for r in admin.set_group_offsets("billing", [start])? {
+    if r.error is .Some(e) { std.sys.Stdio.eprintln("${r.topic} ${r.partition}: ${e}") }
+}
+```
+
+- Stop all consumers of the group before you change its offsets. If the group has members, the error is `Broker(25)`.
+  But Kafka does not know the consumers without `share_partitions`, and their next commit replaces your change.
+- The other partitions stay as they are. A group that does not exist is created.
+- By default, Kafka deletes the offsets of a group 7 days after its last consumer stopped.
+
 ## Monitoring
 
 `producer.stats()`, `queue.stats()` and `consumer.stats()` return counters. They start at 0 with `open` and only

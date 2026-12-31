@@ -63,8 +63,8 @@ pub struct GroupResult {
     pub group: str,
     /// `.None` if it worked. For example `Broker(68)` if the group has members, or `Broker(69)` if it does not exist.
     ///
-    /// After `Broker(7)`, and after an error that is not `Broker`, for example `TimedOut` or `Closed`, Kafka can have
-    /// deleted the group.
+    /// After `Broker(7)`, `Broker(15)` or `Broker(16)`, and after an error that is not `Broker`, for example `TimedOut`
+    /// or `Closed`, Kafka can have deleted the group.
     pub error: Option<Error>,
 }
 
@@ -124,6 +124,9 @@ pub fn Admin.describe_groups(mut a: Admin, names: [str]) -> Vec<GroupDescription
 ///
 /// If you do not know if Kafka deleted a group, you can call it again. Then `Broker(69)` means that the group is gone.
 /// But if another program created the group again, this deletes the new one.
+///
+/// If the group moves to another broker during the call, the result can in rare cases be `Broker(69)` although this
+/// call deleted the group.
 pub fn Admin.delete_groups(mut a: Admin, names: [str]) -> Vec<GroupResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
@@ -189,6 +192,8 @@ priv fn Admin.try_delete_groups(mut a: Admin, names: [str], until: u64, mut done
             check_names(groups[n], answered)?
             for r in answers {
                 match r.error {
+                    // Kafka also uses this code if it needed too much time, and then the group can be gone.
+                    .Some(.Broker(COORDINATOR_NOT_AVAILABLE)) => set_error(mut done, r.group, r.error),
                     .Some(e) => problems.push((r.group.clone(), e)),
                     .None => set_error(mut done, r.group, .None),
                 }
@@ -273,7 +278,7 @@ priv fn check_names(names: [str], answered: Vec<str>) fails { Error } {
     for name in names { if !answered.contains(name) { fail .Malformed } }
 }
 
-/// Another broker or a later try can help. Kafka did nothing for the group.
+/// Another broker or a later try can help.
 priv fn is_moving(e: Error) -> bool {
     e is .Broker(COORDINATOR_LOAD_IN_PROGRESS | COORDINATOR_NOT_AVAILABLE | NOT_COORDINATOR)
 }

@@ -1,4 +1,4 @@
-/// Our admin client lists, describes and deletes groups.
+/// Our admin client lists, describes and deletes groups, and changes their offsets.
 namespace broker_tests
 
 priv const NON_EMPTY_GROUP: i16 = 68
@@ -39,11 +39,16 @@ priv fn test_groups(can_share: bool)
     assert all[0].group == "admin-x" && all[0].error is .Some(e) && e.code == GROUP_ID_NOT_FOUND
     assert all[1].group == "admin-saved" && all[1].error is .None && all[1].state == "Empty" && all[1].members.is_empty()
     assert all[2] == d
+    test_group_offsets(mut a)?
 
     let names = ["admin-java", "admin-saved"].to_vec()
     if can_share {
         our_group(mut a)?
         let _ = group_after(mut a, "admin-new", 0)?
+        // Also in a group of the new kind, if it has no members.
+        let start = [kafka.GroupOffset { topic: "admin-h", partition: 2, offset: 4 }]
+        check_offsets(a.set_group_offsets("admin-new", start)?, [0])
+        assert a.group_offsets("admin-new")? == start.to_vec()
         names = ["admin-java", "admin-new", "admin-saved"].to_vec()
     }
     let listed: Vec<str> = []
@@ -72,6 +77,53 @@ priv fn test_groups(can_share: bool)
     for d in a.describe_groups(names)? { assert d.error is .Some(e) && e.code == GROUP_ID_NOT_FOUND }
     for g in a.groups()? { assert !std.text.starts_with(g.name, "admin-") }
     check_results(a.delete_topics(["admin-h"])?, [(0, "admin-h")])
+}
+
+/// Reads and changes the offsets of a group that has read all 30 records of the topic, and of a group with a member.
+priv fn test_group_offsets(mut a: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let saved = a.group_offsets("admin-saved")?
+    let sum: i64 = 0
+    for i in 0..saved.len() {
+        assert saved[i].topic == "admin-h" && saved[i].partition == i.to_i32()
+        sum += saved[i].offset
+    }
+    assert saved.len() == 3 && sum == 30
+    assert a.group_offsets("admin-x")?.is_empty()
+
+    // The group gets the first records of partition 1 again. Partition 9 does not exist.
+    let back = [kafka.GroupOffset { topic: "admin-h", partition: 1, offset: 0 }]
+    let wrong = [back[0].clone(), kafka.GroupOffset { topic: "admin-h", partition: 9, offset: 0 }]
+    check_offsets(a.set_group_offsets("admin-saved", wrong)?, [0, 3])
+    let now = a.group_offsets("admin-saved")?
+    assert now.len() == 3 && now[0] == saved[0] && now[1] == back[0] && now[2] == saved[2]
+    {
+        let c = open("admin-h", "admin-saved", .Fail, kafka.FetchLimits {})?
+        defer c.close()
+        assert saved[1].offset > 0 && read(mut c, saved[1].offset.to_u64())?.len() == saved[1].offset.to_u64()
+    }
+    let java = java_describes("admin-saved")?
+    assert java.len() == 3
+    for (offset, _) in java { assert offset == "0" || offset == "${saved[0].offset}" || offset == "${saved[2].offset}" }
+
+    // 25: the group has a member. This works for a group that does not exist.
+    check_offsets(a.set_group_offsets("admin-java", back)?, [25])
+    check_offsets(a.set_group_offsets("admin-made", saved)?, [0, 0, 0])
+    assert a.group_offsets("admin-made")? == saved
+    check_groups(a.delete_groups(["admin-made"]), [(0, "admin-made")])
+    assert a.group_offsets("admin-made")?.is_empty()
+}
+
+priv fn check_offsets(results: Vec<kafka.GroupOffsetResult>, codes: [i16]) needs { std.sys.Stdio } {
+    let same = results.len() == codes.len()
+    for i in 0..std.num.min(results.len(), codes.len()) {
+        let error: Option<kafka.Error> = if codes[i] == 0 { .None } else { .Some(.Broker(codes[i])) }
+        same = same && results[i].topic == "admin-h" && results[i].error == error
+    }
+    if !same { for r in results { std.sys.Stdio.eprintln("${r}") } }
+    assert same
 }
 
 /// Kafka shares the partitions of this group.

@@ -1,0 +1,276 @@
+/// Uses the simulated brokers of `consumer_tests`, and `coordinators` of `admin_groups_tests`.
+namespace kafka
+
+/// OffsetFetch v8. For each partition its topic, the offset and the error code.
+priv fn all_saved(partitions: [(str, i32, i64, i16)], group_code: i16) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_len(mut w, 1)
+    write_bytes(mut w, "g")
+    write_len(mut w, partitions.len())
+    for (topic, partition, offset, code) in partitions {
+        write_bytes(mut w, topic)
+        write_len(mut w, 1)
+        write_i32(mut w, partition)
+        write_i64(mut w, offset)
+        write_i32(mut w, -1) // leader epoch
+        write_bytes(mut w, "") // metadata
+        write_i16(mut w, code)
+        write_no_tags(mut w)
+        write_no_tags(mut w)
+    }
+    write_i16(mut w, group_code)
+    write_no_tags(mut w)
+    group_answer(w)
+}
+
+/// OffsetCommit. For each partition its topic and the error code.
+priv fn offsets_set(partitions: [(str, i32, i16)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_len(mut w, partitions.len())
+    for (topic, partition, code) in partitions {
+        write_bytes(mut w, topic)
+        write_len(mut w, 1)
+        write_i32(mut w, partition)
+        write_i16(mut w, code)
+        write_no_tags(mut w)
+        write_no_tags(mut w)
+    }
+    group_answer(w)
+}
+
+priv fn at(topic: str, partition: i32, offset: i64) -> GroupOffset {
+    GroupOffset { topic: topic.clone(), partition, offset }
+}
+
+priv fn change(topic: str, partition: i32, code: i16) -> GroupOffsetResult {
+    let error: Option<Error> = if code == 0 { .None } else { .Some(.Broker(code)) }
+    GroupOffsetResult { topic: topic.clone(), partition, error: move error }
+}
+
+priv fn read_error(mut a: Admin) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let _ = a.group_offsets("g")?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn set_error_of(mut a: Admin, offsets: [GroupOffset]) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let _ = a.set_group_offsets("g", offsets)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "the saved offsets of a group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        one.answer(coordinators([("g", 2, 0)]))
+        // Kafka has no order. -1 is no offset.
+        two.answer(all_saved([("u", 0, 7, 0), ("t", 10, 0, 0), ("t", 2, 5_000_000_000, 0), ("t", 3, -1, 0)], 0))
+        assert a.group_offsets("g")? == [at("t", 2, 5_000_000_000), at("t", 10, 0), at("u", 0, 7)]
+        assert one.requests()?.len() == 1
+        let sent = two.requests_with_version()?
+        // One group, all topics, and it does not wait for open transactions.
+        assert sent.len() == 1 && sent[0] == (OFFSET_FETCH, 8, b"\x02\x02g\x00\x00\x00\x00".to_vec())
+
+        // This group does not exist.
+        one.answer(coordinators([("g", 2, 0)]))
+        two.answer(all_saved([], 0))
+        assert a.group_offsets("g")?.is_empty()
+    }
+}
+
+test "errors for the saved offsets of a group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // 30: we may not read the group. The other brokers would say the same.
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(all_saved([], 30))
+        assert read_error(mut a) == .Some(.Broker(30))
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(all_saved([("t", 0, 1, 0), ("t", 1, -1, 29)], 0))
+        assert read_error(mut a) == .Some(.Broker(29))
+        assert one.requests()?.len() == 4 && two.requests()?.is_empty()
+        // The group moves to broker 2.
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(all_saved([], NOT_COORDINATOR))
+        one.answer(coordinators([("g", 2, 0)]))
+        two.answer(all_saved([("t", 0, 1, 0)], 0))
+        assert a.group_offsets("g")? == [at("t", 0, 1)]
+        assert one.requests()?.len() == 3 && two.requests()?.len() == 1
+    }
+}
+
+test "set the offsets of a group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        one.answer(coordinators([("g", 2, 0)]))
+        two.answer(offsets_set([("u", 0, 3), ("t", 1, 25), ("t", 0, 0)]))
+        let results = a.set_group_offsets("g", [at("t", 0, 5), at("u", 0, 0), at("t", 1, 6)])?
+        assert results == [change("t", 0, 0), change("u", 0, 3), change("t", 1, 25)]
+        assert one.requests()?.len() == 1
+        let sent = two.requests_with_version()?
+        // Version 10 would need the IDs of the topics. No member: the epoch is -1.
+        let body = b"\x02g\xff\xff\xff\xff\x01\x00\x03\x02t\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\xff\xff\xff\xff\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x06\xff\xff\xff\xff\x00\x00\x00\x02u\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\x00\x00\x00\x00"
+        assert sent.len() == 1 && sent[0] == (OFFSET_COMMIT, 9, body.to_vec())
+    }
+}
+
+test "wrong offsets for a group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        assert set_error_of(mut a, [at("t", -1, 5)]) == .Some(.InvalidInput)
+        assert set_error_of(mut a, [at("t", 0, -1)]) == .Some(.InvalidInput)
+        assert set_error_of(mut a, [at("t", 0, 5), at("u", 0, 5), at("t", 0, 6)]) == .Some(.InvalidInput)
+        assert a.set_group_offsets("g", [])?.is_empty()
+        assert one.requests()?.is_empty()
+        // An answer without one of the partitions, and some with a partition that nobody asked for.
+        for answer in [
+            offsets_set([("t", 0, 0)]),
+            offsets_set([("t", 0, 0), ("t", 2, 0)]),
+            offsets_set([("t", 0, 0), ("u", 1, 0)]),
+            offsets_set([("t", 0, 0), ("t", 1, 0), ("t", 2, 0)]),
+        ] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(answer)
+            assert set_error_of(mut a, [at("t", 0, 5), at("t", 1, 5)]) == .Some(.Malformed)
+        }
+    }
+}
+
+test "new tries for the offsets of a group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        for code in [COORDINATOR_LOAD_IN_PROGRESS, COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR] {
+            one.answer(coordinators([("g", 1, 0)]))
+            // Kafka finds the wrong topic before it asks the coordinator.
+            one.answer(offsets_set([("x", 0, 3), ("t", 0, code)]))
+            one.answer(coordinators([("g", 2, 0)]))
+            two.answer(offsets_set([("x", 0, 3), ("t", 0, 0)]))
+            let start = std.sys.Clock.now()
+            assert a.set_group_offsets("g", [at("t", 0, 5), at("x", 0, 5)])? == [change("t", 0, 0), change("x", 0, 3)]
+            assert std.sys.Clock.now() - start >= 100_000_000
+            assert one.requests()?.len() == 3 && two.requests()?.len() == 1
+        }
+        // Without time for a new try, the results say why.
+        a.cluster.config.timeout_ms = 90
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(offsets_set([("t", 0, NOT_COORDINATOR)]))
+        assert a.set_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, NOT_COORDINATOR)]
+        assert one.requests()?.len() == 2
+    }
+}
+
+test "a lost answer for the offsets of a group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // Broker 1 gets the request but does not answer. Then the group moves to broker 2.
+        one.answer(coordinators([("g", 1, 0)]))
+        two.answer(coordinators([("g", 2, 0)]))
+        two.answer(offsets_set([("t", 0, 0)]))
+        assert a.set_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, 0)]
+        let first = one.requests()?
+        let second = two.requests()?
+        assert first.len() == 2 && second.len() == 2 && first[1].0 == OFFSET_COMMIT && first[1] == second[1]
+    }
+}
+
+test "the time for the offsets of a group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for sets in [true, false] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            // The question for the coordinator needs 200 ms, and the next answer comes at 550 ms. The first try would
+            // end at 500 ms, but this request has its own time.
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 200_000_000 })
+            one.answer(coordinators([("g", 1, 0)]))
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 550_000_000 })
+            one.answer(if sets { offsets_set([("t", 0, 0)]) } else { all_saved([("t", 0, 5, 0)], 0) })
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            if sets {
+                assert a.set_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, 0)]
+            } else {
+                assert a.group_offsets("g")? == [at("t", 0, 5)]
+            }
+            assert one.requests()?.len() == 2
+        }
+    }
+}
+
+test "the login of the coordinator ends before it gets a question about offsets" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // There is no time for a second try.
+        a.cluster.config.timeout_ms = 110
+        a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 10_000_000
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
+        one.answer(coordinators([("g", 2, 0)]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        // It connects again in the same try, which is not possible here.
+        assert read_error(mut a) == .Some(.HostNotFound)
+        assert one.requests()?.len() == 1 && two.requests()?.is_empty()
+    }
+}
+
+test "a broker that cannot say where the group is" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for is_silent in [true, false] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            two.answer(coordinators([("g", 2, 0)]))
+            two.answer(all_saved([("t", 0, 5, 0)], 0))
+            // If not, its login is over.
+            if !is_silent { a.cluster.peers[0].conn.login_until = 1 }
+            std.sys.Clock.sleep(std.time.millis(1))
+            let start = std.sys.Clock.now()
+            assert a.group_offsets("g")? == [at("t", 0, 5)]
+            // Broker 1 can only use a part of the first try.
+            let used = std.sys.Clock.now() - start
+            assert used <= 250_000_000 && (used > 0) == is_silent
+            assert one.requests()?.len() == (if is_silent { 1 } else { 0 }) && two.requests()?.len() == 2
+        }
+    }
+}
