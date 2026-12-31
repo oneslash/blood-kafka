@@ -14,7 +14,8 @@ priv fn test_access(trusted: kafka.Tls)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
 {
-    // Broker 2 is not the controller.
+    // Broker 2 is not the controller. This client must not learn the address of broker 1, so another one creates the
+    // topic.
     let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
     defer a.close()
     let bob = kafka.Admin.open(kafka.AdminConfig {
@@ -22,7 +23,11 @@ priv fn test_access(trusted: kafka.Tls)
         connection: secure(trusted, .ScramSha512, "bob", "bob-secret"),
     })?
     defer bob.close()
-    check_results(a.create_topics([kafka.NewTopic { name: "access-a", replicas: .Some(2) }])?, [(0, "access-a")])
+    {
+        let b = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+        defer b.close()
+        check_results(b.create_topics([kafka.NewTopic { name: "access-a", replicas: .Some(2) }])?, [(0, "access-a")])
+    }
     assert a.access_rules()?.is_empty()
     topic_code_after(mut bob, 0)?
 
@@ -60,6 +65,29 @@ priv fn test_access(trusted: kafka.Tls)
     assert listed.contains("principal=User:alice, host=*, operation=READ, permissionType=ALLOW")
     assert listed.contains("name=access-, patternType=PREFIXED")
 
+    // "*" is a rule of its own, also in a delete.
+    let everyone = access_rule("User:*", "*", .Read)
+    for r in a.add_access_rules([everyone.clone(), everyone.clone()])? { assert r.error is .None }
+    assert rules_after(mut a, of_topic, 4)?.contains(everyone)
+    assert a.access_rules(kafka.AccessFilter { user: .Some("User:bob") })?.len() == 2
+    for r in a.delete_access_rules([everyone.clone(), everyone.clone()])? { assert r.existed && r.error is .None }
+    let _ = rules_after(mut a, of_topic, 3)?
+
+    // Kafka knows the last one since 4.1.
+    let token = kafka.AccessRule { kind: .User, name: "User:alice", user: "User:bob", operation: .CreateTokens }
+    let two_phase = kafka.AccessRule { kind: .TransactionalId, name: "x", user: "User:bob", operation: .TwoPhaseCommit }
+    let results = a.add_access_rules([token.clone(), two_phase.clone()])?
+    let is_new = results[1].error is .None
+    assert results[0].error is .None && (is_new || results[1].error is .Some(e) && e.code == INVALID_REQUEST)
+    assert rules_after(mut a, kafka.AccessFilter { kind: .Some(.User) }, 1)? == [token.clone()]
+    if is_new {
+        let of_id = kafka.AccessFilter { kind: .Some(.TransactionalId) }
+        assert rules_after(mut a, of_id, 1)? == [two_phase.clone()]
+        assert a.delete_access_rules([two_phase.clone()])?[0].existed
+    }
+    assert a.delete_access_rules([token.clone()])?[0].existed
+    let _ = rules_after(mut a, kafka.AccessFilter {}, 3)?
+
     // bob may not change the rules any more.
     let no_change = kafka.AccessRule {
         kind: .Cluster,
@@ -78,7 +106,9 @@ priv fn test_access(trusted: kafka.Tls)
     let other_host = denied.clone()
     other_host.host = "*"
     let all = access_rule("User:alice", "access-a", .All)
-    for r in a.delete_access_rules([other_host, all])? { assert !r.existed && r.error is .None }
+    let other_type = alice.clone()
+    other_type.name_type = .Prefix
+    for r in a.delete_access_rules([other_host, all, other_type])? { assert !r.existed && r.error is .None }
     assert a.access_rules()?.len() == 4
     let rules = [alice.clone(), prefix.clone(), denied.clone(), no_change.clone()]
     let deleted = a.delete_access_rules(rules)?
@@ -86,7 +116,9 @@ priv fn test_access(trusted: kafka.Tls)
     for i in 0..4u64 { assert deleted[i].existed && deleted[i].error is .None && deleted[i].rule == rules[i] }
     assert rules_after(mut a, kafka.AccessFilter {}, 0)?.is_empty()
     for r in a.delete_access_rules(rules)? { assert !r.existed && r.error is .None }
-    check_results(a.delete_topics(["access-a"])?, [(0, "access-a")])
+    let b = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+    defer b.close()
+    check_results(b.delete_topics(["access-a"])?, [(0, "access-a")])
 }
 
 /// Waits until the broker knows this number of rules.

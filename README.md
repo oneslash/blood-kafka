@@ -469,7 +469,12 @@ let of_topic = admin.access_rules(kafka.AccessFilter { kind: .Some(.Topic), name
 for r in of_topic { std.sys.Stdio.eprintln("${r.access} ${r.operation} for ${r.user} from ${r.host}") }
 
 for r in admin.delete_access_rules(rules)? {
-    if !r.existed { std.sys.Stdio.eprintln("there was no such rule for ${r.rule.name}") }
+    if r.error is .Some(e) {
+        // The user can still have access.
+        std.sys.Stdio.eprintln("${r.rule.name}: ${e.message} (${e.code})")
+    } else if !r.existed {
+        std.sys.Stdio.eprintln("there was no such rule for ${r.rule.name}")
+    }
 }
 ```
 
@@ -477,9 +482,10 @@ for r in admin.delete_access_rules(rules)? {
   transactional ID if it has one.
 - `.Deny` is stronger than `.Allow`. Without a rule, only super users have access, but the brokers can have another
   default.
-- `delete_access_rules` deletes only exactly the same rules. Look at `existed`: if it is false, nothing was deleted, and
-  the user can still have access.
-- The error is `Broker(54)` if the brokers have no authorizer, and `Broker(31)` if you may not see or change the rules.
+- `delete_access_rules` deletes only exactly the same rules. Look at `error` and at `existed`: if there is an error, or
+  if `existed` is false, the user can still have access.
+- The code 54 means that the brokers have no authorizer, and 31 that you may not see or change the rules. `access_rules`
+  fails with `Broker(54)` or `Broker(31)`. The other two functions have the code in the `error` of each result.
 - After an error like `TimedOut` or `Closed`, call it again with the same rules. Kafka never has a rule two times.
 - It can take a moment until all brokers know a change.
 

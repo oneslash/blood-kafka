@@ -1,10 +1,12 @@
-/// Access rules of Kafka (ACLs): who can do what. DescribeAcls, CreateAcls and DeleteAcls, v2 and v3. All brokers that
-/// this client supports have v2. Only v3 has rules for users, but the format is the same.
+/// Access rules of Kafka (ACLs): who can do what. DescribeAcls, CreateAcls and DeleteAcls, v2 and v3. Both have the same
+/// format, but a broker with only v2 (before Kafka 3.3) does not know `ResourceKind.User`.
 namespace kafka
 
 priv const DESCRIBE_ACLS: i16 = 29
 priv const CREATE_ACLS: i16 = 30
 priv const DELETE_ACLS: i16 = 31
+/// An older broker would find no rules for users, and return no error.
+priv const FIRST_USER_VERSION: i16 = 3
 
 /// In a filter: all kinds, all operations, allowed and denied, and names of both types.
 priv const ANY: u8 = 1
@@ -41,6 +43,8 @@ pub enum ResourceKind {
     DelegationToken,
     /// For delegation tokens of other users. The name has its type too, for example "User:alice".
     User,
+    /// A kind of a newer Kafka, with its number.
+    Other(u8),
 }
 
 @derive(Copy, Eq, Show)
@@ -72,7 +76,7 @@ pub enum Operation {
     IdempotentWrite,
     CreateTokens,
     DescribeTokens,
-    /// Older versions of Kafka do not know it, and close the connection.
+    /// Kafka knows this since version 4.1. Older versions refuse it with the error code 42.
     TwoPhaseCommit,
     /// An operation of a newer Kafka, with its number.
     Other(u8),
@@ -106,10 +110,11 @@ pub struct AddedRule {
 @derive(Eq, Show)
 pub struct DeletedRule {
     pub rule: AccessRule,
-    /// If not, there was nothing to delete. Then look for a mistake in the rule, because another one can still allow the
-    /// access.
+    /// If Kafka found the rule. First look at `error`: with an error, this can be false for a rule that still exists.
+    /// Without an error, false means that there was nothing to delete. Then look for a mistake in the rule, because
+    /// another one can still allow the access.
     pub existed: bool,
-    /// `.None` if the rule does not exist any more.
+    /// `.None` if the rule does not exist any more. For example code 31 if you may not change the rules.
     pub error: Option<AdminError>,
 }
 
@@ -122,17 +127,21 @@ pub fn Admin.access_rules(mut a: Admin, filter: AccessFilter = AccessFilter {}) 
     fails { Error }
 {
     let w = std.bytes.Bytes.new()
-    write_access_filter(mut w, filter)
+    write_access_filter(mut w, filter)?
+    let version: i16 = if filter.kind == .Some(.User) { FIRST_USER_VERSION } else { 2 }
     let until = a.until()
     loop {
         try {
             let i = a.open_peer(until)?
-            return decode_access_rules(a.cluster.peers[i].conn.access(DESCRIBE_ACLS, w.view_of())?)?
+            return decode_access_rules(a.cluster.peers[i].conn.access(DESCRIBE_ACLS, version, w.view_of())?)?
         } catch { e => wait_after(e, until)? }
     }
 }
 
-/// Adds access rules. A rule that exists already stays, and has no error. A user without a type, for example "alice"
+/// Adds access rules. The brokers without access rules (code 54) and a missing permission (code 31) are errors of each
+/// result, not of the call. The same is true for `delete_access_rules`.
+///
+/// A rule that exists already stays, and has no error. A user without a type, for example "alice"
 /// and not "User:alice", is `InvalidInput`.
 ///
 /// Returns one result for each rule, in the order of `rules`. If the call fails with an error, for example `TimedOut`
@@ -172,6 +181,7 @@ priv fn Admin.change_access(mut a: Admin, api_key: i16, rules: [AccessRule]) -> 
 {
     let w = std.bytes.Bytes.new()
     write_access_rules(mut w, rules)?
+    let version: i16 = if rules.find_index({ r => r.kind == .User }) is .Some(_) { FIRST_USER_VERSION } else { 2 }
     let until = a.until()
     loop {
         // Kafka did nothing until now, so all errors here are safe for a new try.
@@ -179,14 +189,14 @@ priv fn Admin.change_access(mut a: Admin, api_key: i16, rules: [AccessRule]) -> 
         match found {
             .Ok(i) => {
                 a.cluster.peers[i].conn.until = until
-                return a.cluster.peers[i].conn.access(api_key, w.view_of())?
+                return a.cluster.peers[i].conn.access(api_key, version, w.view_of())?
             }
             .Err(e) => wait_after(e, until)?
         }
     }
 }
 
-priv fn ResourceKind.code(k: ResourceKind) -> u8 {
+priv fn ResourceKind.code(k: ResourceKind) -> u8 fails { Error } {
     match k {
         .Topic => 2,
         .Group => 3,
@@ -194,7 +204,15 @@ priv fn ResourceKind.code(k: ResourceKind) -> u8 {
         .TransactionalId => 5,
         .DelegationToken => 6,
         .User => 7,
+        // 1 would delete the rules for all kinds.
+        .Other(code) => other_code(code, 7)?,
     }
+}
+
+/// The number of a newer Kafka, if it is not one that we know. Kafka has signed numbers.
+priv fn other_code(code: u8, last_known: u8) -> u8 fails { Error } {
+    if code <= last_known || code > 127 { fail .InvalidInput }
+    code
 }
 
 priv fn NameType.code(t: NameType) -> u8 { match t { .Exact => 3, .Prefix => 4 } }
@@ -218,13 +236,13 @@ priv fn Operation.code(o: Operation) -> u8 fails { Error } {
         .DescribeTokens => 14,
         .TwoPhaseCommit => 15,
         // 1 would delete the rules for all operations.
-        .Other(code) => if code <= 15 { fail .InvalidInput } else { code },
+        .Other(code) => other_code(code, 15)?,
     }
 }
 
 priv fn operation(code: u8) -> Operation fails { Error } {
     match code {
-        0 | 1 => fail .Malformed,
+        x if x < 2 || x > 127 => fail .Malformed,
         2 => .All,
         3 => .Read,
         4 => .Write,
@@ -248,7 +266,7 @@ priv fn operation(code: u8) -> Operation fails { Error } {
 priv fn write_access_rules(mut w: std.bytes.Bytes, rules: [AccessRule]) fails { Error } {
     write_len(mut w, rules.len())
     for r in rules {
-        w.push_byte(r.kind.code())
+        w.push_byte(r.kind.code()?)
         write_bytes(mut w, r.name)
         w.push_byte(r.name_type.code())
         write_bytes(mut w, r.user)
@@ -261,8 +279,8 @@ priv fn write_access_rules(mut w: std.bytes.Bytes, rules: [AccessRule]) fails { 
 }
 
 /// The body of DescribeAcls.
-priv fn write_access_filter(mut w: std.bytes.Bytes, filter: AccessFilter) {
-    w.push_byte(match filter.kind { .Some(k) => k.code(), .None => ANY })
+priv fn write_access_filter(mut w: std.bytes.Bytes, filter: AccessFilter) fails { Error } {
+    w.push_byte(match filter.kind { .Some(k) => k.code()?, .None => ANY })
     match filter.name { .Some(name) => write_bytes(mut w, name), .None => write_null(mut w) }
     w.push_byte(if filter.name is .Some(_) { MATCH } else { ANY })
     match filter.user { .Some(user) => write_bytes(mut w, user), .None => write_null(mut w) }
@@ -274,14 +292,16 @@ priv fn write_access_filter(mut w: std.bytes.Bytes, filter: AccessFilter) {
 
 /// The kind, the name and its type.
 priv fn read_access_resource(frame: [u8], mut r: std.bytes.Reader) -> (ResourceKind, str, NameType) fails { Error } {
-    let kind: ResourceKind = match read_u8(mut r)? {
+    let code = read_u8(mut r)?
+    let kind: ResourceKind = match code {
+        x if x < 2 || x > 127 => fail .Malformed,
         2 => .Topic,
         3 => .Group,
         4 => .Cluster,
         5 => .TransactionalId,
         6 => .DelegationToken,
         7 => .User,
-        _ => fail .Malformed,
+        _ => .Other(code),
     }
     let name = read_string(frame, mut r)?
     let name_type: NameType = match read_u8(mut r)? { 3 => .Exact, 4 => .Prefix, _ => fail .Malformed }

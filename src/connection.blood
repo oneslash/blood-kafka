@@ -511,12 +511,12 @@ fn Connection.topic_settings(mut c: Connection, names: [str]) -> Vec<TopicSettin
     decode_topic_settings(names, c.round_trip(move w, 0)?)?
 }
 
-/// Lists or changes access rules. Any broker can do it.
-fn Connection.access(mut c: Connection, api_key: i16, body: [u8]) -> Vec<u8>
+/// Lists or changes access rules. Any broker can do it. `min` is the first version that is enough for `body`.
+fn Connection.access(mut c: Connection, api_key: i16, min: i16, body: [u8]) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let version = common_version(c.apis, api_key, 2, 3)?
+    let version = common_version(c.apis, api_key, min, 3)?
     let w = c.request(api_key, version)
     w.push_bytes(body)
     c.round_trip(move w, 0)?
