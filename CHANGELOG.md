@@ -16,6 +16,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 ### Fixed
 
 - If Kafka gives an error code and then no broker answers until the time limit, the functions of `Admin` return this code. Before, it could fail with `TimedOut`, for example after a change of the settings of a broker that is down. This looked as if Kafka could have made the change.
+- `Admin.delete_groups`: if a group moves and Kafka can have deleted it (`Broker(16)`), a later try that does nothing does not replace this result.
 
 ## [0.4.0] - 2026-12-31
 

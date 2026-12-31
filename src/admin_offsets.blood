@@ -144,9 +144,10 @@ priv fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset]
                     .Delete => a.cluster.peers[i].conn.offset_delete(group, wanted)?,
                 }
                 let results = offset_results(wanted, answers)?
-                // Kafka did nothing this time, but it can have made the change in an earlier try.
+                // An earlier try worked, or Kafka did nothing this time but can have made the change before.
                 for n in 0..answered.len() {
-                    if results[n].error == .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS)) {
+                    let did_nothing = results[n].error == .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS))
+                    if answered[n].error is .None || did_nothing {
                         results[n].error = answered[n].error
                     }
                 }

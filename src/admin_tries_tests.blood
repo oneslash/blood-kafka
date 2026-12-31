@@ -158,6 +158,8 @@ test "Kafka can have changed the offsets, and no answer after it" {
             (0, NOT_COORDINATOR),
         ),
         ([(NOT_COORDINATOR, NOT_COORDINATOR), (0, COORDINATOR_LOAD_IN_PROGRESS)], (0, NOT_COORDINATOR)),
+        // The first one is saved already.
+        ([(0, NOT_COORDINATOR), (NON_EMPTY_GROUP, NOT_COORDINATOR)], (0, NOT_COORDINATOR)),
     ]
     for (answers, want) in cases {
         provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
@@ -244,5 +246,33 @@ test "nobody says where the coordinator is" {
             .None
         } catch { e => .Some(e) }
         assert error == .Some(.HostNotFound)
+    }
+}
+
+test "Kafka can have deleted the group, and a later try does nothing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // The next tries do not come to the delete. 30 also ends the tries.
+        for (code, requests) in [(COORDINATOR_NOT_AVAILABLE, 11u64), (30, 3)] {
+            one.answer(coordinators([("a", 1, 0)]))
+            one.answer(deleted([("a", NOT_COORDINATOR)]))
+            for _ in 0..requests - 2 { one.answer(coordinators([("a", 0, code)])) }
+            assert a.delete_groups(["a"]) == [deletion("a", NOT_COORDINATOR)]
+            assert one.requests()?.len() == requests
+        }
+        // The new coordinator says what it knows: it loads the groups, or it has an answer.
+        for code in [COORDINATOR_LOAD_IN_PROGRESS, GROUP_ID_NOT_FOUND, NON_EMPTY_GROUP] {
+            one.answer(coordinators([("a", 1, 0)]))
+            one.answer(deleted([("a", NOT_COORDINATOR)]))
+            one.answer(coordinators([("a", 1, 0)]))
+            one.answer(deleted([("a", code)]))
+            let is_loading = code == COORDINATOR_LOAD_IN_PROGRESS
+            if is_loading { one.answer(coordinators([("a", 0, 30)])) }
+            assert a.delete_groups(["a"]) == [deletion("a", if is_loading { NOT_COORDINATOR } else { code })]
+            assert one.requests()?.len() == if is_loading { 5 } else { 4 }
+        }
     }
 }

@@ -161,7 +161,7 @@ priv fn Admin.try_delete_groups(mut a: Admin, names: [str], until: u64, mut done
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let end = end_of_try(until)
-    // Kafka did nothing for these groups.
+    // Kafka did nothing for these groups in this try, or it says with 16 that they moved.
     let problems: Vec<(str, Error)> = []
     let addresses: Vec<Address> = []
     let groups: Vec<Vec<str>> = []
@@ -190,6 +190,8 @@ priv fn Admin.try_delete_groups(mut a: Admin, names: [str], until: u64, mut done
             waiting.push((n, i, a.cluster.peers[i].conn.send_delete_groups(groups[n])?))
         } catch { e => for name in groups[n] { problems.push((name.clone(), e)) } }
     }
+    // The groups with an answer to the delete.
+    let asked: Vec<str> = []
     for (n, i, sent) in waiting {
         try {
             let answers = a.cluster.peers[i].conn.receive_delete_groups(sent)?
@@ -200,7 +202,10 @@ priv fn Admin.try_delete_groups(mut a: Admin, names: [str], until: u64, mut done
                 match r.error {
                     // Kafka also uses this code if it needed too much time, and then the group can be gone.
                     .Some(.Broker(COORDINATOR_NOT_AVAILABLE)) => set_error(mut done, r.group, r.error),
-                    .Some(e) => problems.push((r.group.clone(), e)),
+                    .Some(e) => {
+                        asked.push(r.group.clone())
+                        problems.push((r.group.clone(), e))
+                    }
                     .None => set_error(mut done, r.group, .None),
                 }
             }
@@ -209,10 +214,17 @@ priv fn Admin.try_delete_groups(mut a: Admin, names: [str], until: u64, mut done
 
     let next: Vec<str> = []
     for (name, e) in problems {
-        for r in mut done { if r.group == name { r.error = error_after(r.error, e) } }
+        for r in mut done { if r.group == name { r.error = delete_error_after(r.error, e, asked.contains(name)) } }
         if is_moving(e) || !(e is .Broker(_)) && can_help(e) { next.push(name.clone()) }
     }
     next
+}
+
+/// Like `error_after`. But after 16, Kafka can have deleted the group. So only a new answer to the delete replaces it,
+/// and not the one of a broker that still loads its groups.
+priv fn delete_error_after(earlier: Option<Error>, e: Error, is_answer: bool) -> Option<Error> {
+    let says_nothing = !is_answer || e == .Broker(COORDINATOR_LOAD_IN_PROGRESS)
+    if says_nothing && earlier == .Some(.Broker(NOT_COORDINATOR)) { earlier } else { error_after(earlier, e) }
 }
 
 priv fn set_error(mut all: Vec<GroupResult>, group: str, error: Option<Error>) {
