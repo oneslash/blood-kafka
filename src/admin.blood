@@ -152,7 +152,6 @@ pub fn Admin.metadata(mut a: Admin, names: [str]) -> Metadata
     let until = a.until()
     let last: Option<Error> = .None
     loop {
-        a.cluster.check_peers()
         try { return a.cluster.metadata(names, end_of_try(until))? } catch { e => wait_after(mut last, e, until)? }
     }
 }
@@ -238,7 +237,6 @@ fn Admin.open_peer(mut a: Admin, until: u64) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    a.cluster.check_peers()
     let i = a.cluster.any(end_of_try(until))?
     // Not only for the rest of the time to connect.
     a.cluster.peers[i].conn.until = end_of_try(until)

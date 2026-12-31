@@ -723,6 +723,28 @@ test "Kafka closed an idle connection" {
     }
 }
 
+test "the producer does not use a connection that was idle for too long" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        // Without a producer ID, there is no new try after a missing answer.
+        p.acks = .Leader
+        p.first_sequence = .None
+        p.cluster.config.max_idle_ms = 5000
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        one.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(100))]) && one.requests()?.len() == 1
+        std.sim.Env.advance(std.time.millis(5000))
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(produced(TOPIC_ID, [(1, 0, 200)]))
+        assert send(mut p, values(["b"])) == .Ok([(1, [0], .Ok(200))])
+        assert one.requests()?.is_empty() && two.requests()?.len() == 2
+    }
+}
+
 test "a request that was not sent is sent again" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = producer([1, 2])
@@ -867,6 +889,55 @@ test "send: a broker that does not read leaves time for a new try" {
     }
 }
 
+test "a slow request to one broker makes the connection to another one too old" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The producer, delete_groups and delete_records. The names of the brokers have no address here, so there is no
+        // new connection. But it is clear that Kafka did nothing.
+        let p = producer([1, 2])
+        defer p.close()
+        p.acks = .Leader
+        p.first_sequence = .None
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        one.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+        for _ in 0..20 { one.answer(metadata_with(TOPIC_ID, [1, 2])) }
+        p.cluster.peers[1].conn.idle_until = deadline_after(20)
+        provide { SlowNet(p.cluster.peers[0].conn.fd.borrow().raw_fd()) } {
+            assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Ok(100)), (1, [1], .Err(.HostNotFound))])
+        }
+        // Broker 2 never gets a request.
+        assert two.requests()?.is_empty()
+
+        for records in [false, true] {
+            let a = admin()
+            defer a.close()
+            let first = fake_broker(mut a.cluster, 1)?
+            defer first.close()
+            let second = fake_broker(mut a.cluster, 2)?
+            defer second.close()
+            let question = if records { metadata_with(TOPIC_ID, [1, 2]) } else { coordinators([("a", 1, 0), ("b", 2, 0)]) }
+            first.answer(question)
+            first.answer(if records { records_deleted([(0, 5, 0)]) } else { deleted([("a", 0)]) })
+            let again = if records { question } else { coordinators([("b", 2, 0)]) }
+            for _ in 0..20 { first.answer(again) }
+            // The first question takes 50 ms too.
+            a.cluster.peers[1].conn.idle_until = deadline_after(70)
+            provide { SlowNet(a.cluster.peers[0].conn.fd.borrow().raw_fd()) } {
+                if records {
+                    let results = a.delete_records([before(0, .Some(5)), before(1, .Some(5))])?
+                    assert results[0].error is .None && results[1].error is .Some(.HostNotFound | .TimedOut)
+                } else {
+                    let results = a.delete_groups(["a", "b"])
+                    assert results[0].error is .None && results[1].error is .Some(.HostNotFound | .TimedOut)
+                }
+            }
+            assert second.requests()?.is_empty()
+        }
+    }
+}
+
 test "send: without new metadata, the old leader still gets its request" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         silent_brokers()
@@ -962,6 +1033,15 @@ priv layer FrozenNet(frozen: i32): std.sys.Net needs { std.sys.Net, std.sys.Cloc
     ..
 }
 
+/// The socket `slow` needs 50 ms to take data.
+priv layer SlowNet(slow: i32): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if fd.borrow().raw_fd() == slow { std.sys.Clock.sleep(std.time.millis(50)) }
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    ..
+}
+
 /// Each lookup takes 31 seconds.
 priv layer SlowDns: std.sys.Dns needs { std.sys.Dns, std.sys.Clock } {
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
@@ -1003,6 +1083,7 @@ test "new and old topics need metadata" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = producer([1, 2])
         defer p.close()
+        p.cluster.config.max_idle_ms = 600_000
         let one = fake_broker(mut p.cluster, 1)?
         defer one.close()
         p.topics = []

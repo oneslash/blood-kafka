@@ -12,11 +12,13 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 - **Moves of partitions:** `Admin.move_partitions` moves partitions to other brokers and changes the number of copies, and `Admin.running_moves` lists the moves that are not ready. `Admin.elect_leaders` makes the preferred brokers the leaders again. See "Move partitions" in the README.
 - **Open transactions:** `Admin.transactions` lists the transactions, `Admin.describe_transactions` explains them, and `Admin.open_transactions` finds those that are open in a topic. `Admin.hanging_transactions` finds those that never end and block consumers, and `Admin.abort_transaction` ends one. See "Find open transactions" in the README.
 - **Disk use:** `Admin.log_dirs` returns the directories of a broker, how much space its disks have, and the size of each partition. See "Disk use" in the README.
+- `Config.max_idle_ms`: a `Producer`, a `Consumer` and an `Admin` open a new connection if the old one was idle for this time, by default 3 minutes. Before, a broker or a firewall could close an idle connection at the moment of a change. Then the call failed with `Closed` or `TimedOut`, and nobody knew if Kafka made the change. Less than 1000 is `InvalidInput`.
 - `PartitionMetadata.leader_epoch` is larger after each change of the leader of a partition.
 
 ### Fixed
 
 - If Kafka gives an error code and then no broker answers until the time limit, the functions of `Admin` return this code. Before, it could fail with `TimedOut`, for example after a change of the settings of a broker that is down. This looked as if Kafka could have made the change.
+- `Admin.delete_groups`, `Admin.set_group_offsets` and `Admin.delete_group_offsets`: if a group moves, Kafka can have made the change (`Broker(16)`). If Kafka refuses the new try, for example with `Broker(30)`, this does not replace the result any more. It looked as if nothing changed.
 
 ## [0.4.0] - 2026-12-31
 
