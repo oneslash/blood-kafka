@@ -52,6 +52,9 @@ pub fn Admin.group_offsets(mut a: Admin, group: str) -> Vec<GroupOffset>
 /// Returns one result for each partition, in the order of `offsets`. If the call fails with an error, for example
 /// `TimedOut` or `Closed`, Kafka can have saved the offsets, and this function does not send them again. You can call
 /// it again if the group has no consumers since then. If not, you could replace a newer offset.
+///
+/// If the group moves to another broker during the call, there is a new try, although in rare cases the first broker
+/// already saved the offsets.
 pub fn Admin.set_group_offsets(mut a: Admin, group: str, offsets: [GroupOffset]) -> Vec<GroupOffsetResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }

@@ -437,7 +437,8 @@ for r in admin.set_group_offsets("billing", [start])? {
 - The other partitions stay as they are. A group that does not exist is created.
 - After an error like `TimedOut` or `Closed`, Kafka can have saved the offsets. Look at `group_offsets` to see it.
 - By default, Kafka deletes offsets that were saved more than 7 days ago, if no member of the group reads the topic.
-  This can also happen to consumers without `share_partitions` that have nothing new to commit for so long.
+  This can also happen to consumers without `share_partitions` that have nothing new to commit for so long. For a group
+  of Java consumers, the 7 days can also start when the last one stops.
 
 ## Monitoring
 

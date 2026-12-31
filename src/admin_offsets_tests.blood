@@ -222,7 +222,7 @@ test "a lost answer for the offsets of a group" {
             let two = fake_broker(mut a.cluster, 2)?
             defer two.close()
             // Broker 1 gets the request but does not answer, and there is time for a new try.
-            a.cluster.peers[0].conn.timeout_ms = 200
+            if sets { a.cluster.peers[0].conn.timeout_ms = 200 }
             one.answer(coordinators([("g", 1, 0)]))
             two.answer(coordinators([("g", 2, 0)]))
             if sets {
@@ -231,6 +231,7 @@ test "a lost answer for the offsets of a group" {
                 assert set_error_of(mut a, [at("t", 0, 5)]) == .Some(.TimedOut)
                 assert two.requests()?.is_empty()
             } else {
+                // One try to read cannot use all the time.
                 two.answer(all_saved([("t", 0, 5, 0)], 0))
                 assert a.group_offsets("g")? == [at("t", 0, 5)]
                 assert two.requests()?.len() == 2
