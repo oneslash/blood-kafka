@@ -315,13 +315,175 @@ test "the admin client does not send a change without time for it" {
 }
 
 test "a wrong password is a clearer error than a broker that is down" {
-    for (first, second, want) in [
-        (Error.Broker(58), Error.TimedOut, Error.Broker(58)),
-        (Error.TimedOut, Error.Broker(58), Error.Broker(58)),
-        (Error.Broker(58), Error.Broker(33), Error.Broker(33)),
-        (Error.TimedOut, Error.HostNotFound, Error.HostNotFound),
-    ] {
-        assert clearer(first, second) == want
+    for clear in [Error.Broker(58), Error.UnsupportedVersion, Error.UnverifiedBroker, Error.Certificate(.Expired)] {
+        for down in [Error.TimedOut, Error.HostNotFound, Error.Closed, Error.Malformed, Error.TlsAlert(80)] {
+            assert clearer(.Some(clear), down) == clear && clearer(.Some(down), clear) == clear
+        }
+        assert clearer(.None, clear) == clear && clearer(.Some(clear), .Broker(33)) == .Broker(33)
+    }
+    assert clearer(.Some(.TimedOut), .Closed) == .Closed && clearer(.None, .Closed) == .Closed
+}
+
+/// The start of a result in the answers for settings.
+priv fn write_resource(mut w: std.bytes.Bytes, name: str, code: i16, message: str) {
+    write_i16(mut w, code)
+    if message.is_empty() { write_null(mut w) } else { write_bytes(mut w, message) }
+    w.push_byte(2)
+    write_bytes(mut w, name)
+}
+
+/// Two settings for each topic without an error.
+priv fn settings_answer(topics: [(str, i16, str)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00") // tags, throttle
+    write_len(mut w, topics.len())
+    for (name, code, message) in topics {
+        write_resource(mut w, name, code, message)
+        if code == 0 {
+            // The second one is secret, has a default of the brokers, and a text.
+            w.push_bytes(b"\x03\x02a\x021\x00\x01\x00\x02\x02b\x022\x05\x00\x05\x00\x00")
+            w.push_bytes(b"\x02c\x00\x00\x05\x01\x01\x02\x02d\x00")
+        } else {
+            write_len(mut w, 0)
+        }
+        write_no_tags(mut w)
+    }
+    write_no_tags(mut w)
+    w.into_vec()
+}
+
+priv fn settings_of(topic: str) -> TopicSettings {
+    TopicSettings {
+        topic: topic.clone(),
+        settings: [
+            Setting { name: "a", value: .Some("1"), is_own: true },
+            Setting { name: "c", value: .None, is_own: false },
+        ],
+        error: .None,
+    }
+}
+
+priv fn settings_in(names: [str], frame: [u8]) -> Result<Vec<TopicSettings>, Error> {
+    try { .Ok(decode_topic_settings(names, frame)?) } catch { e => .Err(e) }
+}
+
+test "the settings in an answer" {
+    let frame = b"\x00\x00\x00\x07".to_vec()
+    for b in settings_answer([("y", 0, ""), ("x", 3, "no")]) { frame.push(b) }
+    let unknown = TopicSettings { topic: "x", settings: [], error: .Some(TopicError { code: 3, message: "no" }) }
+    assert settings_in(["x", "y"], frame) == .Ok([unknown, settings_of("y")])
+    assert settings_in(["x", "y", "z"], frame) == .Err(.Malformed)
+    for n in 0..frame.len() { assert settings_in(["x", "y"], frame[0..n]) is .Err(_) }
+    frame.push(0)
+    assert settings_in(["x", "y"], frame) == .Err(.Malformed)
+
+    // Resource 4 is a broker.
+    let broker = b"\x00\x00\x00\x07\x00\x00\x00\x00\x00\x02\x00\x00\x00\x04\x021\x01\x00\x00"
+    assert settings_in(["1"], broker) == .Err(.Malformed)
+
+    let t = settings_of("t")
+    assert t.value("a") == .Some("1") && t.value("c") is .None && t.value("b") is .None
+}
+
+test "read the settings of topics" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        // Any broker can answer, and it stays with the same one.
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        assert a.topic_settings([])?.is_empty() && a.change_settings([])?.is_empty()
+
+        for _ in 0..2 {
+            two.answer(settings_answer([("t", 0, "")]))
+            assert a.topic_settings(["t"])? == [settings_of("t")]
+        }
+        let sent = two.requests_with_version()?
+        assert sent.len() == 2 && sent[1] == (DESCRIBE_CONFIGS, 4, b"\x02\x02\x02t\x00\x00\x00\x00\x00".to_vec())
+
+        // Broker 2 closed its connection, so it does not get the request.
+        std.sys.Net.shutdown_write(two.fd)?
+        one.answer(settings_answer([("t", 0, "")]))
+        assert a.topic_settings(["t"])? == [settings_of("t")] && two.requests()?.is_empty()
+
+        // It is safe to ask again. Without an answer, it needs a new connection, which is not possible here.
+        let error: Option<Error> = try {
+            let _ = a.topic_settings(["t"])?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.HostNotFound) && one.requests()?.len() == 2
+    }
+}
+
+test "a clear error of one broker, and another broker is down" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The simulation does not find broker 2.
+        let c = two_brokers()
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let until = deadline_after(1000)
+
+        // TRANSACTIONAL_ID_AUTHORIZATION_FAILED.
+        let refused = coordinator_is(1)
+        refused[refused.len() - 4] = 53
+        one.answer(refused)
+        let coordinator: Option<Error> = try {
+            let _ = c.find_coordinator(.Transaction, "g", until)?
+            .None
+        } catch { e => .Some(e) }
+        assert coordinator == .Some(.Broker(53))
+
+        // The broker does not have the request.
+        c.peers[0].conn.apis = []
+        let id: Option<Error> = try {
+            let _ = c.init_producer_id(until)?
+            .None
+        } catch { e => .Some(e) }
+        assert id == .Some(.UnsupportedVersion)
+
+        // Without any broker.
+        c.nodes = []
+        std.sys.Net.shutdown_write(one.fd)?
+        c.check_peers()
+        let nobody: Option<Error> = try {
+            let _ = c.find_coordinator(.Transaction, "g", until)?
+            .None
+        } catch { e => .Some(e) }
+        assert nobody == .Some(.Broker(COORDINATOR_NOT_AVAILABLE))
+    }
+}
+
+test "the request to change settings" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let topics = [
+            TopicChange { topic: "x", set: [("a", "1"), ("b", "")], reset: ["c"] },
+            TopicChange { topic: "y", reset: ["d"] },
+        ]
+        for mode in [AdminMode.Apply, AdminMode.OnlyCheck] {
+            let w = std.bytes.Bytes.new()
+            w.push_bytes(b"\x00\x00\x00\x00\x00\x03")
+            write_resource(mut w, "y", 40, "wrong value")
+            write_no_tags(mut w)
+            write_resource(mut w, "x", 0, "")
+            w.push_bytes(b"\x00\x00")
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(w.view_of())
+            assert a.change_settings(topics, mode)? == [ok("x"), refused_topic("y", 40, "wrong value")]
+            let sent = one.requests_with_version()?
+            assert sent.len() == 2 && sent[1].0 == INCREMENTAL_ALTER_CONFIGS && sent[1].1 == 1
+            // Unlike the other changes, it has no time for the work of Kafka.
+            let body = b"\x03\x02\x02x\x04\x02a\x00\x021\x00\x02b\x00\x01\x00\x02c\x01\x00\x00\x00\x02\x02y\x02\x02d\x01\x00\x00\x00".to_vec()
+            body.push(if mode == .OnlyCheck { 1 } else { 0 })
+            body.push(0)
+            assert sent[1].2 == body
+        }
     }
 }
 

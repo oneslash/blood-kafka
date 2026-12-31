@@ -652,7 +652,7 @@ test "a result for an old topic ends the transaction" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = transactional()
         defer p.close()
-        let b = p.new_batch(0, PartitionMetadata { partition: 0, error_code: 0, leader: 1 })
+        let b = p.new_batch(0, PartitionLeader { partition: 0, leader: 1 })
         b.topic.id = b"fedcba9876543210"
         b.result = .Ok(100)
         p.end_batch(b)

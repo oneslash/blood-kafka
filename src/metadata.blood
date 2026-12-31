@@ -9,12 +9,27 @@ pub struct Broker {
     pub port: i32,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct PartitionMetadata {
     pub partition: i32,
     pub error_code: i16,
     /// The `node_id` of the leader, or -1 if there is no leader.
     pub leader: i32,
+    /// The `node_id` of each broker that must have a copy. The first one is the preferred leader.
+    pub replicas: Vec<i32> = [],
+    /// The brokers of `replicas` that have all records. If some are missing, a broker is down or slow.
+    pub in_sync: Vec<i32> = [],
+}
+
+/// The part that the producer needs for each record.
+@derive(Copy)
+struct PartitionLeader {
+    partition: i32,
+    leader: i32,
+}
+
+fn PartitionMetadata.place(p: PartitionMetadata) -> PartitionLeader {
+    PartitionLeader { partition: p.partition, leader: p.leader }
 }
 
 pub struct TopicMetadata {
@@ -64,6 +79,12 @@ pub fn Metadata.decode(version: i16, frame: [u8]) -> Metadata fails { Error } {
     Metadata { correlation_id, error_code, brokers: move brokers, controller, topics: move topics }
 }
 
+priv fn read_brokers(mut r: std.bytes.Reader) -> Vec<i32> fails { Error } {
+    let ids: Vec<i32> = []
+    for _ in 0..read_len(mut r)? { ids.push(read_i32(mut r)?) }
+    ids
+}
+
 priv fn read_topic_metadata(frame: [u8], mut r: std.bytes.Reader) -> TopicMetadata fails { Error } {
     let error_code = read_i16(mut r)?
     let name = read_string(frame, mut r)?
@@ -75,12 +96,11 @@ priv fn read_topic_metadata(frame: [u8], mut r: std.bytes.Reader) -> TopicMetada
         let partition = read_i32(mut r)?
         let leader = read_i32(mut r)?
         let _leader_epoch = read_i32(mut r)?
-        // Replicas, in-sync replicas and offline replicas.
-        for _ in 0..3 {
-            for _ in 0..read_len(mut r)? { let _ = read_i32(mut r)? }
-        }
+        let replicas = read_brokers(mut r)?
+        let in_sync = read_brokers(mut r)?
+        let _offline = read_brokers(mut r)?
         skip_tags(mut r)?
-        partitions.push(PartitionMetadata { partition, error_code: partition_error, leader })
+        partitions.push(PartitionMetadata { partition, error_code: partition_error, leader, replicas: move replicas, in_sync: move in_sync })
     }
     let _authorized_operations = read_i32(mut r)?
     skip_tags(mut r)?
