@@ -20,6 +20,7 @@ priv fn test_transactions()
     let r = open_reader(TOPIC)?
     defer r.close()
     commit_and_abort(mut r)?
+    time_after_open_transaction()?
     passed("other consumers get all records of a transaction after commit, and none after abort")
     many_transactions(mut r)?
     passed("300 small transactions, one after the other")
@@ -100,6 +101,31 @@ priv fn commit_and_abort(mut r: kafka.Consumer)
     p.abort()?
     write(mut p, TOPIC, ["x"])?
     p.abort()?
+}
+
+/// The admin client looks for a time. The only record with a later time is after an open transaction.
+priv fn time_after_open_transaction()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let p = open_transactional("time", 60_000)?
+    defer p.close()
+    let other = open_producer()?
+    defer other.close()
+    for (is_open, time) in [(true, now - 5000), (false, now)] {
+        let record = kafka.ProducerRecord.new("time-transactions", .None, .Some("a"), [])
+        record.partition = .Some(0)
+        record.timestamp = .Some(time)
+        let results = if is_open { p.send([record])? } else { other.send([record])? }
+        for r in results { let _ = r.offset? }
+    }
+    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+    defer a.close()
+    for (isolation, want) in [(kafka.Isolation.ReadCommitted, 0i64), (.ReadUncommitted, 1)] {
+        let found = a.find_offsets(["time-transactions"], .Time(now - 1000), isolation)?
+        assert found[0].partition == 0 && found[0].offset == want
+    }
 }
 
 /// The next transaction often starts before Kafka wrote the end of the last one to all partitions.

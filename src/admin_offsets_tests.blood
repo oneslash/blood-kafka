@@ -404,6 +404,7 @@ test "errors when the admin client finds offsets" {
         defer two.close()
         assert find_error(mut a, ["t"], .Fail) == .Some(.InvalidInput)
         assert find_error(mut a, ["t"], .Time(-1)) == .Some(.InvalidInput)
+        assert find_error(mut a, [], .Fail) == .Some(.InvalidInput)
         assert a.find_offsets([], .Latest)?.is_empty() && one.requests()?.is_empty()
         // The topic does not exist.
         one.answer(metadata_without_topic())
@@ -423,6 +424,36 @@ test "errors when the admin client finds offsets" {
             assert find_error(mut a, ["t"], .Latest) == .Some(want)
             assert one.requests()?.len() == 2
         }
+        // A wrong answer to the question for the end.
+        for answer in [
+            found([(0, 0, 80)]),
+            found([(0, 0, 80), (0, 0, 80)]),
+            found([(0, 0, 80), (1, 0, 80), (2, 0, 80)]),
+        ] {
+            one.answer(leaders)
+            one.answer(answer)
+            assert find_error(mut a, ["t"], .Time(5)) == .Some(.Malformed)
+            assert one.requests()?.len() == 2
+        }
+        one.answer(leaders)
+        one.answer(found([(0, 0, 80), (1, 0, -1)]))
+        one.answer(found([(0, 0, 40), (1, 0, -1)]))
+        assert find_error(mut a, ["t"], .Time(5)) == .Some(.Malformed)
+        assert one.requests()?.len() == 3
+        // A lasting error of one topic or partition ends the call, also if another one only needs a moment.
+        let start = std.sys.Clock.now()
+        for codes in [(LEADER_NOT_AVAILABLE, 29i16), (29, LEADER_NOT_AVAILABLE)] {
+            one.answer(metadata_of_two_topics(codes.0, codes.1))
+            assert find_error(mut a, ["t", "u"], .Latest) == .Some(.Broker(29))
+            assert one.requests()?.len() == 1
+        }
+        for answer in [found([(1, 29, -1), (2, NOT_LEADER, -1)]), found([(1, NOT_LEADER, -1), (2, 29, -1)])] {
+            one.answer(metadata_with(TOPIC_ID, [-1, 1, 1]))
+            one.answer(answer)
+            assert find_error(mut a, ["t"], .Latest) == .Some(.Broker(29))
+            assert one.requests()?.len() == 2
+        }
+        assert std.sys.Clock.now() == start
         // The question for the end has an error, or the one for the time.
         for (first, second) in [(29i16, 0i16), (0, 29)] {
             one.answer(metadata_with(TOPIC_ID, [1]))
@@ -454,6 +485,26 @@ test "new tries when the admin client finds offsets" {
             assert std.sys.Clock.now() - start >= 100_000_000
             assert one.requests()?.len() == 4 && two.requests()?.len() == 1
         }
+        // The topic is gone in the next try.
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(found([(0, UNKNOWN_TOPIC_OR_PARTITION, -1)]))
+        one.answer(metadata_without_topic())
+        assert find_error(mut a, ["t"], .Latest) == .Some(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
+        assert one.requests()?.len() == 3
+        // Kafka does not know the end at the moment, and there is no record with this time.
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(found([(0, OFFSET_NOT_AVAILABLE, -1)]))
+        one.answer(found([(0, 0, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(found([(0, 0, 9)]))
+        one.answer(found([(0, 0, -1)]))
+        assert a.find_offsets(["t"], .Time(5))? == [at("t", 0, 9)]
+        assert one.requests()?.len() == 6
+        // One of two topics is not ready.
+        one.answer(metadata_of_two_topics(LEADER_NOT_AVAILABLE))
+        one.answer(metadata_without_topic())
+        assert find_error(mut a, ["t"], .Latest) == .Some(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
+        assert one.requests()?.len() == 2
         // A partition has no leader at the moment.
         one.answer(metadata_with(TOPIC_ID, [-1]))
         one.answer(metadata_with(TOPIC_ID, [1]))
@@ -534,5 +585,24 @@ test "the login of a leader ends before it gets a question about offsets" {
         // It connects again in the same try, which is not possible here.
         assert find_error(mut a, ["t"], .Latest) == .Some(.HostNotFound)
         assert one.requests()?.len() == 1 && two.requests()?.is_empty()
+    }
+}
+
+test "the login of a leader ends while another one answers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        a.cluster.config.timeout_ms = 120
+        a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 10_000_000
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
+        one.answer(found([(0, 0, 1)]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert find_error(mut a, ["t"], .Latest) == .Some(.HostNotFound)
+        assert one.requests()?.len() == 2 && two.requests()?.is_empty()
     }
 }
