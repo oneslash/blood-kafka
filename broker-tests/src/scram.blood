@@ -36,6 +36,9 @@ priv fn test_scram(trusted: kafka.Tls)
     let shown = in_container("${TOOLS}/kafka-configs.sh ${SERVER} --describe --entity-type users --entity-name carol")?
     assert shown.contains("SCRAM-SHA-512=iterations=16384")
 
+    // The tool needs some time, and broker 2 closes connections after 2 seconds. A read can connect again.
+    scram_after(mut a, .Some("carol"), [carol.clone()])?
+
     // A password for the other mechanism does not change the first one.
     let other = kafka.NewScramPassword { user: "carol", password: std.Redacted.new("other"), mechanism: .Sha256 }
     scram_works(a.set_scram_passwords([other])?, ["carol"])
@@ -53,12 +56,12 @@ priv fn test_scram(trusted: kafka.Tls)
     scram_after(mut a, .Some("carol"), [carol_256.clone(), scram_of("carol", .Sha512, 4096)])?
 
     // Delete one that exists and one that does not.
+    let start = std.sys.Clock.now()
     let c = kafka.Connection.connect(HOST, SECURE_PORT, secure(trusted, .ScramSha512, "carol", "second"))?
     defer c.close()
-    let start = std.sys.Clock.now()
     let results = a.delete_scram_passwords([
-        kafka.OldScramPassword { user: special.clone() },
-        kafka.OldScramPassword { user: "carol" },
+        kafka.OldScramPassword { user: special.clone(), mechanism: .Sha512 },
+        kafka.OldScramPassword { user: "carol", mechanism: .Sha512 },
     ])?
     assert results.len() == 2 && results[0].user == special && results[1].user == "carol"
     assert results[0].error is .Some(e) && e.code == NO_SUCH_PASSWORD && !e.message.is_empty()

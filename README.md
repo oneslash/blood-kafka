@@ -23,7 +23,8 @@ without C libraries. It has a producer, a consumer and an admin client.
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
-- **Kafka versions**: CI tests it with Kafka 3.8.1, 4.0.0 and 4.4.0.
+- **Kafka versions**: CI tests it with Kafka 3.8.1, 4.0.0 and 4.4.0, all with KRaft. Clusters with ZooKeeper are not
+  tested.
 
 Not supported: the old group protocol of Kafka 3, TLS 1.2, client certificates, OAuth and Kerberos.
 
@@ -541,11 +542,12 @@ for p in admin.scram_passwords()? { std.sys.Stdio.eprintln("${p.user}: ${p.mecha
   say something else, and a user can have one password for each mechanism.
 - Each user can be there only one time in a call. For both mechanisms, make two calls. Each user has its own result, for
   example with the code 91 if you delete a password that does not exist.
-- After a delete, nobody can log in with the password, but open connections can still work until their next login. The
-  access rules of the user stay, so delete them too.
+- After a delete, nobody can log in with the password, but open connections can still work until their next login. A
+  password for the other mechanism stays, so look at `scram_passwords` to delete all of a user. The access rules stay
+  too.
 - It can take a moment until all brokers know a change.
 - If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
-  it. You can make the same call again.
+  it. You can make the same call again, but a second delete can have the code 91.
 
 ## Access rules
 

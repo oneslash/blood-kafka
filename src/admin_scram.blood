@@ -36,7 +36,8 @@ pub struct NewScramPassword {
     /// Without "User:".
     pub user: str,
     pub password: std.Redacted<str>,
-    /// The brokers must allow this mechanism (`sasl.enabled.mechanisms`).
+    /// A login with it only works if the brokers allow this mechanism (`sasl.enabled.mechanisms`). Kafka does not check
+    /// this here.
     pub mechanism: ScramMechanism = .Sha512,
     /// How often to hash the password, from 4096 to 16384. With more, it is harder to guess the password from the data
     /// of Kafka, but each login takes longer.
@@ -48,7 +49,8 @@ pub struct NewScramPassword {
 pub struct OldScramPassword {
     /// Without "User:".
     pub user: str,
-    pub mechanism: ScramMechanism = .Sha512,
+    /// A password for the other mechanism stays, and the user can still log in with it.
+    pub mechanism: ScramMechanism,
 }
 
 @derive(Eq, Show)
@@ -58,7 +60,8 @@ pub struct ScramResult {
     pub error: Option<AdminError>,
 }
 
-/// Lists the SCRAM passwords of one user or of all users, in no fixed order. For a user without one, the list is empty.
+/// Lists the SCRAM passwords of one user (without "User:") or of all users, in no fixed order. For a user without one,
+/// the list is empty.
 /// Users of other logins, for example PLAIN, are not here.
 ///
 /// It fails with `Broker(31)` if you may not see them.
@@ -131,11 +134,12 @@ pub fn Admin.set_scram_passwords(mut a: Admin, passwords: [NewScramPassword]) ->
     decode_scram_results(users, a.ask_once(ALTER_SCRAM, 0, 0, w.view_of())?)?
 }
 
-/// Deletes SCRAM passwords, so that nobody can log in with them any more. Open connections can still work until their
-/// next login. The access rules and the limits of the user stay.
+/// Deletes SCRAM passwords, so that nobody can log in with them any more. It can take a moment until all brokers know
+/// this. Open connections can still work until their next login. A password of the same user for the other mechanism
+/// stays, and also the access rules and the limits of the user.
 ///
-/// Each user can be in `passwords` only one time, so use two calls for two mechanisms. Else it fails with
-/// `InvalidInput` and changes nothing.
+/// Each user can be in `passwords` only one time, so use two calls for two mechanisms. If something is wrong with one
+/// of them, for example an empty name, it fails with `InvalidInput` and changes nothing.
 ///
 /// Returns one result for each user, in the order of `passwords`, for example with the code 91 if there is no such
 /// password, and 31 if you may not delete it. After the codes 7 (Kafka needed too much time) and -1, Kafka can have

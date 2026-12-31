@@ -126,7 +126,21 @@ test "list the SCRAM passwords" {
         assert one.requests_with_version()? == [(DESCRIBE_SCRAM, 0i16, b"\x02\x04eve\x00\x00".to_vec())]
         one.answer(b"\x00\x00\x00\x00\x00\x00\x1f\x03no\x01\x00".to_vec())
         assert scram_list(mut a, .None) == .Err(.Broker(31))
-        assert one.requests()?.len() == 1
+        // Nobody has a password.
+        one.answer(b"\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00".to_vec())
+        assert scram_list(mut a, .None) == .Ok([])
+        assert one.requests()?.len() == 2
+
+        // A broker without these requests.
+        let old: Vec<ApiRange> = []
+        for api in a.cluster.peers[0].conn.apis {
+            if api.api_key != DESCRIBE_SCRAM && api.api_key != ALTER_SCRAM { old.push(api) }
+        }
+        a.cluster.peers[0].conn.apis = old
+        assert scram_list(mut a, .None) == .Err(.UnsupportedVersion)
+        assert set_scram(mut a, [new_password("bob", "pencil", .Sha256, 4096)]) == .Err(.UnsupportedVersion)
+        assert delete_scram(mut a, [OldScramPassword { user: "bob", mechanism: .Sha256 }]) == .Err(.UnsupportedVersion)
+        assert one.requests()?.is_empty()
     }
 }
 
@@ -176,7 +190,7 @@ test "delete SCRAM passwords" {
         let one = fake_broker(mut a.cluster, 1)?
         defer one.close()
         one.answer(scram_results([("eve", 91), ("bob", 0)]))
-        let bob = OldScramPassword { user: "bob" }
+        let bob = OldScramPassword { user: "bob", mechanism: .Sha512 }
         let eve = OldScramPassword { user: "eve", mechanism: .Sha256 }
         assert a.delete_scram_passwords([bob.clone(), eve])? == [
             ScramResult { user: "bob", error: .None },
@@ -189,8 +203,8 @@ test "delete SCRAM passwords" {
         assert delete_scram(mut a, []) == .Ok([])
         for wrong in [
             OldScramPassword { user: "bob", mechanism: .Sha256 },
-            OldScramPassword { user: "" },
-            OldScramPassword { user: "a\0b" },
+            OldScramPassword { user: "", mechanism: .Sha256 },
+            OldScramPassword { user: "a\0b", mechanism: .Sha256 },
             OldScramPassword { user: "zoe", mechanism: .Other(2) },
         ] { assert delete_scram(mut a, [bob.clone(), wrong.clone()]) == .Err(.InvalidInput) }
         assert one.requests()?.is_empty()
@@ -216,7 +230,7 @@ test "new tries for the SCRAM passwords" {
                 let result = if action == "set" {
                     set_scram(mut a, [new_password("bob", "pencil", .Sha256, 4096)])
                 } else {
-                    delete_scram(mut a, [OldScramPassword { user: "bob" }])
+                    delete_scram(mut a, [OldScramPassword { user: "bob", mechanism: .Sha512 }])
                 }
                 assert result == .Err(.TimedOut)
                 assert two.requests()?.is_empty()
