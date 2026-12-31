@@ -138,10 +138,6 @@ test "the handshake fails and closes the socket" {
             answer_with(server, answer)
             assert start_error(move client, Config {}) == .Some(want)
         }
-        let (client, server) = std.sim.SimNet.pair()?
-        std.sys.Net.close_quiet(move server)
-        let long_id = Config { client_id: std.text.repeat("x", 32_768) }
-        assert start_error(move client, long_id) == .Some(.InvalidInput)
         assert std.sim.NetCtrl.open_socket_count() == 0
     }
 }

@@ -7,7 +7,7 @@ priv fn test_delete_records()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
-    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
+    let a = open_admin("localhost:19093")?
     defer a.close()
     // Each broker is the leader of one partition.
     let topics = [
@@ -17,7 +17,7 @@ priv fn test_delete_records()
     check_results(a.create_topics(topics)?, [(0, "admin-r"), (0, "admin-k")])
     // The next clients can ask any broker, so both must know the topics.
     for host in ["localhost:19092", "localhost:19093"] {
-        let b = kafka.Admin.open(kafka.AdminConfig { hosts: [host.clone()] })?
+        let b = open_admin(host)?
         defer b.close()
         assert leaders_after(mut b, "admin-r", 2)? == [1, 2]
         let _ = leaders_after(mut b, "admin-k", 1)?

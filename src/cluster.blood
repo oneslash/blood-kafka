@@ -35,6 +35,7 @@ linear struct Cluster {
 
 /// Does not connect. `hosts` are for example "localhost:9092".
 fn Cluster.new(hosts: [str], move config: Config) -> Cluster fails { Error } {
+    check_config(config)?
     let all: Vec<Address> = []
     for h in hosts { all.push(parse_host(h)?) }
     Cluster { config: move config, hosts: move all, nodes: [], peers: Vec.new_linear() }
@@ -118,10 +119,7 @@ fn Cluster.controller(mut c: Cluster, until: u64) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    c.check_peers()
     let id = c.metadata([], until, true)?.controller
-    // This can take long. An error after the request would not say if Kafka made the change.
-    c.check_peers()
     c.leader(id, until)?
 }
 
@@ -233,8 +231,6 @@ fn Cluster.ask_all<T>(
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    // This can be long after the last check.
-    c.check_peers()
     let problem: Option<Error> = .None
     let (brokers, failed) = c.leaders(ids, until)
     for (_, e) in failed { problem = .Some(clearer(problem, e)) }
@@ -259,7 +255,8 @@ fn Cluster.ask_all<T>(
 }
 
 /// For questions that each broker can answer. The open connections are first.
-fn Cluster.addresses(c: Cluster) -> Vec<Address> {
+fn Cluster.addresses(mut c: Cluster) -> Vec<Address> needs { std.sys.Poll, std.sys.Clock } {
+    c.check_peers()
     let all: Vec<Address> = []
     for p in c.peers { if p.conn.usable { all.push(p.address.clone()) } }
     for n in c.nodes { if !all.contains(n.address) { all.push(n.address.clone()) } }
@@ -267,8 +264,7 @@ fn Cluster.addresses(c: Cluster) -> Vec<Address> {
     all
 }
 
-/// Kafka closes connections that nobody uses, and it can end a login. After this, `peer` connects
-/// again.
+/// Finds the connections that are not usable any more.
 fn Cluster.check_peers(mut c: Cluster) needs { std.sys.Poll, std.sys.Clock } {
     let count = c.peers.len()
     for i in 0..count { c.peers[i].conn.check() }
@@ -276,6 +272,9 @@ fn Cluster.check_peers(mut c: Cluster) needs { std.sys.Poll, std.sys.Clock } {
 
 /// The index of an open connection to this address. This can change the other indexes. To connect,
 /// and all requests on this connection until the next call, end at `until`.
+///
+/// Kafka closes connections that nobody uses, and it can end a login. After a request on such a connection, nobody
+/// knows if Kafka did the work. So this checks the connection. Call it again if there was a long step since then.
 fn Cluster.peer(mut c: Cluster, a: Address, until: u64) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -283,6 +282,7 @@ fn Cluster.peer(mut c: Cluster, a: Address, until: u64) -> u64
     // The callers try all brokers.
     if std.tasks.scope_cancelled() { fail .Closed }
     if c.peers.find_index({ p => p.address == a }) is .Some(i) {
+        c.peers[i].conn.check()
         if c.peers[i].conn.usable {
             c.peers[i].conn.until = until
             return i
@@ -351,10 +351,12 @@ fn Cluster.leaders(mut c: Cluster, ids: [i32], until: u64) -> (Vec<(i32, u64)>, 
 }
 
 /// The index of the connection to each address, or the problem. Time is left for the requests to the others.
+///
+/// Before a request that must not get lost, call `check` on the connection: the last steps here and the requests to the
+/// other brokers can take long. Then the request fails before it is sent.
 fn Cluster.connect_all(mut c: Cluster, all: [Address], until: u64) -> Vec<Result<u64, Error>>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
-    // First open all connections. After this, the indexes do not change.
     let problems: Vec<Option<Error>> = []
     for n in 0..all.len() {
         try {
@@ -362,12 +364,23 @@ fn Cluster.connect_all(mut c: Cluster, all: [Address], until: u64) -> Vec<Result
             problems.push(.None)
         } catch { e => problems.push(.Some(e)) }
     }
+    // A broker that does not answer needs much time. Then another connection can be too old now.
+    for n in 0..all.len() {
+        if problems[n] is .Some(_) { continue }
+        try { let _ = c.peer(all[n], share(until, all.len() - n + 1))? } catch { e => problems[n] = .Some(e) }
+    }
+    // After this, the indexes do not change.
     let connected: Vec<Result<u64, Error>> = []
     for n in 0..all.len() {
         if problems[n] is .Some(e) {
             connected.push(.Err(e))
+        } else if std.tasks.scope_cancelled() {
+            connected.push(.Err(.Closed))
+        } else if c.peers.find_index({ p => p.address == all[n] }) is .Some(i) {
+            c.peers[i].conn.until = until
+            connected.push(.Ok(i))
         } else {
-            try { connected.push(.Ok(c.peer(all[n], until)?)) } catch { e => connected.push(.Err(e)) }
+            connected.push(.Err(.Closed))
         }
     }
     connected

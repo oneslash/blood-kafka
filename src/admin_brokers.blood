@@ -153,10 +153,8 @@ priv fn Admin.open_broker(mut a: Admin, broker: Option<i32>, until: u64) -> u64
     fails { Error }
 {
     let .Some(id) = broker else { return a.open_peer(until)? }
-    a.cluster.check_peers()
     let _ = a.cluster.metadata([], end_of_try(until), true)?
     // This can take long. The next step has its own time.
-    a.cluster.check_peers()
     let i = a.cluster.leader(id, end_of_try(until))?
     a.cluster.peers[i].conn.until = end_of_try(until)
     i

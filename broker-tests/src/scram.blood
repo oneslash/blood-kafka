@@ -8,9 +8,9 @@ priv fn test_scram(trusted: kafka.Tls)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
     fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
 {
-    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
+    let a = open_admin("localhost:19093")?
     defer a.close()
-    let one = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+    let one = open_admin("localhost:19092")?
     defer one.close()
     let bob = [scram_of("bob", .Sha256, 4096), scram_of("bob", .Sha512, 4096)]
     scram_after(mut a, .None, bob)?

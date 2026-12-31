@@ -1149,12 +1149,11 @@ priv fn Consumer.leave_once(mut c: Consumer, until: u64)
     c.cluster.peers[i].conn.leave_group(c.group.clone() ?? "", c.member)?
 }
 
-/// Same as `coordinator_peer`. Kafka can close the connection between two heartbeats.
+/// Same as `coordinator_peer`, for the group of the member.
 fn Consumer.member_peer(mut c: Consumer, until: u64) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    c.cluster.check_peers()
     let group = c.group.clone() ?? ""
     c.coordinator_peer(group, until)?
 }

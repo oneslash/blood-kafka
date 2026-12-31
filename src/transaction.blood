@@ -287,7 +287,6 @@ priv fn Producer.ask_once(mut p: Producer, question: TransactionRequest, until: 
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    p.cluster.check_peers()
     if p.transaction.coordinator is .None {
         p.transaction.coordinator = .Some(p.cluster.find_coordinator(.Transaction, p.transaction.id, until)?)
     }

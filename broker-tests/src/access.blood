@@ -16,7 +16,7 @@ priv fn test_access(trusted: kafka.Tls)
 {
     // Broker 2 is not the controller. This client must not learn the address of broker 1, so another one creates the
     // topic.
-    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
+    let a = open_admin("localhost:19093")?
     defer a.close()
     let bob = kafka.Admin.open(kafka.AdminConfig {
         hosts: ["localhost:${SECURE_PORT}"],
@@ -24,7 +24,7 @@ priv fn test_access(trusted: kafka.Tls)
     })?
     defer bob.close()
     {
-        let b = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+        let b = open_admin("localhost:19092")?
         defer b.close()
         check_results(b.create_topics([kafka.NewTopic { name: "access-a", replicas: .Some(2) }])?, [(0, "access-a")])
     }
@@ -164,7 +164,7 @@ priv fn test_access(trusted: kafka.Tls)
     for i in 0..4u64 { assert deleted[i].existed && deleted[i].error is .None && deleted[i].rule == rules[i] }
     assert rules_after(mut a, kafka.AccessFilter {}, 0)?.is_empty()
     for r in a.delete_access_rules(rules)? { assert !r.existed && r.error is .None }
-    let b = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+    let b = open_admin("localhost:19092")?
     defer b.close()
     check_results(b.delete_topics(["access-a"])?, [(0, "access-a")])
 }

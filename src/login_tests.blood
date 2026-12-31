@@ -69,6 +69,7 @@ test "the connection is not usable after 90% of the login time" {
             for i in 0..answers.len() { answer_with(server, response(i.to_i32(), answers[i])) }
             let c = open_connection(move client, "localhost", login(.Plain, "pw"))?
             defer c.close()
+            c.idle_until = NO_LIMIT
             std.sim.Env.advance(std.time.millis(usable_ms))
             c.check()
             assert c.usable
@@ -142,6 +143,56 @@ test "SCRAM checks the password in both directions" {
             answers.push(accepted("v=AAAA"))
             let (error, _) = log_in_with(config, answers)?
             assert error == .Some(.UnverifiedBroker)
+        }
+    }
+}
+
+test "a connection is not usable after it was idle for too long" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        // The largest idle time, the lifetime of the login, and the time until the connection is not usable.
+        for (max_idle_ms, lifetime_ms, until) in [
+            (1000u32, 0i64, 1000i64), (std.u32.MAX, 0, 4_294_967_295), (1000, 2000, 1000), (5000, 2000, 1800),
+        ] {
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move server)
+            let answers = [LOGIN_APIS.to_vec(), HANDSHAKE_OK.to_vec(), accepted_for("", lifetime_ms)]
+            for i in 0..answers.len() { answer_with(server, response(i.to_i32(), answers[i])) }
+            let config = login(.Plain, "pw")
+            config.max_idle_ms = max_idle_ms
+            let c = open_connection(move client, "localhost", config)?
+            defer c.close()
+            std.sim.Env.advance(std.time.millis(until - 1))
+            c.check()
+            assert c.usable
+            std.sim.Env.advance(std.time.millis(1))
+            c.check()
+            assert !c.usable
+        }
+    }
+}
+
+priv fn cluster_error(config: Config) -> Option<Error> needs { std.sys.Net, std.sys.Poll } {
+    try {
+        // The host has no address.
+        let _ = Cluster.new(["broker-1:9092"], config.clone())?.close()
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "a wrong config fails before the first connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let cases: Vec<(Config, bool)> = [
+            (Config { max_idle_ms: 0 }, false), (Config { max_idle_ms: 999 }, false),
+            (Config { max_idle_ms: 1000 }, true), (Config { client_id: std.text.repeat("x", 32_768) }, false),
+            (Config { client_id: std.text.repeat("x", 32_767) }, true),
+        ]
+        for (config, is_right) in cases {
+            let error: Option<Error> = try {
+                Connection.connect("broker-1", 9092, config)?.close()
+                .None
+            } catch { e => .Some(e) }
+            assert error == .Some(if is_right { .HostNotFound } else { .InvalidInput })
+            assert cluster_error(config) == (if is_right { .None } else { .Some(.InvalidInput) })
         }
     }
 }

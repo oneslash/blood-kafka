@@ -227,7 +227,6 @@ priv fn Admin.try_find_offsets(mut a: Admin, names: [str], time: i64, isolation:
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    a.cluster.check_peers()
     let m = a.cluster.metadata(names, share(end, 2))?
     let brokers: Vec<(i32, Vec<PartitionOffset>)> = []
     let problem: Option<Error> = .None
@@ -238,8 +237,6 @@ priv fn Admin.try_find_offsets(mut a: Admin, names: [str], time: i64, isolation:
     }
     let all: Vec<GroupOffset> = []
     for n in 0..brokers.len() {
-        // This can be long after the last check.
-        a.cluster.check_peers()
         try {
             // Without a leader, the ID is -1, and no broker has it.
             let i = a.cluster.leader(brokers[n].0, share(end, brokers.len() - n))?
@@ -284,10 +281,7 @@ priv fn Admin.coordinator_peer(mut a: Admin, group: str, until: u64) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    a.cluster.check_peers()
     let address = a.cluster.find_coordinator(.Group, group, end_of_try(until))?
-    // The answer can take long.
-    a.cluster.check_peers()
     let i = a.cluster.peer(address, end_of_try(until))?
     // Not only for the rest of the time to connect.
     a.cluster.peers[i].conn.until = end_of_try(until)

@@ -22,7 +22,10 @@ priv fn fake_broker(mut c: Cluster, broker: i32) -> FakeBroker
         std.sys.Poll.close(mut poll) ?? ()
         fail e
     } }
-    let conn = Connection { fd: client, poll, client_id: "me", timeout_ms: 1000, next_id: 0, usable: true, apis: [], secure: .None }
+    let conn = Connection {
+        fd: client, poll, client_id: "me", timeout_ms: 1000, next_id: 0, usable: true, apis: [], secure: .None,
+        max_idle_ms: c.config.max_idle_ms,
+    }
     std.sys.Poll.register_fd(mut conn.poll, conn.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable)) ?? ()
     for api in [
         PRODUCE, INIT_PRODUCER_ID, FETCH, METADATA, LIST_OFFSETS, FIND_COORDINATOR, OFFSET_FETCH, OFFSET_COMMIT,
@@ -1012,6 +1015,7 @@ test "commit saves all offsets again every hour" {
         c.positions[0].saved = 10
         c.positions[1].saved = 20
         c.save_all_at = std.sys.Clock.now() + 1
+        c.cluster.config.max_idle_ms = std.u32.MAX
         let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
         assert commit_error(mut c) is .None
@@ -1701,5 +1705,122 @@ test "a wrong answer to the question for the end" {
         one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 80)]))
         assert poll_summary(mut c) == .Err(.Malformed)
         assert one.requests()?.len() == 1 && next_offsets(c) == (NO_OFFSET, NO_OFFSET)
+    }
+}
+
+test "the consumer does not use a connection that was idle for too long" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for polls in [false, true] {
+            let c = consumer(.Fail, .Some("g"))
+            defer c.close()
+            c.coordinator = .Some(address_of(1))
+            c.positions[1].leader = 1
+            c.cluster.config.max_idle_ms = 5000
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 0, 0)]))
+            c.positions[0].offset = 11
+            c.positions[1].offset = 21
+            assert commit_error(mut c) is .None && one.requests()?.len() == 2
+            std.sim.Env.advance(std.time.millis(5000))
+            c.positions[0].offset = 12
+            // The names of the brokers have no address here.
+            if polls {
+                assert poll_error(mut c) is .Some(_)
+            } else {
+                assert commit_error(mut c) == .Some(.HostNotFound)
+            }
+            assert one.requests()?.is_empty()
+        }
+    }
+}
+
+/// The lookup of broker 3 takes 50 ms. The one of another broker sets `asked` and waits for `cancelled`.
+priv layer LateDns(asked: std.sync.Atomic<bool>, cancelled: std.sync.Atomic<bool>): std.sys.Dns
+    needs { std.sys.Dns, std.sys.Clock }
+{
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        if host == "broker-3" {
+            std.sys.Clock.sleep(std.time.millis(50))
+        } else {
+            asked.store(true, .SeqCst)
+            wait_for_flag(cancelled)
+        }
+        std.sys.Dns.resolve(host)?
+    }
+}
+
+/// The test must also end if nobody sets the flag.
+priv fn wait_for_flag(flag: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    let end = deadline_after(20_000)
+    while !flag.load(.SeqCst) && std.sys.Clock.now() < end {}
+}
+
+priv fn connect_slowly(mut c: Cluster, asked: std.sync.Atomic<bool>, cancelled: std.sync.Atomic<bool>)
+    -> Vec<Result<u64, Error>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    provide { LateDns(asked, cancelled) } {
+        c.connect_all([address_of(1), address_of(2), address_of(3)], deadline_after(60_000))
+    }
+}
+
+test "a task that is cancelled in connect_all gets no connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = two_brokers()
+        let one = fake_broker(mut c, 1) catch { e => { c.close(); fail e } }
+        defer one.close()
+        let two = fake_broker(mut c, 2) catch { e => { c.close(); fail e } }
+        defer two.close()
+        let asked = std.sync.Atomic.new(false)
+        let cancelled = std.sync.Atomic.new(false)
+        let connected: Vec<Result<u64, Error>> = []
+        provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+            // Broker 3 is slow, so broker 2 needs a new connection. The cancel comes after the check of broker 1.
+            c.peers[1].conn.idle_until = deadline_after(20)
+            scope {
+                let token = std.tasks.scope_token()
+                scope {
+                    let waiting = fork {
+                        wait_for_flag(asked)
+                        token.cancel()
+                        cancelled.store(true, .SeqCst)
+                    }
+                    connected = connect_slowly(mut c, asked, cancelled)
+                    waiting.join_ok()
+                }
+            }
+        }
+        assert connected[0] == .Err(.Closed) && connected[1] is .Err(_) && connected[2] is .Err(_)
+        c.close()
+    }
+}
+
+test "a slow broker makes another connection too old" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        let c = two_brokers()
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let two = fake_broker(mut c, 2)?
+        defer two.close()
+        assert c.addresses()[0] == address_of(1)
+        c.peers[0].conn.idle_until = deadline_after(100)
+        // Broker 3 does not answer. Then the connection of broker 1 is too old, and there is no new one.
+        let connected = c.connect_all([address_of(1), address_of(2), address_of(3)], deadline_after(1000))
+        assert connected == [.Err(.TimedOut), .Ok(0), .Err(.TimedOut)]
+        assert c.peers.len() == 1 && c.peers[0].address == address_of(2)
+
+        // A connection that is too old is not the first choice for the next question.
+        let d = two_brokers()
+        defer d.close()
+        let old = fake_broker(mut d, 1)?
+        defer old.close()
+        let new = fake_broker(mut d, 2)?
+        defer new.close()
+        d.peers[0].conn.idle_until = std.sys.Clock.now()
+        assert d.addresses()[0] == address_of(2)
     }
 }

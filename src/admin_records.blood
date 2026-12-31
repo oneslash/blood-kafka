@@ -84,7 +84,6 @@ priv fn Admin.leaders_of(
 {
     let names: Vec<str> = []
     for i in left { if !names.contains(partitions[i].topic) { names.push(partitions[i].topic.clone()) } }
-    a.cluster.check_peers()
     let problems: Vec<(u64, Error)> = []
     // The leader of each partition.
     let found: Vec<(u64, i32)> = []
@@ -98,8 +97,6 @@ priv fn Admin.leaders_of(
     } catch { e => for i in left { problems.push((i, e)) } }
     let ids: Vec<i32> = []
     for (_, id) in found { if !ids.contains(id) { ids.push(id) } }
-    // The metadata can take long.
-    a.cluster.check_peers()
     // Without a leader, the ID is -1, and no broker has it.
     let (peers, failed) = a.cluster.leaders(ids, end)
     for (id, e) in failed {
@@ -130,8 +127,6 @@ priv fn Admin.delete_from(
 )
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
-    // To connect to the other brokers can take long too.
-    a.cluster.check_peers()
     let waiting: Vec<(u64, Vec<u64>, Sent)> = []
     for (peer, mine) in brokers {
         let asked: Vec<PartitionOffset> = []
@@ -141,6 +136,7 @@ priv fn Admin.delete_from(
             asked.push(PartitionOffset { topic: move topic, partition: p.partition, offset: p.offset ?? -1 })
         }
         a.cluster.peers[peer].conn.until = until
+        a.cluster.peers[peer].conn.check()
         // Without the full request, Kafka does nothing.
         try { waiting.push((peer, mine.clone(), a.cluster.peers[peer].conn.send_delete_records(asked)?)) } catch { e =>
             for i in mine {

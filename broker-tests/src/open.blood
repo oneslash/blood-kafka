@@ -12,7 +12,7 @@ priv fn test_open_transactions()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
-    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+    let a = open_admin("localhost:19092")?
     defer a.close()
     let live = open_transactional("open-live", 60_000)?
     defer live.close()

@@ -78,7 +78,7 @@ priv fn commit_and_abort(mut r: kafka.Consumer)
     for _ in 0..2 { assert r.poll()?.is_empty() }
     {
         // For the admin client, the end is before the open transaction or after it.
-        let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+        let a = open_admin("localhost:19092")?
         defer a.close()
         for (isolation, want) in [(kafka.Isolation.ReadCommitted, 0i64), (.ReadUncommitted, 2)] {
             let sum: i64 = 0
@@ -120,7 +120,7 @@ priv fn time_after_open_transaction()
         let results = if is_open { p.send([record])? } else { other.send([record])? }
         for r in results { let _ = r.offset? }
     }
-    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+    let a = open_admin("localhost:19092")?
     defer a.close()
     for (isolation, want) in [(kafka.Isolation.ReadCommitted, 0i64), (.ReadUncommitted, 1)] {
         let found = a.find_offsets(["time-transactions"], .Time(now - 1000), isolation)?

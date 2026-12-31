@@ -5,6 +5,15 @@ priv const HOST: str = "localhost"
 priv const PORT: u16 = 19092
 priv const TIMESTAMP: i64 = 1_797_752_972_000
 
+/// Broker 2 closes a connection that is idle for 2 seconds. If it does this at the moment of a change, the change has no
+/// known result.
+priv fn open_admin(host: str) -> kafka.Admin
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    kafka.Admin.open(kafka.AdminConfig { hosts: [host.clone()], connection: kafka.Config { max_idle_ms: 1000 } })?
+}
+
 /// In the container.
 priv const TOOLS: str = "/opt/kafka/bin"
 priv const SERVER: str = "--bootstrap-server localhost:9092"
@@ -64,13 +73,13 @@ pub fn broker_tests.main()
     passed("our admin client creates, changes and deletes topics")
     {
         // Broker 1 does not know the settings of broker 2.
-        let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+        let a = open_admin("localhost:19092")?
         defer a.close()
         test_brokers(mut a)?
     }
     passed("our admin client lists the brokers, and reads and changes their settings")
     {
-        let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+        let a = open_admin("localhost:19092")?
         defer a.close()
         test_quotas(mut a)?
     }
