@@ -42,7 +42,7 @@ priv fn without_controller() -> Vec<u8> {
 priv fn ok(topic: str) -> TopicResult { TopicResult { topic: topic.clone(), error: .None } }
 
 priv fn refused_topic(topic: str, code: i16, message: str) -> TopicResult {
-    TopicResult { topic: topic.clone(), error: .Some(TopicError { code, message: message.clone() }) }
+    TopicResult { topic: topic.clone(), error: .Some(AdminError { code, message: message.clone() }) }
 }
 
 priv fn delete(mut a: Admin, names: [str]) -> Result<Vec<TopicResult>, Error>
@@ -322,6 +322,12 @@ test "a wrong password is a clearer error than a broker that is down" {
         assert clearer(.None, clear) == clear && clearer(.Some(clear), .Broker(33)) == .Broker(33)
     }
     assert clearer(.Some(.TimedOut), .Closed) == .Closed && clearer(.None, .Closed) == .Closed
+    // A broker that works, but needs a moment. A new try helps.
+    for moment in [Error.Broker(COORDINATOR_LOAD_IN_PROGRESS), Error.Broker(COORDINATOR_NOT_AVAILABLE)] {
+        for other in [Error.Certificate(.Expired), Error.Broker(58), Error.TimedOut] {
+            assert clearer(.Some(moment), other) == moment
+        }
+    }
 }
 
 /// The start of a result in the answers for settings.
@@ -370,7 +376,7 @@ priv fn settings_in(names: [str], frame: [u8]) -> Result<Vec<TopicSettings>, Err
 test "the settings in an answer" {
     let frame = b"\x00\x00\x00\x07".to_vec()
     for b in settings_answer([("y", 0, ""), ("x", 3, "no")]) { frame.push(b) }
-    let unknown = TopicSettings { topic: "x", settings: [], error: .Some(TopicError { code: 3, message: "no" }) }
+    let unknown = TopicSettings { topic: "x", settings: [], error: .Some(AdminError { code: 3, message: "no" }) }
     assert settings_in(["x", "y"], frame) == .Ok([unknown, settings_of("y")])
     assert settings_in(["x", "y", "z"], frame) == .Err(.Malformed)
     for n in 0..frame.len() { assert settings_in(["x", "y"], frame[0..n]) is .Err(_) }

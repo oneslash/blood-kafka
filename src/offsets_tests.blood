@@ -95,7 +95,7 @@ test "OffsetCommit v10" {
 }
 
 priv fn coordinator(frame: [u8]) -> Result<Address, Error> {
-    try { .Ok(decode_find_coordinator(frame)?) } catch { e => .Err(e) }
+    try { .Ok(only_address(decode_find_coordinators(frame)?)?) } catch { e => .Err(e) }
 }
 
 test "FindCoordinator v4" {
@@ -107,6 +107,9 @@ test "FindCoordinator v4" {
     assert coordinator(not_ready) == .Err(.Broker(15))
 
     let w = std.bytes.Bytes.new()
-    write_find_coordinator(mut w, .Group, "billing")
+    write_find_coordinators(mut w, .Group, ["billing"])
     assert w.view_of() == b"\x00\x02\x08billing\x00"
+    let many = std.bytes.Bytes.new()
+    write_find_coordinators(mut many, .Transaction, ["ab", "c"])
+    assert many.view_of() == b"\x01\x03\x03ab\x02c\x00"
 }

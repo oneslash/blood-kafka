@@ -1,4 +1,4 @@
-/// Creates, changes and deletes topics, and reads their settings.
+/// Creates, changes and deletes topics, and reads their settings. The groups are in `admin_groups`.
 namespace kafka
 
 priv const CREATE_TOPICS: i16 = 19
@@ -70,7 +70,7 @@ pub struct TopicSettings {
     pub topic: str,
     /// Empty if there is an error.
     pub settings: Vec<Setting>,
-    pub error: Option<TopicError>,
+    pub error: Option<AdminError>,
 }
 
 /// The value of the setting with this name. It is also `.None` if there is no such setting.
@@ -87,10 +87,10 @@ pub enum AdminMode {
     OnlyCheck,
 }
 
-/// Why Kafka did not change a topic, or why it does not show its settings.
+/// Why Kafka did not change a topic or a group, or why it does not show it.
 @derive(Eq, Show)
-pub struct TopicError {
-    /// The error code of Kafka, for example 36 if the topic exists, or 3 if it does not exist.
+pub struct AdminError {
+    /// The error code of Kafka, for example 36 if a topic exists, or 3 if it does not exist.
     pub code: i16,
     /// The text of Kafka. It can be empty.
     pub message: str,
@@ -100,18 +100,18 @@ pub struct TopicError {
 pub struct TopicResult {
     pub topic: str,
     /// `.None` if it worked.
-    pub error: Option<TopicError>,
+    pub error: Option<AdminError>,
 }
 
 /// An open admin client. Close it with `close`.
 ///
-/// Each function that changes topics returns one result for each topic, in the order of the call. Some topics can
-/// fail while Kafka changes the others.
+/// Each function that changes topics or groups returns one result for each of them, in the order of the call. Some
+/// can fail while Kafka changes the others.
 ///
 /// If such a function fails with an error, for example `TimedOut` or `Closed`, you cannot know if Kafka did the
 /// work, because it sends the request only one time. If you call it again, a topic of the first call can fail with
-/// "exists" (36), or with "unknown topic" (3) after `delete_topics`. The same is true for a topic that fails with 7
-/// (Kafka needed too much time).
+/// "exists" (36), with "unknown topic" (3) after `delete_topics`, or with "unknown group" (69) after
+/// `delete_groups`. The same is true for a topic that fails with 7 (Kafka needed too much time).
 ///
 /// After a change, it can take a moment until all brokers know it.
 ///
@@ -183,8 +183,8 @@ pub fn Admin.delete_topics(mut a: Admin, names: [str]) -> Vec<TopicResult>
     a.change(DELETE_TOPICS, names, w.view_of(), .None)?
 }
 
-/// Adds partitions to topics. Kafka cannot remove them later. With more partitions, new records with the same key can go to another partition
-/// than the old ones.
+/// Adds partitions to topics. Kafka cannot remove them later. With more partitions, new records with the same key
+/// can go to another partition than the old ones.
 pub fn Admin.add_partitions(mut a: Admin, topics: [MorePartitions], mode: AdminMode = .Apply) -> Vec<TopicResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -227,7 +227,7 @@ pub fn Admin.change_settings(mut a: Admin, topics: [TopicChange], mode: AdminMod
     a.change(INCREMENTAL_ALTER_CONFIGS, names, w.view_of(), .Some(mode))?
 }
 
-priv fn Admin.until(a: Admin) -> u64 needs { std.sys.Clock } {
+fn Admin.until(a: Admin) -> u64 needs { std.sys.Clock } {
     deadline_after(a.cluster.config.timeout_ms.to_u64())
 }
 
@@ -260,7 +260,10 @@ priv fn Admin.change(mut a: Admin, api_key: i16, names: [str], topics: [u8], mod
 priv fn wait_after(e: Error, until: u64) needs { std.sys.Clock } fails { Error } {
     let can_help = match e {
         // There is no controller at the moment, or we do not know its address yet.
-        .Broker(code) => code == LEADER_NOT_AVAILABLE,
+        .Broker(LEADER_NOT_AVAILABLE) => true,
+        // A broker starts, or gets the groups of another one.
+        .Broker(COORDINATOR_LOAD_IN_PROGRESS | COORDINATOR_NOT_AVAILABLE | NOT_COORDINATOR) => true,
+        .Broker(_) => false,
         _ => can_retry(e),
     }
     if !can_help || !can_wait(until) { fail e }
@@ -376,11 +379,11 @@ priv fn read_resource(frame: [u8], mut r: std.bytes.Reader) -> TopicResult fails
     let code = read_i16(mut r)?
     let message = read_nullable_string(frame, mut r)? ?? ""
     if read_u8(mut r)? != TOPIC_RESOURCE { fail .Malformed }
-    TopicResult { topic: read_string(frame, mut r)?, error: topic_error(code, move message) }
+    TopicResult { topic: read_string(frame, mut r)?, error: admin_error(code, move message) }
 }
 
-priv fn topic_error(code: i16, move message: str) -> Option<TopicError> {
-    if code == 0 { .None } else { .Some(TopicError { code, message: move message }) }
+priv fn admin_error(code: i16, move message: str) -> Option<AdminError> {
+    if code == 0 { .None } else { .Some(AdminError { code, message: move message }) }
 }
 
 /// The answer to DescribeConfigs, v4, in the order of `names`.
@@ -447,7 +450,7 @@ priv fn decode_topic_results(api_key: i16, frame: [u8]) -> Vec<TopicResult> fail
             }
         }
         skip_tags(mut r)?
-        results.push(TopicResult { topic: move topic, error: topic_error(code, move message) })
+        results.push(TopicResult { topic: move topic, error: admin_error(code, move message) })
     }
     skip_tags(mut r)?
     if !r.is_empty() { fail .Malformed }

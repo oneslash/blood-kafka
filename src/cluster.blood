@@ -88,9 +88,13 @@ fn end_of_try(until: u64) -> u64 needs { std.sys.Clock } {
 
 /// The error to report after two brokers failed. For example, a wrong password or a wrong certificate says more
 /// than a broker that does not answer, and a new try does not help.
+///
+/// But if a broker works and only needs a moment, a new try does help.
 priv fn clearer(first: Option<Error>, second: Error) -> Error {
-    if first is .Some(e) && is_clear(e) && !is_clear(second) { e } else { second }
+    if first is .Some(e) && (needs_a_moment(e) || is_clear(e) && !is_clear(second)) { e } else { second }
 }
+
+priv fn needs_a_moment(e: Error) -> bool { e is .Broker(COORDINATOR_LOAD_IN_PROGRESS | COORDINATOR_NOT_AVAILABLE) }
 
 /// Not `TlsAlert` or `Malformed`, because a broker that stops could cause them.
 priv fn is_clear(e: Error) -> bool { e is .Broker(_) | .Certificate(_) | .UnsupportedVersion | .UnverifiedBroker }
@@ -150,15 +154,17 @@ fn Cluster.init_producer_id(mut c: Cluster, until: u64) -> Sequence
     let last: Option<Error> = .None
     let all = c.addresses()
     for n in 0..all.len() {
+        let asked = false
         try {
             let i = c.peer(all[n], share(until, all.len() - n))?
+            asked = true
             // The time limit is only for transactions.
             return c.peers[i].conn.init_producer_id("", std.i32.MAX.to_u32(), NO_SEQUENCE)?
         } catch { e => {
             last = .Some(clearer(last, e))
             // Each broker has its own IDs, so another one can have an ID now. For all other error codes,
-            // the other brokers would say the same.
-            if e is .Broker(_) && e != .Broker(COORDINATOR_LOAD_IN_PROGRESS) { break }
+            // the other brokers would say the same. But a wrong login can be a problem of this broker only.
+            if asked && e is .Broker(_) && e != .Broker(COORDINATOR_LOAD_IN_PROGRESS) { break }
         } }
     }
     fail last ?? .InvalidInput // no hosts
@@ -178,6 +184,26 @@ fn Cluster.find_coordinator(mut c: Cluster, of: CoordinatorOf, key: str, until: 
         } catch { e => last = .Some(clearer(last, e)) }
     }
     fail last ?? .Broker(COORDINATOR_NOT_AVAILABLE)
+}
+
+/// The groups of all brokers, sorted by name.
+fn Cluster.groups(mut c: Cluster, until: u64) -> Vec<GroupListing>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let _ = c.metadata([], share(until, 2), true)?
+    let ids: Vec<i32> = []
+    for n in c.nodes { ids.push(n.id) }
+    let all: Vec<GroupListing> = []
+    for n in 0..ids.len() {
+        let i = c.leader(ids[n], share(until, ids.len() - n))?
+        for g in move c.peers[i].conn.list_groups()? { all.push(move g) }
+    }
+    all.sort_by { x, y => x.name.cmp(y.name) }
+    let groups: Vec<GroupListing> = []
+    // A group that just moved can be on two brokers.
+    for g in move all { if groups.is_empty() || groups[groups.len() - 1].name != g.name { groups.push(move g) } }
+    groups
 }
 
 /// For questions that each broker can answer. The open connections are first.
