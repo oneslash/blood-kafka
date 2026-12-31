@@ -116,6 +116,16 @@ priv fn test_access(trusted: kafka.Tls)
         .None
     } catch { e => .Some(e) }
     assert hidden == .Some(.Broker(CLUSTER_NOT_ALLOWED))
+    let no_quotas: Option<kafka.Error> = try {
+        let _ = bob.quotas()?
+        .None
+    } catch { e => .Some(e) }
+    assert no_quotas == .Some(.Broker(CLUSTER_NOT_ALLOWED))
+    let limit = kafka.QuotaChange { target: .User(.Name("bob")), set: [("producer_byte_rate", 1.0)] }
+    for mode in [kafka.AdminMode.OnlyCheck, .Apply] {
+        assert bob.change_quotas([limit.clone()], mode)?[0].error is .Some(e) && e.code == CLUSTER_NOT_ALLOWED
+    }
+    assert a.quotas()?.is_empty()
     let refused = bob.delete_access_rules([alice.clone()])?
     assert refused[0].error is .Some(e) && e.code == CLUSTER_NOT_ALLOWED && !refused[0].existed
 

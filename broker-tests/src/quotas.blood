@@ -1,0 +1,222 @@
+/// Our admin client reads and changes the limits of clients.
+namespace broker_tests
+
+priv const QUOTA_EXCEEDED: i16 = 89
+
+/// There are no limits before, and none at the end.
+priv fn test_quotas(mut a: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let write = "producer_byte_rate"
+    let read = "consumer_byte_rate"
+    let new = "connection_creation_rate"
+    let bob = kafka.QuotaTarget.User(.Name("bob"))
+    let both = kafka.QuotaTarget.UserAndClient(.Name("bob"), .Default)
+    let changes: Vec<kafka.QuotaChange> = [
+        kafka.QuotaChange { target: bob.clone(), set: [(write.clone(), 1024.0), ("request_percentage", 12.5)] },
+        kafka.QuotaChange { target: .User(.Default), set: [(write.clone(), 2048.0)] },
+        kafka.QuotaChange { target: .Client(.Name("app")), set: [(read.clone(), 4096.0)] },
+        kafka.QuotaChange { target: .Client(.Default), set: [(read.clone(), 1_000_000_000.0)] },
+        kafka.QuotaChange { target: both, set: [("controller_mutation_rate", 0.5)] },
+        kafka.QuotaChange { target: .UserAndClient(.Default, .Name("app")), set: [(write.clone(), 8192.0)] },
+        kafka.QuotaChange { target: .Ip(.Name("10.0.0.1")), set: [(new.clone(), 5.0)] },
+        kafka.QuotaChange { target: .Ip(.Default), set: [(new.clone(), 1000.0)] },
+    ]
+    assert a.quotas()?.is_empty()
+    quotas_work(a.change_quotas(changes, .OnlyCheck)?, changes)
+    // After a newer change, Kafka would also have the checked ones.
+    let newer = kafka.QuotaChange { target: .Client(.Name("newer")), set: [(write.clone(), 1.0)] }
+    quotas_work(a.change_quotas([newer.clone()])?, [newer.clone()])
+    let _ = quotas_after(mut a, kafka.QuotaFilter {}, [newer.clone()])?
+
+    quotas_work(a.change_quotas(changes)?, changes)
+    let all = changes.clone()
+    all.push(newer.clone())
+    let _ = quotas_after(mut a, kafka.QuotaFilter {}, all)?
+    // The filter: a name is not the default, and the other parts can be there or not.
+    for (filter, want) in [
+        (kafka.QuotaFilter { user: .Some(.Name("bob")) }, [0u64, 4].to_vec()),
+        (kafka.QuotaFilter { user: .Some(.Default) }, [1, 5]),
+        (kafka.QuotaFilter { client_id: .Some(.Name("app")) }, [2, 5]),
+        (kafka.QuotaFilter { client_id: .Some(.Default) }, [3, 4]),
+        (kafka.QuotaFilter { user: .Some(.Name("bob")), client_id: .Some(.Default) }, [4]),
+        (kafka.QuotaFilter { ip: .Some(.Name("10.0.0.1")) }, [6]),
+        (kafka.QuotaFilter { ip: .Some(.Default) }, [7]),
+        (kafka.QuotaFilter { user: .Some(.Name("eve")) }, []),
+    ] {
+        let some: Vec<kafka.QuotaChange> = []
+        for i in want { some.push(changes[i].clone()) }
+        let _ = quotas_after(mut a, filter, some)?
+    }
+
+    // The tool of Kafka sees our limits, and we see the limits of the tool. It can ask any broker.
+    {
+        let two = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
+        defer two.close()
+        let _ = quotas_after(mut two, kafka.QuotaFilter {}, all)?
+    }
+    let tool = "${TOOLS}/kafka-configs.sh ${SERVER}"
+    let shown = in_container("${tool} --describe --entity-type users --entity-name bob --entity-type clients --entity-default")?
+    assert shown.contains("controller_mutation_rate=0.5")
+    assert in_container("${tool} --describe --entity-type users --entity-default")?.contains("producer_byte_rate=2048.0")
+    let _ = in_container("${tool} --alter --entity-type clients --entity-name java --add-config consumer_byte_rate=77")?
+    let java = kafka.QuotaChange { target: .Client(.Name("java")), set: [(read.clone(), 77.0)] }
+    let _ = quotas_after(mut a, kafka.QuotaFilter { client_id: .Some(.Name("java")) }, [java])?
+
+    // Kafka refuses these, and then it does not make the other change of the target either. The next target works.
+    let count: f64 = 1.0
+    for (target, name, value) in [
+        (bob.clone(), "no_such_rate", 1.0f64),
+        (bob.clone(), write.clone(), 0.5),
+        (bob.clone(), write.clone(), 0.0),
+        (bob.clone(), write.clone(), -1.0),
+        (bob.clone(), new.clone(), 1.0),
+        (kafka.QuotaTarget.Ip(.Name("10.0.0.1")), write.clone(), 1.0),
+        (.Other([("city", .None)]), write.clone(), 1.0),
+        (.Other([("ip", .None), ("user", .None)]), new.clone(), 1.0),
+    ] {
+        let first = if target is .Ip(_) { new } else { read }
+        let wrong = kafka.QuotaChange { target: target.clone(), set: [(first.clone(), 9.0), (name.clone(), value)] }
+        count += 1.0
+        newer.set = [(write.clone(), count)]
+        for mode in [kafka.AdminMode.OnlyCheck, .Apply] {
+            let results = a.change_quotas([wrong.clone(), newer.clone()], mode)?
+            assert results.len() == 2 && results[0].target == target && results[1].error is .None
+            assert results[0].error is .Some(e) && e.code == INVALID_REQUEST && !e.message.is_empty()
+        }
+    }
+
+    // Kafka knows this newer change, so it would also know the refused ones.
+    let _ = quotas_after(mut a, kafka.QuotaFilter { client_id: .Some(.Name("newer")) }, [newer.clone()])?
+    let same = [changes[0].clone(), changes[4].clone()]
+    let _ = quotas_after(mut a, kafka.QuotaFilter { user: .Some(.Name("bob")) }, same)?
+    let _ = quotas_after(mut a, kafka.QuotaFilter { ip: .Some(.Name("10.0.0.1")) }, [changes[6].clone()])?
+
+    // A new value, and one limit less. It is not an error to delete a limit that does not exist.
+    let next = kafka.QuotaChange { target: bob.clone(), set: [(write.clone(), 512.0)], reset: ["request_percentage", read.clone()] }
+    quotas_work(a.change_quotas([next.clone()])?, [next.clone()])
+    let want = kafka.QuotaChange { target: bob.clone(), set: [(write.clone(), 512.0)] }
+    let _ = quotas_after(mut a, kafka.QuotaFilter { user: .Some(.Name("bob")) }, [want, changes[4].clone()])?
+
+    // Delete all of them.
+    let old: Vec<kafka.QuotaChange> = []
+    for q in a.quotas()? {
+        let names: Vec<str> = []
+        for (name, _) in q.limits { names.push(name.clone()) }
+        old.push(kafka.QuotaChange { target: q.target.clone(), reset: names })
+    }
+    assert old.len() == 10
+    quotas_work(a.change_quotas(old)?, old)
+    let _ = quotas_after(mut a, kafka.QuotaFilter {}, [])?
+    kafka_slows_down(mut a)?
+    kafka_refuses_topics(mut a)?
+}
+
+/// Kafka waits after 120 KB of a client with a limit of 10 KB for each second, and not for another client.
+priv fn kafka_slows_down(mut a: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { kafka.Error }
+{
+    check_results(a.create_topics([kafka.NewTopic { name: "quotas", brokers: [[1]] }])?, [(0, "quotas")])
+    let slow = kafka.QuotaChange { target: .Client(.Name("slow")), set: [("producer_byte_rate", 10_000.0)] }
+    quotas_work(a.change_quotas([slow.clone()])?, [slow.clone()])
+    let _ = quotas_after(mut a, kafka.QuotaFilter {}, [slow.clone()])?
+    let value: Vec<u8> = Vec.filled(120_000, 7)
+    for (client, is_slow) in [("fast", false), ("slow", true)] {
+        let p = kafka.Producer.open(kafka.ProducerConfig {
+            hosts: ["localhost:19092"],
+            connection: kafka.Config { client_id: client.clone(), timeout_ms: 60_000 },
+        })?
+        defer p.close()
+        // This one also asks for the new topic and for a producer ID.
+        assert p.send([kafka.ProducerRecord.new("quotas", .None, .Some("first"), [])])?[0].offset is .Ok(_)
+        // The first one can be before the broker uses the limit. The answer comes at once, and the next request waits.
+        let longest = 0u64
+        for _ in 0..4 {
+            let start = std.sys.Clock.now()
+            assert p.send([kafka.ProducerRecord.new("quotas", .None, .Some(value), [])])?[0].offset is .Ok(_)
+            longest = std.num.max(longest, std.sys.Clock.now() - start)
+            if longest > 1_500_000_000 { break }
+        }
+        assert (longest > 1_500_000_000) == is_slow
+    }
+    let none = kafka.QuotaChange { target: slow.target.clone(), reset: ["producer_byte_rate"] }
+    quotas_work(a.change_quotas([none.clone()])?, [none.clone()])
+    let _ = quotas_after(mut a, kafka.QuotaFilter {}, [])?
+    check_results(a.delete_topics(["quotas"])?, [(0, "quotas")])
+}
+
+/// Over the limit for new partitions, Kafka does not create the topic, and the client must wait.
+priv fn kafka_refuses_topics(mut a: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    // One new partition for each second, and 11 at once. After 16, Kafka refuses more for 5 seconds.
+    let slow = kafka.QuotaChange { target: .Client(.Name("slow")), set: [("controller_mutation_rate", 1.0)] }
+    quotas_work(a.change_quotas([slow.clone()])?, [slow.clone()])
+    let _ = quotas_after(mut a, kafka.QuotaFilter {}, [slow.clone()])?
+    let created: Vec<str> = []
+    let refused = false
+    {
+        let b = kafka.Admin.open(kafka.AdminConfig {
+            hosts: ["localhost:19092"],
+            connection: kafka.Config { client_id: "slow", timeout_ms: 60_000 },
+        })?
+        defer b.close()
+        // Both connections are open before the time is measured.
+        for id in [1i32, 2] { let _ = b.broker_settings(.Some(id))? }
+        // The first topics can be before the controller uses the limit.
+        for n in 0..20 {
+            let name = "quotas-${n}"
+            let brokers: Vec<Vec<i32>> = []
+            for _ in 0..16 { brokers.push([1]) }
+            let result = b.create_topics([kafka.NewTopic { name: name.clone(), brokers }])?
+            if result[0].error is .Some(e) {
+                assert e.code == QUOTA_EXCEEDED
+                // Only the connection of the refused request waits, and it can be to each of the two brokers.
+                let start = std.sys.Clock.now()
+                for id in [1i32, 2] { let _ = b.broker_settings(.Some(id))? }
+                assert std.sys.Clock.now() - start > 1_000_000_000
+                assert a.metadata([name])?.topics[0].error_code == UNKNOWN_TOPIC
+                refused = true
+                break
+            }
+            created.push(name)
+        }
+    }
+    assert refused
+    let none = kafka.QuotaChange { target: slow.target.clone(), reset: ["controller_mutation_rate"] }
+    quotas_work(a.change_quotas([none.clone()])?, [none.clone()])
+    let _ = quotas_after(mut a, kafka.QuotaFilter {}, [])?
+    for r in a.delete_topics(created)? { assert r.error is .None }
+}
+
+/// All changes worked, and the results have the order of the changes.
+priv fn quotas_work(results: [kafka.QuotaResult], changes: [kafka.QuotaChange]) {
+    assert results.len() == changes.len()
+    for i in 0..results.len() { assert results[i].target == changes[i].target && results[i].error is .None }
+}
+
+/// Waits until Kafka has exactly the values in `want`.
+priv fn quotas_after(mut a: kafka.Admin, filter: kafka.QuotaFilter, want: [kafka.QuotaChange]) -> Vec<kafka.Quota>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for _ in 0..100 {
+        let quotas = a.quotas(filter)?
+        let same = quotas.len() == want.len()
+        for c in want {
+            let found = false
+            for q in quotas {
+                if q.target != c.target || q.limits.len() != c.set.len() { continue }
+                found = true
+                for (name, value) in c.set { if q.limit(name) != .Some(value) { found = false } }
+            }
+            same = same && found
+        }
+        if same { return quotas }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}

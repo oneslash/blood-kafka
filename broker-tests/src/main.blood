@@ -69,6 +69,12 @@ pub fn broker_tests.main()
         test_brokers(mut a)?
     }
     passed("our admin client lists the brokers, and reads and changes their settings")
+    {
+        let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+        defer a.close()
+        test_quotas(mut a)?
+    }
+    passed("our admin client reads and changes the limits of clients, and Kafka uses them")
     test_groups(can_share)?
     passed("our admin client lists, describes and deletes groups")
     test_delete_records()?

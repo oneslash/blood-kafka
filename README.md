@@ -18,8 +18,8 @@ without C libraries. It has a producer, a consumer and an admin client.
 - **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. Kafka can share the
   partitions between the consumers of a group (Kafka 4.0 or newer), or you choose them.
 - **Admin client**: creates and deletes topics, adds partitions, reads and changes the settings of topics and brokers,
-  deletes old records, and lists, describes and deletes groups. It also changes the offsets of groups, and the access
-  rules (ACLs).
+  deletes old records, and lists, describes and deletes groups. It also changes the offsets of groups, the access
+  rules (ACLs), and the limits for clients (quotas).
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
@@ -479,6 +479,44 @@ if admin.change_broker_settings(change)? is .Some(e) { std.sys.Stdio.eprintln("$
 - For all brokers, only one of them checks the values. If another one cannot use a value, it only writes this to its log.
 - `Broker(31)` means that you may not see the settings. `change_broker_settings` has the 31 in its result. `Broker(5)`
   means that the broker is not there, and each call waits for it until the end of `connection.timeout_ms`.
+- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
+  it. You can make the same call again.
+
+## Limits for clients
+
+Limits (quotas) stop one client from using all of a broker. With an open `kafka.Admin`:
+
+```blood
+let change = kafka.QuotaChange {
+    target: .UserAndClient(.Name("billing"), .Default),
+    set: [("producer_byte_rate", 1_000_000.0)],
+    reset: ["consumer_byte_rate"],
+}
+for r in admin.change_quotas([change])? {
+    if r.error is .Some(e) { std.sys.Stdio.eprintln("${r.target}: ${e.message} (${e.code})") }
+}
+// All limits for this user, with and without a client ID.
+for q in admin.quotas(kafka.QuotaFilter { user: .Some(.Name("billing")) })? {
+    for (name, value) in q.limits { std.sys.Stdio.eprintln("${q.target}: ${name} = ${value}") }
+}
+```
+
+- A limit is for a `User`, a `Client` (the `client_id`), a `UserAndClient` or an `Ip`. All clients that fit share it.
+  With `.Default` instead of a name, it is for everybody without a limit of their own, and each of them has it alone.
+- If more than one limit fits, Kafka uses only one: first those for the user, then those for only the `client_id`. The
+  comment of `QuotaTarget` has the full order.
+- The limits are `producer_byte_rate` and `consumer_byte_rate` (bytes for each second), `request_percentage` (100 is one
+  thread of the broker), `controller_mutation_rate` (partitions for each second that are created or deleted), and, only
+  for an `Ip`, `connection_creation_rate`.
+- Each broker counts for itself, so a client of two brokers can have twice as much. Only `controller_mutation_rate` is
+  for the whole cluster.
+- Each target has its own result. If one of its changes is wrong, Kafka makes none of them, for example with the code 42
+  for a wrong name or value. With `.OnlyCheck` after the changes, Kafka changes nothing and only says if it would work.
+- A client over its limit gets no error: Kafka lets it wait before the next request. If this takes longer than
+  `connection.timeout_ms`, calls fail with `TimedOut`, so do not set very small limits.
+- Two limits are different. Over the `controller_mutation_rate`, the client waits too, but Kafka also does not create or
+  delete the topic or the partitions, and the result has the code 89. Try it again later. Over the
+  `connection_creation_rate`, Kafka closes the new connection after some time.
 - If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
   it. You can make the same call again.
 

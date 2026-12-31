@@ -1,0 +1,282 @@
+/// Limits for clients (quotas): how much they can send and read. DescribeClientQuotas and AlterClientQuotas v1.
+namespace kafka
+
+priv const DESCRIBE_QUOTAS: i16 = 48
+priv const ALTER_QUOTAS: i16 = 49
+
+/// The names of Kafka for the parts of a `QuotaTarget`.
+priv const QUOTA_USER: str = "user"
+priv const QUOTA_CLIENT: str = "client-id"
+priv const QUOTA_IP: str = "ip"
+
+/// Who has a limit. If more than one of them fits a client, Kafka uses only the first of these that has the limit:
+///
+/// 1. `UserAndClient` with the name of the user
+/// 2. `User` with a name
+/// 3. `UserAndClient` with `Default` as the user
+/// 4. `User` with `Default`
+/// 5. `Client`
+///
+/// A `client_id` with a name comes before `Default`.
+@derive(Eq, Show)
+pub enum QuotaTarget {
+    /// All clients of a user together. The name is without "User:".
+    User(QuotaName),
+    /// All clients with this `client_id` together, also of different users.
+    Client(QuotaName),
+    /// All clients of a user with this `client_id` together: first the user, then the `client_id`.
+    UserAndClient(QuotaName, QuotaName),
+    /// All clients of an IP address together. This is only for `connection_creation_rate`.
+    Ip(QuotaName),
+    /// Another one of a newer Kafka: the kind and the name of each part. The name is `.None` for the default.
+    Other(Vec<(str, Option<str>)>),
+}
+
+@derive(Eq, Show)
+pub enum QuotaName {
+    Name(str),
+    /// All that have no limit with their name. Each of them has this limit, not all together.
+    Default,
+}
+
+@derive(Show)
+pub struct Quota {
+    pub target: QuotaTarget,
+    /// The name and the value of each limit. Each broker counts for itself, so a client of two brokers can have twice
+    /// as much, but `controller_mutation_rate` is for the whole cluster. The limits of Kafka are:
+    ///
+    /// - `producer_byte_rate` and `consumer_byte_rate`: bytes for each second. A client over its limit waits.
+    /// - `request_percentage`: the time of the threads of a broker. 100 is one thread. A client over its limit waits.
+    /// - `controller_mutation_rate`: partitions for each second that are created or deleted. Over the limit, Kafka
+    ///   refuses the change with the code 89, and the client waits too.
+    /// - `connection_creation_rate`: new connections for each second. Kafka closes those over the limit.
+    pub limits: Vec<(str, f64)>,
+}
+
+/// The value of the limit with this name.
+pub fn Quota.limit(q: Quota, name: str) -> Option<f64> {
+    for (n, value) in q.limits { if n == name { return .Some(value) } }
+    .None
+}
+
+/// For `Admin.quotas`. Selects the limits that have all these parts. They can have other parts too: with only `user`,
+/// you also get the limits for this user and a `client_id`. Without any part, you get all limits.
+pub struct QuotaFilter {
+    /// Without "User:".
+    pub user: Option<QuotaName> = .None,
+    pub client_id: Option<QuotaName> = .None,
+    /// Not together with the other two.
+    pub ip: Option<QuotaName> = .None,
+}
+
+/// For `Admin.change_quotas`. A limit can be here only one time. The limits that are not here stay as they are.
+pub struct QuotaChange {
+    pub target: QuotaTarget,
+    /// The name and the new value of each limit, for example `("producer_byte_rate", 1_000_000.0)`.
+    pub set: Vec<(str, f64)> = [],
+    /// The names of the limits to delete.
+    pub reset: Vec<str> = [],
+}
+
+@derive(Eq, Show)
+pub struct QuotaResult {
+    pub target: QuotaTarget,
+    /// `.None` if it worked.
+    pub error: Option<AdminError>,
+}
+
+/// Lists the limits of clients, in no fixed order. These are only the limits that somebody set.
+///
+/// It fails with `Broker(31)` if you may not see them.
+pub fn Admin.quotas(mut a: Admin, filter: QuotaFilter = QuotaFilter {}) -> Vec<Quota>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let w = std.bytes.Bytes.new()
+    write_quota_filter(mut w, filter)?
+    let until = a.until()
+    loop {
+        try {
+            let i = a.open_peer(until)?
+            return decode_quotas(a.cluster.peers[i].conn.ask(DESCRIBE_QUOTAS, 1, 1, w.view_of())?)?
+        } catch { e => wait_after(e, until)? }
+    }
+}
+
+/// Changes the limits of clients. Each target can be in `changes` only one time.
+///
+/// Returns one result for each change, in the order of `changes`. For each target, Kafka makes all changes, or none of
+/// them if one is wrong. The code is for example 42 for a wrong name or value, and 31 if you may not change the limits.
+/// After the codes 7 (Kafka needed too much time) and -1, Kafka can have made the change.
+///
+/// If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have made the changes, and this
+/// function does not send them again. You can call it again with the same changes.
+///
+/// It can take a moment until all brokers use the new limits.
+pub fn Admin.change_quotas(mut a: Admin, changes: [QuotaChange], mode: AdminMode = .Apply) -> Vec<QuotaResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if changes.is_empty() { return [] }
+    let w = std.bytes.Bytes.new()
+    write_quota_changes(mut w, changes, mode)?
+    decode_quota_results(changes, a.ask_once(ALTER_QUOTAS, 1, 1, w.view_of())?)?
+}
+
+priv fn quota_name(n: QuotaName) -> Option<str> { match n { .Name(name) => .Some(name.clone()), .Default => .None } }
+
+priv fn target_name(n: Option<str>) -> QuotaName { if n is .Some(name) { .Name(name.clone()) } else { .Default } }
+
+/// The kind and the name of each part, sorted by kind. Kafka has no order.
+priv fn QuotaTarget.parts(t: QuotaTarget) -> Vec<(str, Option<str>)> {
+    let parts: Vec<(str, Option<str>)> = match t {
+        .User(user) => [(QUOTA_USER.clone(), quota_name(user))],
+        .Client(client) => [(QUOTA_CLIENT.clone(), quota_name(client))],
+        .UserAndClient(user, client) => [
+            (QUOTA_CLIENT.clone(), quota_name(client)),
+            (QUOTA_USER.clone(), quota_name(user)),
+        ],
+        .Ip(ip) => [(QUOTA_IP.clone(), quota_name(ip))],
+        .Other(all) => all.clone(),
+    }
+    parts.sort_by { x, y => x.0.cmp(y.0) }
+    parts
+}
+
+/// From the sorted parts.
+priv fn quota_target(move parts: Vec<(str, Option<str>)>) -> QuotaTarget {
+    if parts.len() == 1 && parts[0].0 == QUOTA_USER { return .User(target_name(parts[0].1)) }
+    if parts.len() == 1 && parts[0].0 == QUOTA_CLIENT { return .Client(target_name(parts[0].1)) }
+    if parts.len() == 1 && parts[0].0 == QUOTA_IP { return .Ip(target_name(parts[0].1)) }
+    if parts.len() == 2 && parts[0].0 == QUOTA_CLIENT && parts[1].0 == QUOTA_USER {
+        return .UserAndClient(target_name(parts[1].1), target_name(parts[0].1))
+    }
+    .Other(move parts)
+}
+
+priv fn write_quota_parts(mut w: std.bytes.Bytes, parts: [(str, Option<str>)]) {
+    write_len(mut w, parts.len())
+    for (kind, name) in parts {
+        write_bytes(mut w, kind)
+        match name { .Some(n) => write_bytes(mut w, n), .None => write_null(mut w) }
+        write_no_tags(mut w)
+    }
+}
+
+priv fn read_quota_target(frame: [u8], mut r: std.bytes.Reader) -> QuotaTarget fails { Error } {
+    let parts: Vec<(str, Option<str>)> = []
+    for _ in 0..read_len(mut r)? {
+        let kind = read_string(frame, mut r)?
+        let name = read_nullable_string(frame, mut r)?
+        skip_tags(mut r)?
+        parts.push((move kind, move name))
+    }
+    parts.sort_by { x, y => x.0.cmp(y.0) }
+    quota_target(move parts)
+}
+
+/// Request body of DescribeClientQuotas, v1.
+priv fn write_quota_filter(mut w: std.bytes.Bytes, filter: QuotaFilter) fails { Error } {
+    if filter.ip is .Some(_) && (filter.user is .Some(_) || filter.client_id is .Some(_)) { fail .InvalidInput }
+    let parts: Vec<(str, Option<str>)> = []
+    if filter.user is .Some(n) { parts.push((QUOTA_USER.clone(), quota_name(n))) }
+    if filter.client_id is .Some(n) { parts.push((QUOTA_CLIENT.clone(), quota_name(n))) }
+    if filter.ip is .Some(n) { parts.push((QUOTA_IP.clone(), quota_name(n))) }
+    write_len(mut w, parts.len())
+    for (kind, name) in parts {
+        write_bytes(mut w, kind)
+        // 0 is a name, 1 is the default.
+        w.push_byte(if name is .Some(_) { 0 } else { 1 })
+        match name { .Some(n) => write_bytes(mut w, n), .None => write_null(mut w) }
+        write_no_tags(mut w)
+    }
+    w.push_byte(0) // also limits with more parts
+    write_no_tags(mut w)
+}
+
+/// Request body of AlterClientQuotas, v1.
+priv fn write_quota_changes(mut w: std.bytes.Bytes, changes: [QuotaChange], mode: AdminMode) fails { Error } {
+    write_len(mut w, changes.len())
+    let seen: Vec<Vec<(str, Option<str>)>> = []
+    for c in changes {
+        let parts = c.target.parts()
+        // Kafka would make the first change of two, and return an error for both.
+        if seen.contains(parts) { fail .InvalidInput }
+        // Kafka would use only one of them.
+        for i in 1..parts.len() { if parts[i].0 == parts[i - 1].0 { fail .InvalidInput } }
+        write_quota_parts(mut w, parts)
+        seen.push(move parts)
+        write_len(mut w, c.set.len() + c.reset.len())
+        // Kafka would say that the target is there two times.
+        let names = c.reset.clone()
+        for (name, _) in c.set { names.push(name.clone()) }
+        names.sort_by { x, y => x.cmp(y) }
+        for i in 1..names.len() { if names[i] == names[i - 1] { fail .InvalidInput } }
+        for (name, value) in c.set {
+            // Kafka 3.8.1 and 4.0.0 take a value that is not a number.
+            if !(value.abs() < std.f64.INFINITY) { fail .InvalidInput }
+            write_quota_limit(mut w, name, value, false)
+        }
+        for name in c.reset { write_quota_limit(mut w, name, 0.0, true) }
+        write_no_tags(mut w)
+    }
+    w.push_byte(if mode == .OnlyCheck { 1 } else { 0 })
+    write_no_tags(mut w)
+}
+
+priv fn write_quota_limit(mut w: std.bytes.Bytes, name: str, value: f64, remove: bool) {
+    write_bytes(mut w, name)
+    w.push_u64_be(value.to_bits())
+    w.push_byte(if remove { 1 } else { 0 })
+    write_no_tags(mut w)
+}
+
+/// The answer to DescribeClientQuotas, v1.
+priv fn decode_quotas(frame: [u8]) -> Vec<Quota> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let code = read_i16(mut r)?
+    skip_nullable(mut r)? // message
+    if code != 0 { fail .Broker(code) }
+    let quotas: Vec<Quota> = []
+    for _ in 0..read_compact_len(mut r)? ?? 0 {
+        let target = read_quota_target(frame, mut r)?
+        let limits: Vec<(str, f64)> = []
+        for _ in 0..read_len(mut r)? {
+            let name = read_string(frame, mut r)?
+            let value = std.f64.from_bits(read_i64(mut r)?.to_u64())
+            skip_tags(mut r)?
+            limits.push((move name, value))
+        }
+        skip_tags(mut r)?
+        quotas.push(Quota { target: move target, limits: move limits })
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    quotas
+}
+
+/// The answer to AlterClientQuotas, v1, in the order of `changes`.
+priv fn decode_quota_results(changes: [QuotaChange], frame: [u8]) -> Vec<QuotaResult> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let all: Vec<QuotaResult> = []
+    // All targets are different, so there is exactly one result for each.
+    if read_len(mut r)? != changes.len() { fail .Malformed }
+    for _ in changes {
+        let code = read_i16(mut r)?
+        let message = read_nullable_string(frame, mut r)? ?? ""
+        let target = read_quota_target(frame, mut r)?
+        skip_tags(mut r)?
+        all.push(QuotaResult { target: move target, error: admin_error(code, move message) })
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    let results: Vec<QuotaResult> = []
+    for c in changes {
+        let parts = c.target.parts()
+        let .Some(i) = all.find_index { q => q.target.parts() == parts } else { fail .Malformed }
+        results.push(QuotaResult { target: c.target.clone(), error: all[i].error.clone() })
+    }
+    results
+}

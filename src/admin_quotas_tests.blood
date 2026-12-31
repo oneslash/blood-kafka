@@ -1,0 +1,258 @@
+/// Uses the simulated brokers of `consumer_tests`.
+namespace kafka
+
+priv fn quota_part(kind: str, name: Option<str>) -> (str, Option<str>) { (kind.clone(), name.clone()) }
+
+priv fn named(name: str) -> QuotaName { .Name(name.clone()) }
+
+/// Each kind of target, with the parts in another order than in the request.
+priv fn all_targets() -> Vec<(QuotaTarget, Vec<(str, Option<str>)>)> {
+    [
+        (.User(named("bob")), [quota_part("user", .Some("bob"))]),
+        (.User(.Default), [quota_part("user", .None)]),
+        (.Client(named("app")), [quota_part("client-id", .Some("app"))]),
+        (.UserAndClient(named("bob"), .Default), [quota_part("user", .Some("bob")), quota_part("client-id", .None)]),
+        (.UserAndClient(.Default, named("app")), [quota_part("user", .None), quota_part("client-id", .Some("app"))]),
+        (.Ip(named("10.0.0.1")), [quota_part("ip", .Some("10.0.0.1"))]),
+        (.Other([quota_part("city", .None)]), [quota_part("city", .None)]),
+        (
+            .Other([quota_part("city", .None), quota_part("user", .Some("bob"))]),
+            [quota_part("user", .Some("bob")), quota_part("city", .None)],
+        ),
+        (
+            .Other([quota_part("user", .None), quota_part("zone", .Some("1"))]),
+            [quota_part("zone", .Some("1")), quota_part("user", .None)],
+        ),
+    ]
+}
+
+/// The answer with the targets of `all_targets`, and two limits for each.
+priv fn quotas_answer(targets: [(QuotaTarget, Vec<(str, Option<str>)>)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00")
+    write_len(mut w, targets.len())
+    for (_, parts) in targets {
+        write_quota_parts(mut w, parts)
+        // 1024 and 0.5.
+        w.push_bytes(b"\x03\x02a\x40\x90\x00\x00\x00\x00\x00\x00\x00\x02b\x3f\xe0\x00\x00\x00\x00\x00\x00\x00\x00")
+    }
+    write_no_tags(mut w)
+    w.into_vec()
+}
+
+/// The answer to a change. The error has a text.
+priv fn quota_results(results: [(Vec<(str, Option<str>)>, i16)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00")
+    write_len(mut w, results.len())
+    for (parts, code) in results {
+        write_i16(mut w, code)
+        if code == 0 { write_null(mut w) } else { write_bytes(mut w, "no") }
+        write_quota_parts(mut w, parts)
+        write_no_tags(mut w)
+    }
+    write_no_tags(mut w)
+    w.into_vec()
+}
+
+priv fn decoded_quotas(frame: [u8]) -> Result<Vec<Quota>, Error> {
+    try { .Ok(decode_quotas(frame)?) } catch { e => .Err(e) }
+}
+
+/// The answer of a broker that does not show the limits.
+priv fn quotas_refused(code: i16) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00")
+    write_i16(mut w, code)
+    w.push_bytes(b"\x03no\x00\x00")
+    w.into_vec()
+}
+
+priv fn quotas_error(mut a: Admin, filter: QuotaFilter) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let _ = a.quotas(filter)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn decoded_results(changes: [QuotaChange], frame: [u8]) -> Result<Vec<QuotaResult>, Error> {
+    try { .Ok(decode_quota_results(changes, frame)?) } catch { e => .Err(e) }
+}
+
+priv fn change_quota(mut a: Admin, changes: [QuotaChange]) -> Result<Vec<QuotaResult>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.change_quotas(changes)?) } catch { e => .Err(e) }
+}
+
+priv fn quota_change(target: QuotaTarget, value: f64) -> QuotaChange {
+    QuotaChange { target: target.clone(), set: [("a", value)] }
+}
+
+test "the limits of clients in an answer" {
+    let targets = all_targets()
+    let frame = with_id(quotas_answer(targets))
+    let quotas = decode_quotas(frame)?
+    assert quotas.len() == targets.len()
+    for i in 0..targets.len() {
+        assert quotas[i].target == targets[i].0 && quotas[i].limits.len() == 2
+        assert quotas[i].limit("a") is .Some(a) && a == 1024.0 && quotas[i].limit("b") is .Some(b) && b == 0.5
+        assert quotas[i].limit("c") is .None
+    }
+    for n in 0..frame.len() { assert decoded_quotas(frame[0..n]) is .Err(_) }
+    frame.push(0)
+    assert decoded_quotas(frame) is .Err(.Malformed)
+
+    // An error has a text, and no list.
+    let refused = with_id(b"\x00\x00\x00\x00\x00\x00\x1f\x03no\x00\x00")
+    for n in 0..refused.len() - 2 { assert decoded_quotas(refused[0..n]) is .Err(e) && !(e is .Broker(_)) }
+    assert decoded_quotas(refused) is .Err(.Broker(31))
+    assert decoded_quotas(with_id(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")) is .Ok(none) && none.is_empty()
+}
+
+test "the results of changed limits in an answer" {
+    let changes: Vec<QuotaChange> = []
+    let answers: Vec<(Vec<(str, Option<str>)>, i16)> = []
+    for (target, parts) in all_targets() {
+        changes.push(quota_change(target, 1.0))
+        answers.push((parts.clone(), 0))
+    }
+    // Kafka has no order.
+    answers.reverse()
+    answers[8].1 = 42
+    let frame = with_id(quota_results(answers))
+    let results = decode_quota_results(changes, frame)?
+    assert results.len() == 9
+    for i in 0..9u64 {
+        assert results[i].target == changes[i].target
+        let want: Option<AdminError> = if i == 0 { .Some(AdminError { code: 42, message: "no" }) } else { .None }
+        assert results[i].error == want
+    }
+    for n in 0..frame.len() { assert decoded_results(changes, frame[0..n]) is .Err(_) }
+    // Another number of results, another target, and the same one two times.
+    let bob = quota_change(.User(named("bob")), 1.0)
+    assert decoded_results([bob.clone()], frame) == .Err(.Malformed)
+    let of_bob = [quota_part("user", .Some("bob"))]
+    let of_eve = [quota_part("user", .Some("eve"))]
+    let eve = quota_change(.User(named("eve")), 1.0)
+    assert decoded_results([bob.clone(), eve], with_id(quota_results([(of_bob.to_vec(), 0), (of_bob.to_vec(), 42)]))) == .Err(.Malformed)
+    assert decoded_results([bob.clone()], with_id(quota_results([(of_bob.to_vec(), 0), (of_eve.to_vec(), 42)]))) == .Err(.Malformed)
+    assert decoded_results([bob], with_id(quota_results([(of_eve.to_vec(), 0)]))) == .Err(.Malformed)
+    frame.push(0)
+    assert decoded_results(changes, frame) == .Err(.Malformed)
+}
+
+test "get the limits of clients" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        for (filter, body) in [
+            (QuotaFilter {}, b"\x01\x00\x00".to_vec()),
+            (QuotaFilter { user: .Some(named("bob")) }, b"\x02\x05user\x00\x04bob\x00\x00\x00".to_vec()),
+            (
+                QuotaFilter { user: .Some(.Default), client_id: .Some(named("app")) },
+                b"\x03\x05user\x01\x00\x00\x0aclient-id\x00\x04app\x00\x00\x00".to_vec(),
+            ),
+            (QuotaFilter { ip: .Some(.Default) }, b"\x02\x03ip\x01\x00\x00\x00\x00".to_vec()),
+        ] {
+            one.answer(quotas_answer(all_targets()))
+            assert a.quotas(filter)?.len() == 9
+            let sent = one.requests_with_version()?
+            assert sent.len() == 1 && sent[0] == (DESCRIBE_QUOTAS, 1, body.clone())
+        }
+        for filter in [
+            QuotaFilter { user: .Some(.Default), ip: .Some(.Default) },
+            QuotaFilter { client_id: .Some(.Default), ip: .Some(.Default) },
+        ] { assert quotas_error(mut a, filter) == .Some(.InvalidInput) }
+        assert one.requests()?.is_empty()
+        for code in [31i16, 42] {
+            one.answer(quotas_refused(code))
+            assert quotas_error(mut a, QuotaFilter {}) == .Some(.Broker(code))
+            assert one.requests()?.len() == 1
+        }
+        // Version 0 has other bytes.
+        for api in mut a.cluster.peers[0].conn.apis {
+            if api.api_key == DESCRIBE_QUOTAS || api.api_key == ALTER_QUOTAS { api.max_version = 0 }
+        }
+        assert quotas_error(mut a, QuotaFilter {}) == .Some(.UnsupportedVersion)
+        assert change_quota(mut a, [quota_change(.User(.Default), 1.0)]) == .Err(.UnsupportedVersion)
+        assert one.requests()?.is_empty()
+    }
+}
+
+test "change the limits of clients" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let both = QuotaTarget.UserAndClient(named("bob"), .Default)
+        let changes = [
+            QuotaChange { target: both.clone(), set: [("a", 1024.0)], reset: ["b"] },
+            QuotaChange { target: .Ip(named("::1")), reset: ["c"] },
+        ]
+        for mode in [AdminMode.Apply, .OnlyCheck] {
+            one.answer(quota_results([
+                ([quota_part("ip", .Some("::1"))], 0),
+                ([quota_part("user", .Some("bob")), quota_part("client-id", .None)], 42),
+            ]))
+            assert a.change_quotas(changes, mode)? == [
+                QuotaResult { target: both.clone(), error: .Some(AdminError { code: 42, message: "no" }) },
+                QuotaResult { target: .Ip(named("::1")), error: .None },
+            ]
+            let body = b"\x03\x03\x0aclient-id\x00\x00\x05user\x04bob\x00\x03\x02a\x40\x90\x00\x00\x00\x00\x00\x00\x00\x00\x02b\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00".to_vec()
+            for b in b"\x02\x03ip\x04::1\x00\x02\x02c\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00" { body.push(b) }
+            body.push(if mode == .OnlyCheck { 1 } else { 0 })
+            body.push(0)
+            let sent = one.requests_with_version()?
+            assert sent.len() == 1 && sent[0] == (ALTER_QUOTAS, 1, body)
+        }
+
+        // Kafka gets none of these.
+        assert change_quota(mut a, []) == .Ok([])
+        let bob = QuotaTarget.User(named("bob"))
+        assert change_quota(mut a, [quota_change(bob, 1.0), quota_change(bob, 2.0)]) == .Err(.InvalidInput)
+        let same = QuotaTarget.Other([quota_part("user", .Some("bob"))])
+        assert change_quota(mut a, [quota_change(bob, 1.0), quota_change(same, 2.0)]) == .Err(.InvalidInput)
+        let double = QuotaTarget.Other([quota_part("x", .None), quota_part("y", .None), quota_part("x", .Some("1"))])
+        assert change_quota(mut a, [quota_change(double, 1.0)]) == .Err(.InvalidInput)
+        for twice in [
+            QuotaChange { target: bob.clone(), set: [("a", 1.0), ("b", 1.0), ("a", 2.0)] },
+            QuotaChange { target: bob.clone(), set: [("a", 1.0)], reset: ["a"] },
+            QuotaChange { target: bob.clone(), reset: ["a", "a"] },
+        ] { assert change_quota(mut a, [twice.clone()]) == .Err(.InvalidInput) }
+        for value in [std.f64.INFINITY, -std.f64.INFINITY, std.f64.INFINITY - std.f64.INFINITY] {
+            assert change_quota(mut a, [quota_change(bob, value)]) == .Err(.InvalidInput)
+        }
+        assert one.requests()?.is_empty()
+    }
+}
+
+test "new tries for the limits of clients" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for changes in [false, true] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            // Broker 1 gets the request but does not answer, and there is time for a new try.
+            if changes { a.cluster.peers[0].conn.timeout_ms = 200 }
+            let user = [quota_part("user", .None)]
+            two.answer(if changes { quota_results([(user.to_vec(), 0)]) } else { quotas_answer(all_targets()) })
+            if changes {
+                // Kafka can have made the change, so it is not sent again.
+                assert change_quota(mut a, [quota_change(.User(.Default), 1.0)]) == .Err(.TimedOut)
+                assert two.requests()?.is_empty()
+            } else {
+                assert a.quotas()?.len() == 9
+            }
+            assert one.requests()?.len() == 1
+        }
+    }
+}

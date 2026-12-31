@@ -17,6 +17,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 - **Offsets of groups:** `Admin.group_offsets` returns the saved offsets of a group, and `Admin.set_group_offsets` changes them, for example to read records again. `Admin.delete_group_offsets` deletes the offsets of topics that the group does not read any more. `Admin.find_offsets` returns the first offsets of topics, the last ones, or those at a time. See "List and delete groups" in the README.
 - **Access rules:** `Admin.access_rules` lists the access rules (ACLs) of Kafka, `Admin.add_access_rules` adds some, and `Admin.delete_access_rules` deletes them. See "Access rules" in the README.
 - **Brokers:** `Admin.cluster_info` lists the brokers of the cluster. `Admin.broker_settings` reads the settings of a broker, and `Admin.change_broker_settings` changes them for one broker or for all. See "Brokers and their settings" in the README.
+- **Limits for clients:** `Admin.quotas` lists the limits (quotas) of users, client IDs and IP addresses, and `Admin.change_quotas` changes them. See "Limits for clients" in the README.
 - **Delete old records:** `Admin.delete_records` deletes all records of a partition before an offset. See "Create and delete topics" in the README.
 - **Monitoring:** `Producer.stats`, `SendQueue.stats` and `Consumer.stats` return counters for records, bytes, new tries, problems and connections. See "Monitoring" in the README.
 - `Consumer.seek_to_last_commit` goes back to the last commit, to read the same records again.
