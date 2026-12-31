@@ -72,7 +72,11 @@ pub fn Admin.transactions(mut a: Admin) -> Vec<TransactionListing>
     let until = a.until()
     loop {
         a.cluster.check_peers()
-        try { return a.cluster.transactions([], end_of_try(until))? } catch { e => wait_after(e, until)? }
+        try {
+            let end = end_of_try(until)
+            let brokers = a.cluster.broker_ids(share(end, 2))?
+            return a.cluster.transactions(brokers, [], end)?
+        } catch { e => wait_after(e, until)? }
     }
 }
 
@@ -129,12 +133,14 @@ pub fn Admin.open_transactions(mut a: Admin, topics: [str]) -> Vec<OpenTransacti
 /// `transaction.max.timeout.ms`. If your brokers have a larger value, use this one too.
 ///
 /// **You must be allowed to describe all transactional IDs.** If you may describe only some, this usually fails with
-/// `Broker(53)`. But if a rule hides only single IDs from you, Kafka does not say it, and then a healthy transaction
-/// can be in this list. You also need the permission to describe the topic `__transaction_state`, else it fails with
-/// `Broker(29)`.
+/// `Broker(53)`. But if a rule hides only some IDs from you, for example all with the same prefix, Kafka does not say
+/// it, and then a healthy transaction can be in this list. You also need the permission to describe the topic
+/// `__transaction_state`, else it fails with `Broker(29)`.
 ///
 /// It fails for example with `Broker(15)` or `Broker(16)` if a coordinator is down or moves until the time limit,
-/// because then nobody knows if its transactions are healthy.
+/// because then nobody knows if its transactions are healthy. While a partition of `topics` moves to another leader,
+/// the list can have a transaction that just ended. This is no problem for `Admin.abort_transaction`, because it checks
+/// again.
 pub fn Admin.hanging_transactions(mut a: Admin, topics: [str], min_age_ms: u64 = 900_000) -> Vec<OpenTransaction>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -198,7 +204,7 @@ priv fn Admin.leader_with(mut a: Admin, t: OpenTransaction, end: u64) -> Option<
     fails { Error }
 {
     a.cluster.check_peers()
-    let m = a.cluster.metadata([t.topic.clone()], share(end, 2))?
+    let m = a.cluster.metadata([t.topic.clone()], end)?
     let leader = leader_of(topic_metadata(m, t.topic)?, t.partition)?
     // The metadata can take long.
     a.cluster.check_peers()
@@ -221,7 +227,7 @@ priv fn Admin.try_open_transactions(mut a: Admin, names: [str], end: u64) -> Vec
     fails { Error }
 {
     a.cluster.check_peers()
-    let m = a.cluster.metadata(names, share(end, 2))?
+    let m = a.cluster.metadata(names, end)?
     let brokers: Vec<(i32, Vec<PartitionOffset>)> = []
     for name in names { add_by_leader(mut brokers, topic_metadata(m, name)?, NO_OFFSET) }
     let all: Vec<OpenTransaction> = []
@@ -229,7 +235,7 @@ priv fn Admin.try_open_transactions(mut a: Admin, names: [str], end: u64) -> Vec
         // This can be long after the last check.
         a.cluster.check_peers()
         // Without a leader, the ID is -1, and no broker has it.
-        let i = a.cluster.leader(brokers[n].0, share(end, brokers.len() - n))?
+        let i = a.cluster.leader(brokers[n].0, end)?
         for t in move a.cluster.peers[i].conn.open_transactions(brokers[n].1)? { all.push(move t) }
     }
     all.sort_by { x, y =>
@@ -245,32 +251,34 @@ priv fn Admin.try_open_transactions(mut a: Admin, names: [str], end: u64) -> Vec
 }
 
 /// The last records of the transactions must not be newer than `newest`.
-priv fn Admin.try_hanging_transactions(mut a: Admin, names: [str], newest: i64, end: u64) -> Vec<OpenTransaction>
+fn Admin.try_hanging_transactions(mut a: Admin, names: [str], newest: i64, end: u64) -> Vec<OpenTransaction>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let old = a.try_open_transactions(names, share(end, 3))?
+    // All steps are needed, so each one can use all the time of this try.
+    let old = a.try_open_transactions(names, end)?
     old.retain { t => t.last_timestamp <= newest }
     if old.is_empty() { return [] }
 
-    // While a coordinator moves, its transactions are on no broker for a moment, and Kafka does not say it. So all
-    // coordinators must be there before and after the questions, and at the same brokers.
     a.cluster.check_peers()
-    let m = a.cluster.metadata([STATE_TOPIC], share(end, 3))?
+    let m = a.cluster.metadata([STATE_TOPIC], end)?
     let tests = test_ids(topic_metadata(m, STATE_TOPIC)?.partitions.len())
-    let before = a.check_coordinators(tests, share(end, 3))?
+    if tests.is_empty() { fail .Malformed }
+    let brokers: Vec<i32> = []
+    for n in a.cluster.nodes { brokers.push(n.id) }
+    a.cluster.check_same_brokers(brokers, end)?
+
+    // While a coordinator moves, its transactions can be on no broker for a moment, and Kafka does not say it. A broker
+    // that did not hear of the move still has the old state. So for each part of the state there must be exactly one
+    // broker, and the same one before and after the list.
+    let (before, _) = a.cluster.describe_everywhere(brokers, tests, [], end)?
     let producers: Vec<i64> = []
     for t in old { if !producers.contains(t.producer_id) { producers.push(t.producer_id) } }
-    a.cluster.check_peers()
     let ids: Vec<str> = []
-    for t in a.cluster.transactions(producers, share(end, 3))? { ids.push(t.id.clone()) }
-    if !ids.is_empty() {
-        for d in a.try_describe_transactions(ids, share(end, 3))? {
-            if d.error is .Some(e) && e.code != TRANSACTIONAL_ID_NOT_FOUND { fail .Broker(e.code) }
-            old.retain { t => !is_part_of(t, d) }
-        }
-    }
-    if a.check_coordinators(tests, share(end, 2))? != before { fail .Broker(NOT_COORDINATOR) }
+    for t in a.cluster.transactions(brokers, producers, end)? { ids.push(t.id.clone()) }
+    let (after, known) = a.cluster.describe_everywhere(brokers, tests, ids, end)?
+    if before != after { fail .Broker(NOT_COORDINATOR) }
+    old.retain { t => known.find_index({ d => is_part_of(t, d) }) is .None }
     if old.is_empty() { return [] }
 
     // A healthy transaction could end since the first question.
@@ -279,45 +287,81 @@ priv fn Admin.try_hanging_transactions(mut a: Admin, names: [str], newest: i64, 
     old
 }
 
-/// The coordinator of each of these IDs. Fails if one of them does not have the state of its transactions. Nobody uses
-/// the IDs, so a good coordinator says that it does not know them.
-priv fn Admin.check_coordinators(mut a: Admin, ids: [str], end: u64) -> Vec<Address>
+/// Fails if one of the brokers knows other brokers. Then it did not hear of a change yet, and we could miss a broker.
+fn Cluster.check_same_brokers(mut c: Cluster, brokers: Vec<i32>, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let (brokers, refused) = a.coordinators_of(.Transaction, ids, share(end, 2))?
-    for (_, error) in refused { if error is .Some(e) { fail .Broker(e.code) } }
-    for d in a.describe_at(brokers, end)? {
-        if d.error is .Some(e) && e.code != TRANSACTIONAL_ID_NOT_FOUND { fail .Broker(e.code) }
+    // Not what we may do with the cluster.
+    let answers = c.ask_all(brokers, DESCRIBE_CLUSTER, 0, b"\x00\x00", { f =>
+        try { .Ok(decode_cluster_info(0, f)?.brokers) } catch { e => .Err(e) }
+    }, until)?
+    for (_, known) in answers {
+        if known.len() != brokers.len() || known.find_index({ b => !brokers.contains(b.node_id) }) is .Some(_) {
+            fail .Broker(COORDINATOR_NOT_AVAILABLE)
+        }
     }
-    let all: Vec<Address> = []
-    for id in ids { for (address, mine) in brokers { if mine.contains(id) { all.push(address.clone()) } } }
-    all
 }
 
-/// One transactional ID for each partition of the topic with the state.
+/// Asks each of these brokers about all these IDs. Returns the broker with the state of each test ID, and the
+/// transactions of all IDs that the brokers know. Fails if the state of a test ID is on no broker or on two.
+fn Cluster.describe_everywhere(mut c: Cluster, brokers: [i32], tests: [str], ids: [str], until: u64)
+    -> (Vec<i32>, Vec<TransactionDescription>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let asked = tests.to_vec()
+    for id in ids { if !asked.contains(id) { asked.push(id.clone()) } }
+    let w = std.bytes.Bytes.new()
+    write_describe_transactions(mut w, asked)
+    let answers = c.ask_all(brokers, DESCRIBE_TRANSACTIONS, 0, w.view_of(), { f =>
+        try { .Ok(decode_describe_transactions(f)?) } catch { e => .Err(e) }
+    }, until)?
+    let owners: Vec<(str, i32)> = []
+    let known: Vec<TransactionDescription> = []
+    for (broker, found) in move answers {
+        let answered: Vec<str> = []
+        for d in found { answered.push(d.id.clone()) }
+        check_names(asked, answered)?
+        for d in move found {
+            if d.error is .Some(e) {
+                // The state of this ID is on another broker.
+                if e.code == NOT_COORDINATOR { continue }
+                // Only a broker that has the complete state says that it does not know an ID.
+                if e.code != TRANSACTIONAL_ID_NOT_FOUND { fail .Broker(e.code) }
+            }
+            owners.push((d.id.clone(), broker))
+            if d.error is .None { known.push(move d) }
+        }
+    }
+    let all: Vec<i32> = []
+    for id in tests {
+        let before = all.len()
+        for (owned, broker) in owners { if owned == id { all.push(broker) } }
+        if all.len() != before + 1 { fail .Broker(NOT_COORDINATOR) }
+    }
+    (move all, move known)
+}
+
+/// The hash of a Java string multiplies by 31. With this number of characters, one after the other in ASCII, the next
+/// ID has the next hash, and so the next partition.
+priv const DIGITS: str = "0123456789:;<=>?@ABCDEFGHIJKLMN"
+
+/// One transactional ID for each partition of the topic with the state. Nobody uses these IDs.
 priv fn test_ids(partitions: u64) -> Vec<str> {
     let ids: Vec<str> = []
-    let used: Vec<u64> = []
-    let n = 0u64
-    while ids.len() < partitions {
-        let id = "blood-kafka-test-${n}"
-        let partition = state_partition(id, partitions)
-        if !used.contains(partition) {
-            used.push(partition)
-            ids.push(move id)
+    for n in 0..partitions {
+        let id = ""
+        let rest = n
+        // Enough for 923521 partitions.
+        for _ in 0..4 {
+            let digit = rest % 31
+            id = "${DIGITS[digit..digit + 1]}${id}"
+            rest /= 31
         }
-        n += 1
+        ids.push("blood-kafka-test-${id}")
     }
     ids
-}
-
-/// The partition with the state of this ID. Kafka uses the hash of a Java string, which is the same for ASCII.
-priv fn state_partition(id: [u8], partitions: u64) -> u64 {
-    let hash = 0u64
-    for b in id { hash = (hash * 31 + b.to_u64()) % 0x1_0000_0000 }
-    let positive = if hash == 0x8000_0000 { 0 } else if hash > 0x8000_0000 { 0x1_0000_0000 - hash } else { hash }
-    positive % partitions
 }
 
 /// The coordinator knows that this producer has a transaction in this partition.
@@ -337,24 +381,12 @@ priv fn Admin.try_describe_transactions(mut a: Admin, ids: [str], end: u64) -> V
         id: move id, state: "", producer_id: -1, producer_epoch: -1, timeout_ms: 0, started_ms: .None, topics: [],
         error: move error,
     }) }
-    for d in move a.describe_at(brokers, end)? { all.push(move d) }
-    all
-}
-
-/// Asks these coordinators for their transactions.
-priv fn Admin.describe_at(mut a: Admin, brokers: Vec<(Address, Vec<str>)>, end: u64) -> Vec<TransactionDescription>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { Error }
-{
-    let all: Vec<TransactionDescription> = []
     for n in 0..brokers.len() {
         // This can be long after the last check.
         a.cluster.check_peers()
         let i = a.cluster.peer(brokers[n].0, share(end, brokers.len() - n))?
         let w = std.bytes.Bytes.new()
-        write_len(mut w, brokers[n].1.len())
-        for id in brokers[n].1 { write_bytes(mut w, id) }
-        write_no_tags(mut w)
+        write_describe_transactions(mut w, brokers[n].1)
         let answer = a.cluster.peers[i].conn.ask(DESCRIBE_TRANSACTIONS, 0, 0, w.view_of())?
         let found = decode_describe_transactions(answer)?
         let answered: Vec<str> = []
@@ -365,16 +397,18 @@ priv fn Admin.describe_at(mut a: Admin, brokers: Vec<(Address, Vec<str>)>, end: 
     all
 }
 
-/// The transactional IDs of all brokers, sorted. No producers means all of them.
-fn Cluster.transactions(mut c: Cluster, producers: [i64], until: u64) -> Vec<TransactionListing>
+/// The transactional IDs of these brokers, sorted. No producers means all of them.
+fn Cluster.transactions(mut c: Cluster, brokers: [i32], producers: [i64], until: u64) -> Vec<TransactionListing>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let w = std.bytes.Bytes.new()
     write_list_transactions(mut w, producers)
-    let all = c.ask_all(LIST_TRANSACTIONS, 0, w.view_of(), { f =>
+    let answers = c.ask_all(brokers, LIST_TRANSACTIONS, 0, w.view_of(), { f =>
         try { .Ok(decode_list_transactions(f)?) } catch { e => .Err(e) }
     }, until)?
+    let all: Vec<TransactionListing> = []
+    for (_, mine) in move answers { for t in move mine { all.push(move t) } }
     all.sort_by { x, y => x.id.cmp(y.id) }
     let ids: Vec<TransactionListing> = []
     // An ID that just moved can be on two brokers.
@@ -399,6 +433,13 @@ priv fn write_list_transactions(mut w: std.bytes.Bytes, producers: [i64]) {
     write_len(mut w, 0) // all states
     write_len(mut w, producers.len())
     for id in producers { write_i64(mut w, id) }
+    write_no_tags(mut w)
+}
+
+/// Request body of DescribeTransactions, v0.
+priv fn write_describe_transactions(mut w: std.bytes.Bytes, ids: [str]) {
+    write_len(mut w, ids.len())
+    for id in ids { write_bytes(mut w, id) }
     write_no_tags(mut w)
 }
 

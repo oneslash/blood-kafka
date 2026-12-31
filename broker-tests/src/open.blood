@@ -263,6 +263,7 @@ priv fn transactions_of_bob(mut a: kafka.Admin, mut bob: kafka.Admin)
                 error = .Some(e)
                 // The code of the rule before.
                 if e == .Broker(code) { break }
+                std.sys.Clock.sleep(std.time.millis(100))
             } }
         }
         assert error == .Some(.Broker(code))
