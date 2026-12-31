@@ -196,28 +196,21 @@ priv fn Admin.try_find_offsets(mut a: Admin, names: [str], time: i64, isolation:
 {
     a.cluster.check_peers()
     let m = a.cluster.metadata(names, share(end, 2))?
-    // The leader of each partition. Without a leader, it is -1, and no broker has this ID.
-    let wanted: Vec<(i32, PartitionOffset)> = []
-    let ids: Vec<i32> = []
+    let brokers: Vec<(i32, Vec<PartitionOffset>)> = []
     let problem: Option<Error> = .None
     for name in names {
-        try {
-            for p in topic_metadata(m, name)?.partitions {
-                let topic = Topic { name: name.clone(), id: NO_TOPIC_ID }
-                wanted.push((p.leader, PartitionOffset { topic: move topic, partition: p.partition, offset: time }))
-                if !ids.contains(p.leader) { ids.push(p.leader) }
-            }
-        } catch { e => problem = .Some(temporary(e)?) }
+        try { add_by_leader(mut brokers, topic_metadata(m, name)?, time) } catch {
+            e => problem = .Some(temporary(e)?)
+        }
     }
     let all: Vec<GroupOffset> = []
-    for n in 0..ids.len() {
-        let mine: Vec<PartitionOffset> = []
-        for (leader, w) in wanted { if leader == ids[n] { mine.push(w.clone()) } }
+    for n in 0..brokers.len() {
         // This can be long after the last check.
         a.cluster.check_peers()
         try {
-            let i = a.cluster.leader(ids[n], share(end, ids.len() - n))?
-            for r in a.cluster.peers[i].conn.offsets_at(mine, isolation)? {
+            // Without a leader, the ID is -1, and no broker has it.
+            let i = a.cluster.leader(brokers[n].0, share(end, brokers.len() - n))?
+            for r in a.cluster.peers[i].conn.offsets_at(brokers[n].1, isolation)? {
                 let e: Error = .Broker(r.error_code)
                 if r.error_code == 0 {
                     let .Name(topic) = r.topic.clone() else { fail .Malformed }
@@ -233,6 +226,18 @@ priv fn Admin.try_find_offsets(mut a: Admin, names: [str], time: i64, isolation:
     }
     sort_offsets(mut all)
     (move all, move problem)
+}
+
+/// Adds all partitions of the topic to the ones of their leaders.
+priv fn add_by_leader(mut brokers: Vec<(i32, Vec<PartitionOffset>)>, t: TopicMetadata, offset: i64) {
+    for p in t.partitions {
+        let topic = Topic { name: t.topic.name.clone(), id: NO_TOPIC_ID }
+        let wanted = PartitionOffset { topic: move topic, partition: p.partition, offset }
+        match brokers.find_index({ b => b.0 == p.leader }) {
+            .Some(b) => brokers[b].1.push(move wanted),
+            .None => brokers.push((p.leader, [move wanted])),
+        }
+    }
 }
 
 /// Fails with `e` if a new try cannot help.

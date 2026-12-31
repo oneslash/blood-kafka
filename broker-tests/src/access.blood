@@ -29,6 +29,7 @@ priv fn test_access(trusted: kafka.Tls)
         check_results(b.create_topics([kafka.NewTopic { name: "access-a", replicas: .Some(2) }])?, [(0, "access-a")])
     }
     assert a.access_rules()?.is_empty()
+    transactions_of_bob(mut a, mut bob)?
     topic_code_after(mut bob, 0)?
 
     // The first rule for the topic takes the access away from bob.

@@ -160,13 +160,13 @@ priv fn Admin.try_delete_groups(mut a: Admin, names: [str], until: u64, mut done
     let addresses: Vec<Address> = []
     let groups: Vec<Vec<str>> = []
     try {
-        let (brokers, refused) = a.coordinators_of(names, end)?
+        let (brokers, refused) = a.coordinators_of(.Group, names, end)?
         for (address, mine) in move brokers {
             addresses.push(move address)
             groups.push(move mine)
         }
-        for d in refused {
-            problems.push((d.group.clone(), if d.error is .Some(e) { .Broker(e.code) } else { .Malformed }))
+        for (name, error) in refused {
+            problems.push((name.clone(), if error is .Some(e) { .Broker(e.code) } else { .Malformed }))
         }
     } catch { e => for name in names { problems.push((name.clone(), e)) } }
 
@@ -219,17 +219,18 @@ priv fn without_copies(names: [str]) -> Vec<str> {
     all
 }
 
-/// The coordinators with their groups, and the groups for which Kafka does not say the coordinator.
-priv fn Admin.coordinators_of(mut a: Admin, names: [str], end: u64) -> (Vec<(Address, Vec<str>)>, Vec<GroupDescription>)
+/// The coordinators with their groups or transactions, and those for which Kafka does not say the coordinator.
+fn Admin.coordinators_of(mut a: Admin, of: CoordinatorOf, names: [str], end: u64)
+    -> (Vec<(Address, Vec<str>)>, Vec<(str, Option<AdminError>)>)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let brokers: Vec<(Address, Vec<str>)> = []
-    let refused: Vec<GroupDescription> = []
+    let refused: Vec<(str, Option<AdminError>)> = []
     a.cluster.check_peers()
     let i = a.cluster.any(end)?
     a.cluster.peers[i].conn.until = end
-    let found = a.cluster.peers[i].conn.find_coordinators(.Group, names)?
+    let found = a.cluster.peers[i].conn.find_coordinators(of, names)?
     let keys: Vec<str> = []
     for c in found { keys.push(c.key.clone()) }
     check_names(names, keys)?
@@ -241,7 +242,7 @@ priv fn Admin.coordinators_of(mut a: Admin, names: [str], end: u64) -> (Vec<(Add
                 .None => brokers.push((move at, [move key])),
             }
         } else {
-            refused.push(failed_group(move key, move error))
+            refused.push((move key, move error))
         }
     }
     (move brokers, move refused)
@@ -254,8 +255,8 @@ priv fn Admin.ask_coordinators(mut a: Admin, names: [str], end: u64) -> (Vec<Gro
     let answers: Vec<GroupDescription> = []
     let problem: Option<Error> = .None
     try {
-        let (brokers, refused) = a.coordinators_of(names, end)?
-        answers = move refused
+        let (brokers, refused) = a.coordinators_of(.Group, names, end)?
+        for (name, error) in move refused { answers.push(failed_group(move name, move error)) }
         for n in 0..brokers.len() {
             // This can be long after the last check.
             a.cluster.check_peers()

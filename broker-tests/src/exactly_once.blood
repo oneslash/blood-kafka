@@ -283,7 +283,7 @@ priv fn ask_coordinator(api_key: u16, body: std.bytes.Bytes) -> Vec<u8>
     }
 }
 
-priv fn ask_raw(port: u16, api_key: u16, body: std.bytes.Bytes) -> Vec<u8>
+priv fn ask_raw(port: u16, api_key: u16, body: std.bytes.Bytes, version: u16 = 0) -> Vec<u8>
     needs { std.sys.Net }
     fails { std.sys.IoError }
 {
@@ -292,7 +292,7 @@ priv fn ask_raw(port: u16, api_key: u16, body: std.bytes.Bytes) -> Vec<u8>
     let w = std.bytes.Bytes.new()
     w.push_u32_be((15 + body.len()).to_u32())
     w.push_u16_be(api_key)
-    w.push_u16_be(0)
+    w.push_u16_be(version)
     w.push_u32_be(1)
     push_text(mut w, "stops")
     w.push_bytes(body.view_of())

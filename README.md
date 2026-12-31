@@ -19,8 +19,8 @@ without C libraries. It has a producer, a consumer and an admin client.
   partitions between the consumers of a group (Kafka 4.0 or newer), or you choose them.
 - **Admin client**: creates and deletes topics, adds partitions, reads and changes the settings of topics and brokers,
   deletes old records, and lists, describes and deletes groups. It also changes the offsets of groups, the access
-  rules (ACLs), the limits for clients (quotas), and the passwords of users (SCRAM), and it moves partitions to other
-  brokers.
+  rules (ACLs), the limits for clients (quotas), and the passwords of users (SCRAM), it moves partitions to other
+  brokers, and it finds open transactions and ends those that hang.
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
@@ -524,6 +524,41 @@ for r in admin.elect_leaders([("orders", 0), ("orders", 1)])? {
 - If a call fails with an error like `TimedOut` or `Closed`, or a result has the code 7 or -1, Kafka can have done the
   work. You can make the same call again. Then the codes 85 (no move to stop) and 84 can mean that the first call
   worked.
+
+## Find open transactions
+
+Consumers with `ReadCommitted`, which is the default, do not get the records after an open transaction. If a consumer
+waits but the topic has new records, an open transaction can be the reason. With an open `kafka.Admin`:
+
+```blood
+for t in admin.transactions()? { std.sys.Stdio.eprintln("${t.id}: ${t.state}") }
+for d in admin.describe_transactions(["billing-1"])? {
+    std.sys.Stdio.eprintln("${d.id}: ${d.state}, partitions ${d.topics}, error ${d.error}")
+}
+// Who blocks the consumers of this topic?
+for t in admin.open_transactions(["orders"])? {
+    std.sys.Stdio.eprintln("partition ${t.partition}: open since offset ${t.first_offset}, producer ${t.producer_id}")
+}
+// These never end by themselves.
+for t in admin.hanging_transactions(["orders"])? {
+    if admin.abort_transaction(t)? { std.sys.Stdio.eprintln("partition ${t.partition}: the consumers can continue") }
+}
+```
+
+- `transactions` lists all transactional IDs, also those without an open transaction. `describe_transactions` says since
+  when a transaction is open, in which partitions, and after what time Kafka aborts it.
+- `open_transactions` asks the leaders of the partitions. Most open transactions are healthy, and end soon. To end the
+  one of a program that is gone, open a new `Producer` with the same `transactional_id`, or wait for its time limit.
+- `hanging_transactions` returns only those that no coordinator knows any more, so they never end. This is rare, and
+  comes from errors in old versions of Kafka or of a client. The last records must be older than 15 minutes. If
+  `transaction.max.timeout.ms` of your brokers is larger, give this value as the second argument.
+- **You must be allowed to describe all transactional IDs.** Kafka does not say that it hides some, and then
+  `hanging_transactions` can return a healthy one. It also needs the permission to describe the topic
+  `__transaction_state`.
+- **Use `abort_transaction` only for a transaction from `hanging_transactions`.** If a transaction is healthy, its
+  records until now are lost, but Kafka can still commit the later ones. It needs `Alter` for the cluster.
+- `abort_transaction` first looks if exactly this transaction is still open, and returns `false` if not. If it fails with
+  an error like `TimedOut` or `Closed`, Kafka can have done the work, and you can make the same call again.
 
 ## Limits for clients
 

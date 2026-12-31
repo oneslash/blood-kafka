@@ -1,0 +1,256 @@
+/// Our admin client shows open transactions, and ends one that hangs. The topic "open" has partition 0 on broker 1 and
+/// partition 1 on broker 2.
+namespace broker_tests
+
+priv const TRANSACTIONAL_ID_NOT_ALLOWED: i16 = 53
+priv const TRANSACTIONAL_ID_NOT_FOUND: i16 = 105
+
+/// Without this check, Kafka takes records of a transaction that the coordinator does not know.
+priv const VERIFICATION: str = "transaction.partition.verification.enable"
+
+priv fn test_open_transactions()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+    defer a.close()
+    let live = open_transactional("open-live", 60_000)?
+    defer live.close()
+    healthy_transaction(mut a, mut live)?
+    passed("our admin client lists and describes transactions, and finds the open ones")
+    {
+        // Broker 2 closes a connection after 2 seconds.
+        let _ = a.broker_settings(.Some(2))?
+        assert a.change_broker_settings(kafka.BrokerChange { broker: .None, set: [(VERIFICATION, "false")] })? is .None
+    }
+    hanging_transaction(mut a, mut live)?
+    assert a.change_broker_settings(kafka.BrokerChange { broker: .None, reset: [VERIFICATION] })? is .None
+    passed("our admin client finds a transaction that hangs, ends it, and leaves the healthy one alone")
+}
+
+priv fn healthy_transaction(mut a: kafka.Admin, mut p: kafka.Producer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    assert a.open_transactions(["open"])?.is_empty()
+    let first = [offset_in(mut a, 0)?, offset_in(mut a, 1)?]
+    let before = std.sys.Clock.wall().ns / 1_000_000
+    for value in ["a", "b"] { for partition in 0..2i32 { write_to(mut p, partition, value)? } }
+
+    let all = a.describe_transactions(["open-live", "no-such-id"])?
+    assert all.len() == 2 && all[1].id == "no-such-id"
+    assert all[1].error is .Some(e) && e.code == TRANSACTIONAL_ID_NOT_FOUND
+    let t = all[0].clone()
+    assert t.error is .None && t.id == "open-live" && t.state == "Ongoing" && t.timeout_ms == 60_000
+    // The clocks of this computer and of the container can be a bit different.
+    assert t.started_ms is .Some(at) && at > before - 5000 && at < before + 60_000
+    assert t.topics.len() == 1 && t.topics[0].topic == "open"
+    let partitions = t.topics[0].partitions.clone()
+    partitions.sort()
+    assert partitions == [0, 1]
+
+    // Some of these have another coordinator.
+    let others = ["open-a", "open-b", "open-c", "open-d", "open-e", "open-f"]
+    for id in others { open_transactional(id, 60_000)?.close() }
+    let listed = a.transactions()?
+    let live = kafka.TransactionListing { id: "open-live", producer_id: t.producer_id, state: "Ongoing" }
+    assert listed.contains(live)
+    for id in others { assert listed.find_index({ x => x.id == id && x.state == "Empty" }) is .Some(_) }
+    for i in 1..listed.len() { assert listed[i - 1].id < listed[i].id }
+
+    let open = a.open_transactions(["open"])?
+    assert open.len() == 2
+    for i in 0..2u64 {
+        assert open[i].topic == "open" && open[i].partition == i.to_i32() && open[i].first_offset == first[i]
+        assert open[i].producer_id == t.producer_id && open[i].producer_epoch == t.producer_epoch
+        assert open[i].coordinator_epoch == -1 && open[i].last_timestamp >= before
+    }
+    // The coordinator knows it, so it does not hang.
+    assert a.hanging_transactions(["open"], 0)?.is_empty()
+    let java = in_container("${TOOLS}/kafka-transactions.sh ${SERVER} describe-producers --topic open --partition 1")?
+    assert java.contains("${t.producer_id}")
+
+    p.commit()?
+    for _ in 0..100 {
+        if a.open_transactions(["open"])?.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    // This one is not open any more.
+    for t in open { assert !a.abort_transaction(t)? }
+    for _ in 0..100 {
+        let d = a.describe_transactions(["open-live"])?[0].clone()
+        assert d.error is .None
+        if d.state == "CompleteCommit" {
+            assert d.topics.is_empty()
+            return ()
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}
+
+priv fn hanging_transaction(mut a: kafka.Admin, mut live: kafka.Producer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let r = kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:19092"],
+        topics: [kafka.ConsumerTopic { name: "open", partitions: [1] }],
+        start: .Latest,
+        limits: kafka.FetchLimits { max_wait_ms: 100 },
+    })?
+    defer r.close()
+    // Kafka gives it a producer ID, but it starts no transaction.
+    let p = open_transactional("open-hangs", 60_000)?
+    defer p.close()
+    let d = a.describe_transactions(["open-hangs"])?[0].clone()
+    assert d.error is .None && d.state == "Empty" && d.started_ms is .None && d.topics.is_empty()
+    let at = offset_in(mut a, 1)?
+    write_unknown(d.producer_id, d.producer_epoch)?
+    write_to(mut live, 1, "live")?
+    live.commit()?
+    write_to(mut live, 0, "open")?
+    for _ in 0..3 { assert r.poll()?.is_empty() }
+
+    let found = a.hanging_transactions(["open"], 0)?
+    assert found.len() == 1
+    let t = found[0].clone()
+    assert t.topic == "open" && t.partition == 1 && t.first_offset == at
+    assert t.producer_id == d.producer_id && t.producer_epoch == d.producer_epoch && t.coordinator_epoch == -1
+    // The healthy one is open too, and the other one is not old enough for the default.
+    assert a.open_transactions(["open"])?.len() == 2
+    assert a.hanging_transactions(["open"])?.is_empty()
+
+    assert a.abort_transaction(t)?
+    assert read(mut r, 1)? == ["live"]
+    assert !a.abort_transaction(t)?
+    assert a.hanging_transactions(["open"], 0)?.is_empty()
+
+    // An abort of a healthy transaction loses its first records, but not the later ones.
+    let open = a.open_transactions(["open"])?
+    assert open.len() == 1 && open[0].partition == 0
+    write_to(mut live, 1, "first")?
+    let both = a.open_transactions(["open"])?
+    assert both.len() == 2 && both[1].partition == 1 && both[1].coordinator_epoch >= 0
+    assert a.abort_transaction(both[1])?
+    write_to(mut live, 1, "second")?
+    live.commit()?
+    assert read(mut r, 1)? == ["second"]
+}
+
+/// The next offset of a partition of "open".
+priv fn offset_in(mut a: kafka.Admin, partition: u64) -> i64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let all = a.find_offsets(["open"], .Latest, .ReadUncommitted)?
+    assert all[partition].partition == partition.to_i32()
+    all[partition].offset
+}
+
+priv fn write_to(mut p: kafka.Producer, partition: i32, value: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let record = kafka.ProducerRecord.new("open", .None, .Some(value), [])
+    record.partition = .Some(partition)
+    for r in p.send([record])? { let _ = r.offset? }
+}
+
+/// Writes a record of a transaction to partition 1 on broker 2, and does not tell the coordinator. Our producer always
+/// does, so this writes the Produce request, v3, itself.
+priv fn write_unknown(producer_id: i64, producer_epoch: i16)
+    needs { std.sys.Net, std.sys.Clock }
+    fails { kafka.Error }
+{
+    let b = kafka.BatchBuilder.new()
+    b.push(std.sys.Clock.wall().ns / 1_000_000, .None, .Some("hangs"), [])?
+    let batch = b.finish(.None)?
+    let fields = std.bytes.Bytes.new()
+    fields.push_u64_be(producer_id.to_u64())
+    fields.push_u16_be(producer_epoch.to_u16())
+    fields.push_u32_be(0) // the first number
+    for i in 0..14 { batch[43 + i] = fields.view_of()[i] }
+    batch[22] = 0x10 // in a transaction
+    let crc = std.bytes.Bytes.new()
+    crc.push_u32_be(std.hash.crc32c(batch[21..]))
+    for i in 0..4 { batch[17 + i] = crc.view_of()[i] }
+
+    let w = std.bytes.Bytes.new()
+    push_text(mut w, "open-hangs")
+    w.push_u16_be(0xffff) // all brokers with a copy
+    w.push_u32_be(5000)
+    w.push_u32_be(1)
+    push_text(mut w, "open")
+    w.push_u32_be(1)
+    w.push_u32_be(1)
+    w.push_u32_be(batch.len().to_u32())
+    w.push_bytes(batch)
+    for _ in 0..100 {
+        let answer = ask_raw(19093, 0, w, 3) catch { e => fail kafka.Error.Io(e.kind) }
+        // After the correlation ID, one topic with its name, and one partition with its number.
+        let code = std.bytes.load_u16_be(answer, 4 + 4 + 6 + 4 + 4).to_i16()
+        if code == 0 { return () }
+        // Broker 2 does not know the new setting yet.
+        if code != INVALID_TXN_STATE { fail kafka.Error.Broker(code) }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}
+
+/// What bob can see and do. `a` is a super user, and there are no rules before and after this.
+priv fn transactions_of_bob(mut a: kafka.Admin, mut bob: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let p = open_transactional("open-hidden", 60_000)?
+    defer p.close()
+    write_to(mut p, 0, "x")?
+    let open = a.open_transactions(["open"])?
+    assert open.len() == 1 && bob.open_transactions(["open"])? == open
+    assert bob.hanging_transactions(["open"], 0)?.is_empty()
+
+    let hidden = kafka.AccessRule { kind: .TransactionalId, name: "open-hidden", user: "User:alice", operation: .Describe }
+    let cluster = kafka.AccessRule { kind: .Cluster, name: "kafka-cluster", user: "User:alice", operation: .Alter }
+    let rules = [hidden, cluster]
+    for r in a.add_access_rules(rules)? { assert r.error is .None }
+    for _ in 0..100 {
+        if bob.describe_transactions(["open-hidden"])?[0].error is .Some(e) {
+            assert e.code == TRANSACTIONAL_ID_NOT_ALLOWED
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    // Both brokers must know the rules.
+    for _ in 0..100 {
+        if bob.transactions()?.find_index({ t => t.id == "open-hidden" }) is .None { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    // The documentation warns of this: the transaction is healthy, but Kafka does not show its ID to bob.
+    assert bob.hanging_transactions(["open"], 0)? == open
+    assert a.hanging_transactions(["open"], 0)?.is_empty()
+    let refused: Option<kafka.Error> = try {
+        let _ = bob.abort_transaction(open[0])?
+        .None
+    } catch { e => .Some(e) }
+    assert refused == .Some(.Broker(CLUSTER_NOT_ALLOWED))
+    assert a.open_transactions(["open"])? == open
+
+    // Without the permission to read the topic.
+    let topic = access_rule("User:alice", "open", .Read)
+    assert a.add_access_rules([topic.clone()])?[0].error is .None
+    let unread: Option<kafka.Error> = .None
+    for _ in 0..100 {
+        try {
+            let _ = bob.open_transactions(["open"])?
+            std.sys.Clock.sleep(std.time.millis(100))
+        } catch { e => {
+            unread = .Some(e)
+            break
+        } }
+    }
+    assert unread == .Some(.Broker(TOPIC_NOT_ALLOWED))
+    for r in a.delete_access_rules([rules[0].clone(), rules[1].clone(), topic])? { assert r.existed }
+    let _ = rules_after(mut a, kafka.AccessFilter {}, 0)?
+    p.abort()?
+}

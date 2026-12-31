@@ -186,15 +186,40 @@ fn Cluster.find_coordinator(mut c: Cluster, of: CoordinatorOf, key: str, until: 
     fail last ?? .Broker(COORDINATOR_NOT_AVAILABLE)
 }
 
-/// The groups of all brokers, sorted by name. All brokers get the request at the same time.
+/// The groups of all brokers, sorted by name.
 fn Cluster.groups(mut c: Cluster, until: u64) -> Vec<GroupListing>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let w = std.bytes.Bytes.new()
+    write_list_groups(mut w)
+    let all = c.ask_all(LIST_GROUPS, 5, w.view_of(), { f =>
+        try { .Ok(decode_list_groups(f)?) } catch { e => .Err(e) }
+    }, until)?
+    all.sort_by { x, y => x.name.cmp(y.name) }
+    let groups: Vec<GroupListing> = []
+    // A group that just moved can be on two brokers.
+    for g in move all { if groups.is_empty() || groups[groups.len() - 1].name != g.name { groups.push(move g) } }
+    groups
+}
+
+/// Sends the same question to all brokers at the same time, for things that only their coordinator knows. Returns the
+/// answers of all, or fails if one has a problem, because then some would be missing.
+fn Cluster.ask_all<T>(
+    mut c: Cluster,
+    api_key: i16,
+    version: i16,
+    body: [u8],
+    decode: ([u8]) -> Result<Vec<T>, Error>,
+    until: u64,
+) -> Vec<T>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let _ = c.metadata([], share(until, 2), true)?
     let ids: Vec<i32> = []
     for n in c.nodes { ids.push(n.id) }
-    // All brokers are starting or stopping. An empty list would say that there are no groups.
+    // All brokers are starting or stopping. An empty list would say that there is nothing.
     if ids.is_empty() { fail .Broker(COORDINATOR_NOT_AVAILABLE) }
     let problem: Option<Error> = .None
     let (brokers, failed) = c.leaders(ids, until)
@@ -204,24 +229,19 @@ fn Cluster.groups(mut c: Cluster, until: u64) -> Vec<GroupListing>
 
     let waiting: Vec<(u64, Sent)> = []
     for (_, i) in brokers {
-        try { waiting.push((i, c.peers[i].conn.send_list_groups()?)) } catch {
+        try { waiting.push((i, c.peers[i].conn.send_question(api_key, version, body)?)) } catch {
             e => problem = .Some(clearer(problem, e))
         }
     }
-    let all: Vec<GroupListing> = []
+    let all: Vec<T> = []
     for (i, sent) in waiting {
         // Also after a problem, because a connection with an open answer is not usable.
         try {
-            for g in move c.peers[i].conn.receive_list_groups(sent)? { all.push(move g) }
+            for x in move decode(c.peers[i].conn.receive_response(sent)?)? { all.push(move x) }
         } catch { e => problem = .Some(clearer(problem, e)) }
     }
     if problem is .Some(e) { fail e }
-
-    all.sort_by { x, y => x.name.cmp(y.name) }
-    let groups: Vec<GroupListing> = []
-    // A group that just moved can be on two brokers.
-    for g in move all { if groups.is_empty() || groups[groups.len() - 1].name != g.name { groups.push(move g) } }
-    groups
+    all
 }
 
 /// For questions that each broker can answer. The open connections are first.

@@ -308,24 +308,6 @@ fn Connection.find_coordinators(mut c: Connection, of: CoordinatorOf, keys: [str
     decode_find_coordinators(c.round_trip(move w, 0)?)?
 }
 
-/// Asks for the groups of this broker. Call `receive_list_groups` before any other request.
-fn Connection.send_list_groups(mut c: Connection) -> Sent
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-    fails { Error }
-{
-    let version = common_version(c.apis, LIST_GROUPS, 5, 5)?
-    let w = c.request(LIST_GROUPS, version)
-    write_list_groups(mut w)
-    c.send_request(move w, 0)?
-}
-
-fn Connection.receive_list_groups(mut c: Connection, sent: Sent) -> Vec<GroupListing>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-    fails { Error }
-{
-    decode_list_groups(c.receive_response(sent)?)?
-}
-
 /// Gets the state and the members of groups. This broker must be their coordinator.
 fn Connection.describe_groups(mut c: Connection, names: [str]) -> Vec<GroupDescription>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
@@ -534,6 +516,16 @@ fn Connection.ask(mut c: Connection, api_key: i16, min: i16, max: i16, body: [u8
     c.round_trip(move w, 0)?
 }
 
+/// The first half of `ask`, with one version. Call `receive_response` before any other request.
+fn Connection.send_question(mut c: Connection, api_key: i16, version: i16, body: [u8]) -> Sent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let w = c.request(api_key, common_version(c.apis, api_key, version, version)?)
+    w.push_bytes(body)
+    c.send_request(move w, 0)?
+}
+
 /// Takes a connected socket and closes it if this fails.
 priv fn open_connection(move fd: std.os.Fd, host: str, config: Config, until: u64 = NO_LIMIT) -> Connection
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
@@ -655,7 +647,7 @@ fn Connection.deadline(c: Connection, wait_ms: u32) -> u64 needs { std.sys.Clock
     std.num.min(deadline_after(c.timeout_ms.to_u64() + wait_ms.to_u64()), c.until)
 }
 
-priv fn Connection.receive_response(mut c: Connection, sent: Sent) -> Vec<u8>
+fn Connection.receive_response(mut c: Connection, sent: Sent) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
