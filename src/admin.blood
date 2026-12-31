@@ -17,7 +17,7 @@ pub struct NewTopic {
     pub name: str,
     /// At least 1. `.None` is the default of the brokers.
     pub partitions: Option<i32> = .None,
-    /// How many brokers have a copy of each partition. `.None` is the default of the brokers.
+    /// How many brokers have a copy of each partition, at least 1. `.None` is the default of the brokers.
     pub replicas: Option<i16> = .None,
     /// Selects the brokers of each partition, for example `[[1, 2], [2, 1]]` for two partitions. The first one
     /// is the preferred leader. If it is empty, Kafka selects them. If not, `partitions` and `replicas` must be

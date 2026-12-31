@@ -235,6 +235,17 @@ test "the admin client does not try again after a wrong answer" {
     }
 }
 
+test "the admin client does not ask for the controller on a closed connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        std.sys.Net.shutdown_write(one.fd)?
+        assert delete(mut a, ["a"]) == .Err(.HostNotFound) && one.requests()?.is_empty()
+    }
+}
+
 test "the login of the controller ends while the client asks for it" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         // Before the second try, and during the first one: then broker 3 does not answer.
@@ -259,9 +270,9 @@ test "the login of the controller ends while the client asks for it" {
 
 test "the admin client does not wait after a permanent error" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The simulation does not find broker 2.
         let a = admin()
         defer a.close()
-        a.cluster.nodes.truncate(1)
         let one = fake_broker(mut a.cluster, 1)?
         defer one.close()
         for _ in 0..2 {
@@ -279,6 +290,7 @@ test "the admin client does not wait after a permanent error" {
         assert error == .Some(.Broker(31)) && one.requests()?.len() == 1
 
         // Without an answer, it connects again. Here this is not possible.
+        a.cluster.nodes.truncate(1)
         let again: Option<Error> = try {
             let _ = a.metadata(["a"])?
             .None
@@ -299,6 +311,17 @@ test "the admin client does not send a change without time for it" {
             .None
         } catch { e => .Some(e) }
         assert error == .Some(.TimedOut) && one.requests()?.is_empty()
+    }
+}
+
+test "a wrong password is a clearer error than a broker that is down" {
+    for (first, second, want) in [
+        (Error.Broker(58), Error.TimedOut, Error.Broker(58)),
+        (Error.TimedOut, Error.Broker(58), Error.Broker(58)),
+        (Error.Broker(58), Error.Broker(33), Error.Broker(33)),
+        (Error.TimedOut, Error.HostNotFound, Error.HostNotFound),
+    ] {
+        assert clearer(first, second) == want
     }
 }
 

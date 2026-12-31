@@ -86,6 +86,12 @@ fn end_of_try(until: u64) -> u64 needs { std.sys.Clock } {
     if deadline_after(2 * TRY_AGAIN_MS) >= until { until } else { share(until, 2) }
 }
 
+/// The error to report after two brokers failed. An error code, for example for a wrong password, says more than
+/// a broker that does not answer, and a new try does not help.
+priv fn clearer(first: Error, second: Error) -> Error {
+    if first is .Broker(_) && !(second is .Broker(_)) { first } else { second }
+}
+
 /// Connects to any broker.
 fn Cluster.connect(mut c: Cluster, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
@@ -97,7 +103,7 @@ fn Cluster.connect(mut c: Cluster, until: u64)
         try {
             let _ = c.peer(all[n], share(until, all.len() - n))?
             return
-        } catch { e => last = e }
+        } catch { e => last = clearer(last, e) }
     }
     fail last
 }
@@ -131,7 +137,7 @@ fn Cluster.metadata(mut c: Cluster, names: [str], until: u64, only_brokers: bool
             for b in m.brokers { nodes.push(Node { id: b.node_id, address: address(b.host.clone(), b.port)? }) }
             c.nodes = move nodes
             return m
-        } catch { e => last = e }
+        } catch { e => last = clearer(last, e) }
     }
     fail last
 }

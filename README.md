@@ -384,6 +384,7 @@ pub fn main()
 
 `producer.stats()`, `queue.stats()` and `consumer.stats()` return counters. They start at 0 with `open` and only
 grow, except `used_bytes`, so you can give them to your monitoring from time to time. They do not ask Kafka.
+`admin.stats()` returns only the numbers of the network.
 
 ```blood
 let s = producer.stats()
@@ -396,7 +397,7 @@ std.sys.Stdio.eprintln("${s.records / std.num.max(s.batches, 1)} records in each
 - Any task can call `queue.stats()`. If `used_bytes` is often near `max_bytes`, Kafka is slower than your tasks.
 - For the consumer, look at `problems`, and at `lag()` of each partition in `consumer.partitions()`.
 - `network` has the connections, the requests and the bytes. Many new `connections` mean that brokers or the
-  network have problems. `admin.stats()` returns only these numbers. Kafka also closes connections that nobody uses for some time, by default 10 minutes.
+  network have problems. Kafka also closes connections that nobody uses for some time, by default 10 minutes.
 
 ## TLS and login
 
