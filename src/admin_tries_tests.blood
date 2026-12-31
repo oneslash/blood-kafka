@@ -312,6 +312,23 @@ test "the last answers about offsets after more than one try" {
         ([(0, NOT_COORDINATOR), (7, 7)], (7, 7)),
         ([(0, NOT_COORDINATOR), (15, 15)], (15, 15)),
         ([(0, NOT_COORDINATOR), (30, 30)], (0, NOT_COORDINATOR)),
+        // Only the second partition needs a new try. The new code of the first one does not say what Kafka did before.
+        (
+            [
+                (0, COORDINATOR_LOAD_IN_PROGRESS), (7, COORDINATOR_LOAD_IN_PROGRESS),
+                (UNKNOWN_MEMBER_ID, UNKNOWN_MEMBER_ID),
+            ],
+            (7, UNKNOWN_MEMBER_ID),
+        ),
+        (
+            [
+                (7, COORDINATOR_LOAD_IN_PROGRESS), (COORDINATOR_LOAD_IN_PROGRESS, COORDINATOR_LOAD_IN_PROGRESS),
+                (30, 0),
+            ],
+            (7, 0),
+        ),
+        ([(15, COORDINATOR_LOAD_IN_PROGRESS), (30, 30)], (15, 30)),
+        ([(-1, COORDINATOR_LOAD_IN_PROGRESS), (30, 30)], (-1, 30)),
     ]
     for (answers, want) in cases {
         provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
@@ -339,6 +356,17 @@ test "the last answers about offsets after more than one try" {
             one.answer(offsets_set([("t", 0, code)]))
             one.answer(coordinators([("g", 0, 30)]))
             assert set_error_of(mut a, [at("t", 0, 5)]) == want
+            assert one.requests()?.len() == 3
+        }
+        for (first, second) in [
+            (NOT_COORDINATOR, NOT_COORDINATOR), (-1, COORDINATOR_LOAD_IN_PROGRESS), (7, COORDINATOR_LOAD_IN_PROGRESS),
+            (15, COORDINATOR_LOAD_IN_PROGRESS),
+        ] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(offsets_set([("t", 0, first), ("t", 1, second)]))
+            one.answer(coordinators([("g", 0, 30)]))
+            let results = a.set_group_offsets("g", [at("t", 0, 5), at("t", 1, 6)])?
+            assert results == [change("t", 0, first), change("t", 1, second)]
             assert one.requests()?.len() == 3
         }
     }

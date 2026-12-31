@@ -178,8 +178,11 @@ priv fn error_of_change(earlier: Option<Error>, now: Option<Error>, change: Offs
     if can_be_done(earlier) && !says_more { earlier } else { now }
 }
 
-/// Also with 16, Kafka can have made the change.
-priv fn can_be_done(error: Option<Error>) -> bool { error is .None || error == .Some(.Broker(NOT_COORDINATOR)) }
+/// Also with these codes, Kafka can have made the change.
+priv fn can_be_done(error: Option<Error>) -> bool {
+    error is .None
+        | .Some(.Broker(UNKNOWN_SERVER_ERROR | REQUEST_TIMED_OUT | COORDINATOR_NOT_AVAILABLE | NOT_COORDINATOR))
+}
 
 /// Where a new consumer would start in all partitions of these topics, sorted by topic and partition. You can use the
 /// result for `set_group_offsets`:
