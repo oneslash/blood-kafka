@@ -295,19 +295,48 @@ fn Cluster.leaders(mut c: Cluster, ids: [i32], until: u64) -> (Vec<(i32, u64)>, 
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let failed: Vec<(i32, Error)> = []
-    // First open all connections. After this, the indexes do not change.
-    let open: Vec<i32> = []
-    for n in 0..ids.len() {
-        try {
-            let _ = c.leader(ids[n], share(until, ids.len() - n + 1))?
-            open.push(ids[n])
-        } catch { e => failed.push((ids[n], e)) }
+    let known: Vec<i32> = []
+    let addresses: Vec<Address> = []
+    for id in ids {
+        if c.nodes.find_index({ n => n.id == id }) is .Some(i) {
+            known.push(id)
+            addresses.push(c.nodes[i].address.clone())
+        } else {
+            failed.push((id, .Broker(LEADER_NOT_AVAILABLE)))
+        }
     }
+    let connected = c.connect_all(addresses, until)
     let peers: Vec<(i32, u64)> = []
-    for id in open {
-        try { peers.push((id, c.leader(id, until)?)) } catch { e => failed.push((id, e)) }
+    for n in 0..known.len() {
+        match connected[n] {
+            .Ok(i) => peers.push((known[n], i)),
+            .Err(e) => failed.push((known[n], e)),
+        }
     }
     (move peers, move failed)
+}
+
+/// The index of the connection to each address, or the problem. Time is left for the requests to the others.
+fn Cluster.connect_all(mut c: Cluster, all: [Address], until: u64) -> Vec<Result<u64, Error>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    // First open all connections. After this, the indexes do not change.
+    let problems: Vec<Option<Error>> = []
+    for n in 0..all.len() {
+        try {
+            let _ = c.peer(all[n], share(until, all.len() - n + 1))?
+            problems.push(.None)
+        } catch { e => problems.push(.Some(e)) }
+    }
+    let connected: Vec<Result<u64, Error>> = []
+    for n in 0..all.len() {
+        if problems[n] is .Some(e) {
+            connected.push(.Err(e))
+        } else {
+            try { connected.push(.Ok(c.peer(all[n], until)?)) } catch { e => connected.push(.Err(e)) }
+        }
+    }
+    connected
 }
 
 priv fn topic_metadata(m: Metadata, name: str) -> view TopicMetadata from { m } fails { Error } {

@@ -70,13 +70,6 @@ pub fn Admin.delete_records(mut a: Admin, partitions: [RecordsBefore]) -> Vec<De
     results
 }
 
-/// Kafka did nothing for this partition in this try. An error code of Kafka says more than a later broken connection,
-/// but an error that ends the tries is always the result.
-priv fn DeletedRecords.not_done(mut d: DeletedRecords, e: Error) {
-    let is_broken = !(e is .Broker(_)) && can_help(e)
-    if !is_broken || !(d.error is .Some(.Broker(_))) { d.error = .Some(e) }
-}
-
 /// The leaders of the partitions in `left`, as the index of their connection and the indexes of their partitions.
 /// The partitions in `next` need a new try.
 priv fn Admin.leaders_of(
@@ -113,7 +106,7 @@ priv fn Admin.leaders_of(
         for (i, leader) in found { if leader == id { problems.push((i, e)) } }
     }
     for (i, e) in problems {
-        results[i].not_done(e)
+        results[i].error = error_after(results[i].error, e)
         if can_help(e) { next.push(i) }
     }
     let brokers: Vec<(u64, Vec<u64>)> = []
@@ -151,7 +144,7 @@ priv fn Admin.delete_from(
         // Without the full request, Kafka does nothing.
         try { waiting.push((peer, mine.clone(), a.cluster.peers[peer].conn.send_delete_records(asked)?)) } catch { e =>
             for i in mine {
-                results[i].not_done(e)
+                results[i].error = error_after(results[i].error, e)
                 if can_help(e) { next.push(i) }
             }
         }
@@ -167,7 +160,7 @@ priv fn Admin.delete_from(
                     }
                     // This broker is not the leader any more.
                     UNKNOWN_TOPIC_OR_PARTITION | LEADER_NOT_AVAILABLE | NOT_LEADER => {
-                        results[i].not_done(.Broker(answers[n].error_code))
+                        results[i].error = .Some(.Broker(answers[n].error_code))
                         next.push(i)
                     }
                     code => results[i].error = .Some(.Broker(code)),

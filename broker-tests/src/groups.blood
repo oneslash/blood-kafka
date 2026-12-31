@@ -63,12 +63,12 @@ priv fn test_groups(can_share: bool)
     assert listed == names
 
     let want = [(NON_EMPTY_GROUP, "admin-java"), (GROUP_ID_NOT_FOUND, "admin-x"), (0i16, "admin-saved")]
-    check_groups(a.delete_groups(["admin-java", "admin-x", "admin-saved"])?, want)
+    check_groups(a.delete_groups(["admin-java", "admin-x", "admin-saved"]), want)
     // The consumer leaves the group before it ends.
     let _ = in_container("kill $$(cat /tmp/admin-java)")?
     let _ = group_after(mut a, "admin-java", 0)?
-    check_groups(a.delete_groups(["admin-java"])?, [(0, "admin-java")])
-    if can_share { check_groups(a.delete_groups(["admin-new"])?, [(0, "admin-new")]) }
+    check_groups(a.delete_groups(["admin-java"]), [(0, "admin-java")])
+    if can_share { check_groups(a.delete_groups(["admin-new"]), [(0, "admin-new")]) }
     for d in a.describe_groups(names)? { assert d.error is .Some(e) && e.code == GROUP_ID_NOT_FOUND }
     for g in a.groups()? { assert !std.text.starts_with(g.name, "admin-") }
     check_results(a.delete_topics(["admin-h"])?, [(0, "admin-h")])
@@ -96,7 +96,7 @@ priv fn our_group(mut a: kafka.Admin)
     let all = a.describe_groups(["admin-java", "admin-new", "admin-saved", "admin-x"])?
     assert all[0].state == "Stable" && all[1] == ours && all[2].state == "Empty"
     assert all[3].error is .Some(e) && e.code == GROUP_ID_NOT_FOUND
-    check_groups(a.delete_groups(["admin-new"])?, [(NON_EMPTY_GROUP, "admin-new")])
+    check_groups(a.delete_groups(["admin-new"]), [(NON_EMPTY_GROUP, "admin-new")])
 }
 
 /// Waits until the members of the group have this number of partitions.
@@ -128,8 +128,8 @@ priv fn group_after(mut a: kafka.Admin, name: str, count: u64) -> kafka.GroupDes
 priv fn check_groups(results: Vec<kafka.GroupResult>, want: [(i16, str)]) needs { std.sys.Stdio } {
     let same = results.len() == want.len()
     for i in 0..std.num.min(results.len(), want.len()) {
-        let code = if results[i].error is .Some(e) { e.code } else { 0 }
-        same = same && results[i].group == want[i].1 && code == want[i].0
+        let error: Option<kafka.Error> = if want[i].0 == 0 { .None } else { .Some(.Broker(want[i].0)) }
+        same = same && results[i].group == want[i].1 && results[i].error == error
     }
     if !same { for r in results { std.sys.Stdio.eprintln("${r}") } }
     assert same
