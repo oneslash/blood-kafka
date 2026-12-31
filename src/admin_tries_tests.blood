@@ -152,6 +152,10 @@ test "Kafka can have changed the offsets, and no answer after it" {
     let cases: Vec<(Vec<(i16, i16)>, (i16, i16))> = [
         ([(NOT_COORDINATOR, NOT_COORDINATOR)], (NOT_COORDINATOR, NOT_COORDINATOR)),
         ([(0, COORDINATOR_LOAD_IN_PROGRESS)], (0, COORDINATOR_LOAD_IN_PROGRESS)),
+        (
+            [(COORDINATOR_LOAD_IN_PROGRESS, COORDINATOR_LOAD_IN_PROGRESS)],
+            (COORDINATOR_LOAD_IN_PROGRESS, COORDINATOR_LOAD_IN_PROGRESS),
+        ),
         // The new coordinator does nothing while it loads, but the old one can have made the change.
         (
             [(0, NOT_COORDINATOR), (COORDINATOR_LOAD_IN_PROGRESS, COORDINATOR_LOAD_IN_PROGRESS)],
@@ -244,5 +248,184 @@ test "nobody says where the coordinator is" {
             .None
         } catch { e => .Some(e) }
         assert error == .Some(.HostNotFound)
+    }
+}
+
+test "Kafka can have changed the offsets, and refuses the next try" {
+    let refused = NOT_COORDINATOR
+    for (code, want) in [
+        (0i16, 0i16), (-1, refused), (3, refused), (7, 7), (15, 15), (UNKNOWN_MEMBER_ID, refused), (29, refused),
+        (30, refused), (NON_EMPTY_GROUP, refused), (GROUP_ID_NOT_FOUND, refused), (86, refused),
+    ] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            for c in [NOT_COORDINATOR, code] {
+                one.answer(coordinators([("g", 1, 0)]))
+                one.answer(offsets_set([("t", 0, c)]))
+            }
+            assert a.set_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, want)]
+            assert one.requests()?.len() == 4
+            // The first code did nothing, so the last one is the result.
+            for c in [COORDINATOR_LOAD_IN_PROGRESS, code] {
+                one.answer(coordinators([("g", 1, 0)]))
+                one.answer(offsets_set([("t", 0, c)]))
+            }
+            assert a.set_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, code)]
+            assert one.requests()?.len() == 4
+        }
+    }
+}
+
+test "Kafka can have deleted the offsets, and refuses the next try" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        for (code, want) in [(30i16, NOT_COORDINATOR), (GROUP_ID_NOT_FOUND, GROUP_ID_NOT_FOUND)] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(all_saved([("t", 0, 5, 0)], 0))
+            for c in [NOT_COORDINATOR, code] {
+                one.answer(coordinators([("g", 1, 0)]))
+                one.answer(offsets_deleted(c, []))
+            }
+            assert a.delete_group_offsets("g", ["t"])? == [change("t", 0, want)]
+            assert one.requests()?.len() == 6
+        }
+    }
+}
+
+test "the last answers about offsets after more than one try" {
+    // The codes for two partitions in the answers, and the codes of the result.
+    let cases: Vec<(Vec<(i16, i16)>, (i16, i16))> = [
+        (
+            [
+                (NOT_COORDINATOR, NOT_COORDINATOR), (COORDINATOR_LOAD_IN_PROGRESS, COORDINATOR_LOAD_IN_PROGRESS),
+                (UNKNOWN_MEMBER_ID, UNKNOWN_MEMBER_ID),
+            ],
+            (NOT_COORDINATOR, NOT_COORDINATOR),
+        ),
+        // The next try can still make the change again.
+        ([(0, NOT_COORDINATOR), (7, 7)], (7, 7)),
+        ([(0, NOT_COORDINATOR), (15, 15)], (15, 15)),
+        ([(0, NOT_COORDINATOR), (30, 30)], (0, NOT_COORDINATOR)),
+        // Only the second partition needs a new try. The new code of the first one does not say what Kafka did before.
+        (
+            [
+                (0, COORDINATOR_LOAD_IN_PROGRESS), (7, COORDINATOR_LOAD_IN_PROGRESS),
+                (UNKNOWN_MEMBER_ID, UNKNOWN_MEMBER_ID),
+            ],
+            (7, UNKNOWN_MEMBER_ID),
+        ),
+        (
+            [
+                (7, COORDINATOR_LOAD_IN_PROGRESS), (COORDINATOR_LOAD_IN_PROGRESS, COORDINATOR_LOAD_IN_PROGRESS),
+                (30, 0),
+            ],
+            (7, 0),
+        ),
+        ([(15, COORDINATOR_LOAD_IN_PROGRESS), (30, 30)], (15, 30)),
+        ([(-1, COORDINATOR_LOAD_IN_PROGRESS), (30, 30)], (-1, 30)),
+    ]
+    for (answers, want) in cases {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            for (first, second) in answers {
+                one.answer(coordinators([("g", 1, 0)]))
+                one.answer(offsets_set([("t", 0, first), ("t", 1, second)]))
+            }
+            let results = a.set_group_offsets("g", [at("t", 0, 5), at("t", 1, 6)])?
+            assert results == [change("t", 0, want.0), change("t", 1, want.1)]
+            assert one.requests()?.len() == 2 * answers.len()
+        }
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // Nobody may ask for the coordinator any more. After 14, Kafka did nothing, so this is the error.
+        for (code, want) in [(NOT_COORDINATOR, Option<Error>.None), (COORDINATOR_LOAD_IN_PROGRESS, .Some(.Broker(30)))] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(offsets_set([("t", 0, code)]))
+            one.answer(coordinators([("g", 0, 30)]))
+            assert set_error_of(mut a, [at("t", 0, 5)]) == want
+            assert one.requests()?.len() == 3
+        }
+        for (first, second) in [
+            (NOT_COORDINATOR, NOT_COORDINATOR), (-1, COORDINATOR_LOAD_IN_PROGRESS), (7, COORDINATOR_LOAD_IN_PROGRESS),
+            (15, COORDINATOR_LOAD_IN_PROGRESS),
+        ] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(offsets_set([("t", 0, first), ("t", 1, second)]))
+            one.answer(coordinators([("g", 0, 30)]))
+            let results = a.set_group_offsets("g", [at("t", 0, 5), at("t", 1, 6)])?
+            assert results == [change("t", 0, first), change("t", 1, second)]
+            assert one.requests()?.len() == 3
+        }
+    }
+}
+
+test "Kafka can have deleted the group, and a later try does nothing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // The next tries do not come to the delete. 30 also ends the tries.
+        for (code, requests) in [(COORDINATOR_NOT_AVAILABLE, 11u64), (30, 3)] {
+            one.answer(coordinators([("a", 1, 0)]))
+            one.answer(deleted([("a", NOT_COORDINATOR)]))
+            for _ in 0..requests - 2 { one.answer(coordinators([("a", 0, code)])) }
+            assert a.delete_groups(["a"]) == [deletion("a", NOT_COORDINATOR)]
+            assert one.requests()?.len() == requests
+        }
+        // The answer of the new coordinator. Only some codes say more than 16.
+        for (code, want) in [
+            (0i16, 0i16), (7, 7), (15, 15), (GROUP_ID_NOT_FOUND, GROUP_ID_NOT_FOUND),
+            (-1, NOT_COORDINATOR), (24, NOT_COORDINATOR), (30, NOT_COORDINATOR), (NON_EMPTY_GROUP, NOT_COORDINATOR),
+        ] {
+            for c in [NOT_COORDINATOR, code] {
+                one.answer(coordinators([("a", 1, 0)]))
+                one.answer(deleted([("a", c)]))
+            }
+            assert a.delete_groups(["a"]) == [deletion("a", want)]
+            assert one.requests()?.len() == 4
+        }
+        // The new coordinator loads its groups, and then it refuses the delete.
+        for c in [NOT_COORDINATOR, COORDINATOR_LOAD_IN_PROGRESS, NON_EMPTY_GROUP] {
+            one.answer(coordinators([("a", 1, 0)]))
+            one.answer(deleted([("a", c)]))
+        }
+        assert a.delete_groups(["a"]) == [deletion("a", NOT_COORDINATOR)]
+        assert one.requests()?.len() == 6
+    }
+}
+
+test "each group has its own result if some of them move" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        one.answer(coordinators([("a", 1, 0), ("b", 1, 0), ("c", 1, 0), ("d", 2, 0)]))
+        one.answer(deleted([("a", 0), ("b", NOT_COORDINATOR), ("c", NOT_COORDINATOR)]))
+        two.answer(deleted([("d", COORDINATOR_LOAD_IN_PROGRESS)]))
+        // "b" is gone, nobody may ask for "c", and "d" has members.
+        one.answer(coordinators([("b", 2, 0), ("c", 0, 30), ("d", 2, 0)]))
+        two.answer(deleted([("b", GROUP_ID_NOT_FOUND), ("d", NON_EMPTY_GROUP)]))
+        assert a.delete_groups(["a", "b", "c", "d"]) == [
+            deletion("a", 0), deletion("b", GROUP_ID_NOT_FOUND), deletion("c", NOT_COORDINATOR),
+            deletion("d", NON_EMPTY_GROUP),
+        ]
+        assert one.requests()?.len() == 3 && two.requests()?.len() == 2
     }
 }
