@@ -1,0 +1,252 @@
+/// Uses the simulated brokers of `consumer_tests`. `metadata_with` says that broker 1 is the controller.
+namespace kafka
+
+priv const TOPIC_EXISTS: i16 = 36
+
+priv fn admin() -> Admin { Admin { cluster: two_brokers() } }
+
+/// The answer to `api_key`, with the topic, the error code and the message.
+priv fn changed(api_key: i16, topics: [(str, i16, str)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00") // tags, throttle
+    write_len(mut w, topics.len())
+    for (name, code, message) in topics {
+        write_bytes(mut w, name)
+        if api_key != CREATE_PARTITIONS { w.push_bytes(TOPIC_ID) }
+        write_i16(mut w, code)
+        if message.is_empty() { write_null(mut w) } else { write_bytes(mut w, message) }
+        if api_key == CREATE_TOPICS {
+            write_i32(mut w, 3)
+            write_i16(mut w, 2)
+            if code == 0 {
+                // One setting with a value, and one without.
+                w.push_bytes(b"\x03\x02a\x02b\x00\x05\x00\x00\x02c\x00\x00\x05\x01\x00\x00")
+            } else {
+                // No settings, and why.
+                w.push_bytes(b"\x00\x01\x00\x02\x00\x1d")
+                continue
+            }
+        } else {
+            write_no_tags(mut w)
+        }
+    }
+    write_no_tags(mut w)
+    w.into_vec()
+}
+
+priv fn ok(topic: str) -> TopicResult { TopicResult { topic: topic.clone(), error: .None } }
+
+priv fn refused_topic(topic: str, code: i16, message: str) -> TopicResult {
+    TopicResult { topic: topic.clone(), error: .Some(TopicError { code, message: message.clone() }) }
+}
+
+priv fn delete(mut a: Admin, names: [str]) -> Result<Vec<TopicResult>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.delete_topics(names)?) } catch { e => .Err(e) }
+}
+
+priv fn create(mut a: Admin, topics: [NewTopic]) -> Result<Vec<TopicResult>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.create_topics(topics)?) } catch { e => .Err(e) }
+}
+
+/// The topics, how long Kafka can work, and the rest.
+priv fn parts(body: [u8], topics: [u8]) -> (bool, u32, Vec<u8>) {
+    let n = topics.len()
+    (body[0..n] == topics, std.bytes.load_u32_be(body, n), body[n + 4..body.len()].to_vec())
+}
+
+test "the topics in the requests" {
+    let w = std.bytes.Bytes.new()
+    write_new_topics(mut w, [
+        NewTopic { name: "ab" },
+        NewTopic { name: "c", partitions: .Some(3), replicas: .Some(2), settings: [("k", "v"), ("x", "")] },
+        NewTopic { name: "d", brokers: [[2, 1], [1]] },
+    ])
+    let first = b"\x04\x03ab\xff\xff\xff\xff\xff\xff\x01\x01\x00"
+    let second = b"\x02c\x00\x00\x00\x03\x00\x02\x01\x03\x02k\x02v\x00\x02x\x01\x00\x00"
+    let third = b"\x02d\xff\xff\xff\xff\xff\xff\x03\x00\x00\x00\x00\x03\x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00\x00\x01\x02\x00\x00\x00\x01\x00\x01\x00"
+    let all = first.to_vec()
+    for part in [second.to_vec(), third.to_vec()] { for b in part { all.push(b) } }
+    assert w.view_of() == all
+
+    let deleted = std.bytes.Bytes.new()
+    write_deleted_topics(mut deleted, ["ab", "c"])
+    let no_id = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    let want = std.bytes.Bytes.new()
+    want.push_str("\x03\x03ab${no_id}\x00\x02c${no_id}\x00")
+    assert deleted.view_of() == want.view_of()
+
+    let more = std.bytes.Bytes.new()
+    write_more_partitions(mut more, [
+        MorePartitions { topic: "ab", total: 4 },
+        MorePartitions { topic: "c", total: 5, brokers: [[2], [1, 2]] },
+    ])
+    assert more.view_of()
+        == b"\x03\x03ab\x00\x00\x00\x04\x00\x00\x02c\x00\x00\x00\x05\x03\x02\x00\x00\x00\x02\x00\x03\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00"
+}
+
+test "the results of the topics" {
+    for api_key in [CREATE_TOPICS, DELETE_TOPICS, CREATE_PARTITIONS] {
+        let frame = b"\x00\x00\x00\x07".to_vec()
+        for b in changed(api_key, [("a", 0, ""), ("b", TOPIC_EXISTS, "it exists"), ("c", 0, "")]) { frame.push(b) }
+        assert decode_topic_results(api_key, frame)? == [ok("a"), refused_topic("b", TOPIC_EXISTS, "it exists"), ok("c")]
+        for n in 0..frame.len() {
+            let short: Result<Vec<TopicResult>, Error> = try { .Ok(decode_topic_results(api_key, frame[0..n])?) } catch { e => .Err(e) }
+            assert short is .Err(_)
+        }
+        frame.push(0)
+        let long: Result<Vec<TopicResult>, Error> = try { .Ok(decode_topic_results(api_key, frame)?) } catch { e => .Err(e) }
+        assert long == .Err(.Malformed)
+    }
+}
+
+test "the controller gets the request, and the results have the order of the call" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        // Broker 2 is the first one that we ask, and broker 1 is the controller.
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+
+        two.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(changed(CREATE_TOPICS, [("b", TOPIC_EXISTS, "it exists"), ("a", 0, "")]))
+        let topics = [NewTopic { name: "a" }, NewTopic { name: "b", partitions: .Some(3) }]
+        assert a.create_topics(topics)? == [ok("a"), refused_topic("b", TOPIC_EXISTS, "it exists")]
+        // No names, and it does not ask for all topics.
+        assert two.requests()? == [(METADATA, b"\x01\x00\x00\x00".to_vec())]
+        let sent = one.requests_with_version()?
+        assert sent.len() == 1 && sent[0].0 == CREATE_TOPICS && sent[0].1 == 7
+        let w = std.bytes.Bytes.new()
+        write_new_topics(mut w, topics)
+        // Half of the second that the call has.
+        assert parts(sent[0].2, w.view_of()) == (true, 500, [0, 0])
+
+        two.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(changed(CREATE_TOPICS, [("a", 0, "")]))
+        assert a.create_topics([NewTopic { name: "a" }], .OnlyCheck)? == [ok("a")]
+        let checked = one.requests()?[0].1.clone()
+        assert checked[checked.len() - 2..checked.len()] == [1, 0]
+
+        two.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(changed(DELETE_TOPICS, [("a", 0, "")]))
+        assert delete(mut a, ["a"]) == .Ok([ok("a")])
+        let deleted = one.requests_with_version()?
+        assert deleted[0].0 == DELETE_TOPICS && deleted[0].1 == 6
+        let names = std.bytes.Bytes.new()
+        write_deleted_topics(mut names, ["a"])
+        assert parts(deleted[0].2, names.view_of()) == (true, 500, [0])
+
+        for mode in [AdminMode.Apply, AdminMode.OnlyCheck] {
+            two.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(changed(CREATE_PARTITIONS, [("a", 37, "")]))
+            let more = [MorePartitions { topic: "a", total: 2 }]
+            assert a.add_partitions(more, mode)? == [refused_topic("a", 37, "")]
+            let added = one.requests_with_version()?
+            assert added[0].0 == CREATE_PARTITIONS && added[0].1 == 3
+            let total = std.bytes.Bytes.new()
+            write_more_partitions(mut total, more)
+            assert parts(added[0].2, total.view_of()) == (true, 500, [if mode == .OnlyCheck { 1 } else { 0 }, 0])
+        }
+    }
+}
+
+test "the admin client tries again only if Kafka did nothing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+
+        // The controller moved. If only one topic has this error, the others are done.
+        for topics in [[("a", NOT_CONTROLLER, ""), ("b", NOT_CONTROLLER, "")], [("a", 0, ""), ("b", NOT_CONTROLLER, "")]] {
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(changed(DELETE_TOPICS, topics))
+        }
+        assert delete(mut a, ["a", "b"]) == .Ok([ok("a"), refused_topic("b", NOT_CONTROLLER, "")])
+        assert one.requests()?.len() == 4
+
+        // There is no controller, and then there is one.
+        let none = metadata_with(TOPIC_ID, [1, 1])
+        for i in 45..49u64 { none[i] = 0xff }
+        one.answer(none)
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(changed(DELETE_TOPICS, [("a", 0, "")]))
+        assert delete(mut a, ["a"]) == .Ok([ok("a")])
+        assert one.requests()?.len() == 3
+
+        // The answer does not have the topic.
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(changed(DELETE_TOPICS, [("b", 0, "")]))
+        assert delete(mut a, ["a"]) == .Err(.Malformed)
+        assert one.requests()?.len() == 2
+
+        // Kafka does not answer the request, so it can have deleted the topic.
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        assert delete(mut a, ["a"]) == .Err(.TimedOut)
+        assert one.requests()?.len() == 2
+    }
+}
+
+test "the admin client does not use a closed connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+
+        // If the client sent the request, it could not know if Kafka deleted the topic.
+        std.sys.Net.shutdown_write(one.fd)?
+        for _ in 0..20 { two.answer(metadata_with(TOPIC_ID, [1, 1])) }
+        assert delete(mut a, ["a"]) == .Err(.HostNotFound)
+        assert one.requests()?.is_empty() && !two.requests()?.is_empty()
+
+        std.sys.Net.shutdown_write(two.fd)?
+        let error: Option<Error> = try {
+            let _ = a.metadata(["a"])?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.HostNotFound) && two.requests()?.is_empty()
+    }
+}
+
+test "the admin client does not try again after a wrong answer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        a.cluster.nodes.truncate(1)
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let wrong = metadata_with(TOPIC_ID, [1, 1])
+        wrong.push(0)
+        one.answer(wrong)
+        assert delete(mut a, ["a"]) == .Err(.Malformed)
+        assert one.requests()?.len() == 1
+    }
+}
+
+test "calls that do not need Kafka" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        assert create(mut a, []) == .Ok([]) && delete(mut a, []) == .Ok([])
+        assert a.add_partitions([])?.is_empty()
+        // Kafka selects the brokers, or the caller does.
+        assert create(mut a, [NewTopic { name: "a", partitions: .Some(1), brokers: [[1]] }]) == .Err(.InvalidInput)
+        assert create(mut a, [NewTopic { name: "a", replicas: .Some(1), brokers: [[1]] }]) == .Err(.InvalidInput)
+        assert one.requests()?.is_empty()
+
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        assert a.metadata([])?.topics.len() == 1
+        // Null is all topics.
+        assert one.requests()? == [(METADATA, b"\x00\x00\x00\x00".to_vec())]
+    }
+}

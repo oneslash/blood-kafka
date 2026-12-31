@@ -1,0 +1,270 @@
+/// Creates, changes and deletes topics.
+namespace kafka
+
+priv const CREATE_TOPICS: i16 = 19
+priv const DELETE_TOPICS: i16 = 20
+priv const CREATE_PARTITIONS: i16 = 37
+priv const NOT_CONTROLLER: i16 = 41
+
+pub struct AdminConfig {
+    /// Some brokers of the cluster, for example "localhost:9092" or "[::1]:9092".
+    pub hosts: Vec<str>,
+    pub connection: Config = Config {},
+}
+
+/// For `Admin.create_topics`.
+pub struct NewTopic {
+    pub name: str,
+    /// `.None` is the default of the brokers.
+    pub partitions: Option<i32> = .None,
+    /// How many brokers have a copy of each partition. `.None` is the default of the brokers.
+    pub replicas: Option<i16> = .None,
+    /// Selects the brokers of each partition, for example `[[1, 2], [2, 1]]` for two partitions. The first one
+    /// is the preferred leader. If it is empty, Kafka selects them. If not, `partitions` and `replicas` must be
+    /// `.None`.
+    pub brokers: Vec<Vec<i32>> = [],
+    /// The name and the value of each setting, for example `("retention.ms", "86400000")`. The other settings
+    /// have the defaults of the brokers.
+    pub settings: Vec<(str, str)> = [],
+}
+
+/// For `Admin.add_partitions`.
+pub struct MorePartitions {
+    pub topic: str,
+    /// The number of partitions after the change, with the old ones.
+    pub total: i32,
+    /// Selects the brokers of each new partition, as in `NewTopic`. If it is empty, Kafka selects them.
+    pub brokers: Vec<Vec<i32>> = [],
+}
+
+/// If Kafka makes the change.
+@derive(Copy, Eq, Show)
+pub enum AdminMode {
+    Apply,
+    /// Kafka only says what would happen, and changes nothing.
+    OnlyCheck,
+}
+
+/// Why Kafka did not change a topic.
+@derive(Eq, Show)
+pub struct TopicError {
+    /// The error code of Kafka, for example 36 if the topic exists, or 3 if it does not exist.
+    pub code: i16,
+    /// The text of Kafka. It can be empty.
+    pub message: str,
+}
+
+@derive(Eq, Show)
+pub struct TopicResult {
+    pub topic: str,
+    /// `.None` if it worked.
+    pub error: Option<TopicError>,
+}
+
+/// An open admin client. Close it with `close`.
+///
+/// Each function that changes topics returns one result for each topic, in the order of the call. Some topics can
+/// fail while Kafka changes the others.
+///
+/// If such a function fails with an error, for example `TimedOut` or `Closed`, you cannot know if Kafka did the
+/// work, because it sends the request only one time. If you call it again, a topic of the first call can fail with
+/// "exists" (36), or with "unknown topic" (3) after `delete_topics`. The same is true for a topic that fails with 7
+/// (Kafka needed too much time).
+///
+/// After a change, it can take a moment until all brokers know it.
+pub linear struct Admin {
+    priv cluster: Cluster,
+}
+
+/// Connects to one of the hosts, in at most `connection.timeout_ms`.
+pub fn Admin.open(move config: AdminConfig) -> Admin
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let AdminConfig { hosts, connection } = move config
+    let a = Admin { cluster: Cluster.new(hosts, move connection)? }
+    a.cluster.connect(a.until()) catch { e => {
+        a.close()
+        fail e
+    } }
+    a
+}
+
+pub fn Admin.close(move a: Admin) needs { std.sys.Net, std.sys.Poll } {
+    let Admin { cluster } = move a
+    cluster.close()
+}
+
+/// Gets the brokers and the named topics, for example to see if a topic exists. No names means all topics. Each
+/// topic has its own error code.
+pub fn Admin.metadata(mut a: Admin, names: [str]) -> Metadata
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    a.cluster.check_peers()
+    a.cluster.metadata(names, a.until())?
+}
+
+/// Creates topics. Kafka does not change a topic that exists: its result has the error code 36.
+pub fn Admin.create_topics(mut a: Admin, topics: [NewTopic], mode: AdminMode = .Apply) -> Vec<TopicResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let names: Vec<str> = []
+    for t in topics {
+        if !t.brokers.is_empty() && (t.partitions is .Some(_) || t.replicas is .Some(_)) { fail .InvalidInput }
+        names.push(t.name.clone())
+    }
+    let w = std.bytes.Bytes.new()
+    write_new_topics(mut w, topics)
+    a.change(CREATE_TOPICS, names, w.view_of(), .Some(mode))?
+}
+
+/// Deletes the topics with all their records. This cannot be undone.
+pub fn Admin.delete_topics(mut a: Admin, names: [str]) -> Vec<TopicResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let w = std.bytes.Bytes.new()
+    write_deleted_topics(mut w, names)
+    a.change(DELETE_TOPICS, names, w.view_of(), .None)?
+}
+
+/// Adds partitions to topics. Kafka cannot remove them later. With more partitions, new records with the same key can go to another partition
+/// than the old ones.
+pub fn Admin.add_partitions(mut a: Admin, topics: [MorePartitions], mode: AdminMode = .Apply) -> Vec<TopicResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let names: Vec<str> = []
+    for t in topics { names.push(t.topic.clone()) }
+    let w = std.bytes.Bytes.new()
+    write_more_partitions(mut w, topics)
+    a.change(CREATE_PARTITIONS, names, w.view_of(), .Some(mode))?
+}
+
+priv fn Admin.until(a: Admin) -> u64 needs { std.sys.Clock } {
+    deadline_after(a.cluster.config.timeout_ms.to_u64())
+}
+
+/// Sends the request to the controller. `topics` is the first part of the body.
+priv fn Admin.change(mut a: Admin, api_key: i16, names: [str], topics: [u8], mode: Option<AdminMode>) -> Vec<TopicResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if names.is_empty() { return [] }
+    let until = a.until()
+    a.cluster.check_peers()
+    loop {
+        // Kafka did nothing until now, so all errors here are safe for a new try.
+        let found: Result<u64, Error> = try { .Ok(a.cluster.controller(end_of_try(until))?) } catch { e => .Err(e) }
+        match found {
+            .Ok(i) => {
+                a.cluster.peers[i].conn.until = until
+                let all = a.cluster.peers[i].conn.change_topics(api_key, topics, mode)?
+                let results = in_order(names, all)?
+                // The controller moved to another broker, which did not get the request.
+                let moved = results.find_index({ r => !(r.error is .Some(e) && e.code == NOT_CONTROLLER) }) is .None
+                if !moved || !can_wait(until) { return results }
+            }
+            .Err(e) => if !can_retry(e) || !can_wait(until) { fail e }
+        }
+        sleep_until(deadline_after(TRY_AGAIN_MS))
+    }
+}
+
+/// Kafka can send the results in another order.
+priv fn in_order(names: [str], all: Vec<TopicResult>) -> Vec<TopicResult> fails { Error } {
+    let results: Vec<TopicResult> = []
+    for name in names {
+        let .Some(i) = all.find_index { r => r.topic == name } else { fail .Malformed }
+        results.push(all[i].clone())
+    }
+    results
+}
+
+priv fn write_brokers(mut w: std.bytes.Bytes, brokers: Vec<i32>) {
+    write_len(mut w, brokers.len())
+    for id in brokers { write_i32(mut w, id) }
+}
+
+/// The topics of CreateTopics, v7.
+priv fn write_new_topics(mut w: std.bytes.Bytes, topics: [NewTopic]) {
+    write_len(mut w, topics.len())
+    for t in topics {
+        write_bytes(mut w, t.name)
+        write_i32(mut w, t.partitions ?? -1)
+        write_i16(mut w, t.replicas ?? -1)
+        write_len(mut w, t.brokers.len())
+        for partition in 0..t.brokers.len() {
+            write_i32(mut w, partition.to_i32())
+            write_brokers(mut w, t.brokers[partition])
+            write_no_tags(mut w)
+        }
+        write_len(mut w, t.settings.len())
+        for (name, value) in t.settings {
+            write_bytes(mut w, name)
+            write_bytes(mut w, value)
+            write_no_tags(mut w)
+        }
+        write_no_tags(mut w)
+    }
+}
+
+/// The topics of DeleteTopics, v6.
+priv fn write_deleted_topics(mut w: std.bytes.Bytes, names: [str]) {
+    write_len(mut w, names.len())
+    for name in names {
+        write_bytes(mut w, name)
+        w.push_bytes(NO_TOPIC_ID)
+        write_no_tags(mut w)
+    }
+}
+
+/// The topics of CreatePartitions, v3.
+priv fn write_more_partitions(mut w: std.bytes.Bytes, topics: [MorePartitions]) {
+    write_len(mut w, topics.len())
+    for t in topics {
+        write_bytes(mut w, t.topic)
+        write_i32(mut w, t.total)
+        if t.brokers.is_empty() {
+            write_null(mut w)
+        } else {
+            write_len(mut w, t.brokers.len())
+            for brokers in t.brokers {
+                write_brokers(mut w, brokers)
+                write_no_tags(mut w)
+            }
+        }
+        write_no_tags(mut w)
+    }
+}
+
+/// The answer to CreateTopics v7, DeleteTopics v6 and CreatePartitions v3.
+priv fn decode_topic_results(api_key: i16, frame: [u8]) -> Vec<TopicResult> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let results: Vec<TopicResult> = []
+    for _ in 0..read_len(mut r)? {
+        let topic = read_string(frame, mut r)?
+        if api_key != CREATE_PARTITIONS { let _ = read_topic_id(mut r)? }
+        let code = read_i16(mut r)?
+        let message = read_nullable_string(frame, mut r)? ?? ""
+        if api_key == CREATE_TOPICS {
+            let _partitions = read_i32(mut r)?
+            let _replicas = read_i16(mut r)?
+            for _ in 0..read_compact_len(mut r)? ?? 0 {
+                skip_nullable(mut r)? // name
+                skip_nullable(mut r)? // value
+                let _ = read_span(mut r, 3)? // read-only, source, sensitive
+                skip_tags(mut r)?
+            }
+        }
+        skip_tags(mut r)?
+        let error: Option<TopicError> = if code == 0 { .None } else { .Some(TopicError { code, message: move message }) }
+        results.push(TopicResult { topic: move topic, error: move error })
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    results
+}

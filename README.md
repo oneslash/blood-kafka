@@ -1,7 +1,7 @@
 # blood-kafka
 
 A client for [Apache Kafka](https://kafka.apache.org/) in pure [Blood](https://github.com/anomalyco/blood),
-without C libraries. It has a producer and a consumer.
+without C libraries. It has a producer, a consumer and an admin client for topics.
 
 > [!WARNING]
 > **Do not use this in production yet.** Blood is a very new language and still changes, its TLS
@@ -17,6 +17,7 @@ without C libraries. It has a producer and a consumer.
   transaction.
 - **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. Kafka can share the
   partitions between the consumers of a group (Kafka 4.0 or newer), or you choose them.
+- **Topics**: an admin client creates and deletes topics, and adds partitions.
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
@@ -335,6 +336,48 @@ pub fn main()
   the transaction ends. A new producer with the same `transactional_id` ends it at once. If there is none,
   Kafka does it after `transaction_timeout_ms`. If this takes longer than `connection.timeout_ms`, `open` or
   `poll` fails with `Broker(88)`, and you can call it again.
+
+## Create and delete topics
+
+```blood
+namespace app
+
+pub fn app.main()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { kafka.Error }
+{
+    let admin = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:9092"] })?
+    defer admin.close()
+
+    let topics = [
+        kafka.NewTopic {
+            name: "orders",
+            partitions: .Some(6),
+            replicas: .Some(3),
+            settings: [("retention.ms", "86400000")],
+        },
+        // With the defaults of the brokers.
+        kafka.NewTopic { name: "sizes" },
+    ]
+    for r in admin.create_topics(topics)? {
+        match r.error {
+            .None => std.sys.Stdio.eprintln("${r.topic} is new"),
+            // It exists already.
+            .Some(e) => if e.code != 36 { std.sys.Stdio.eprintln("${r.topic}: ${e.message} (${e.code})") }
+        }
+    }
+}
+```
+
+- `delete_topics(["orders"])` deletes topics with all their records.
+- `add_partitions([kafka.MorePartitions { topic: "orders", total: 12 }])` adds partitions. After this, new records
+  with the same key can go to another partition than the old ones.
+- `create_topics(topics, .OnlyCheck)` and `add_partitions(topics, .OnlyCheck)` change nothing. Kafka only says what
+  would happen.
+- `metadata(["orders"])` returns the partitions of a topic, and `metadata([])` returns all topics.
+- If a call fails with an error like `TimedOut` or `Closed`, Kafka can have done the work. Then the same call again
+  can say that a topic exists (36), or that it does not exist (3) after `delete_topics`.
+- After a change, it can take a moment until all brokers know it.
 
 ## Monitoring
 
