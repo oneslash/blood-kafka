@@ -1,5 +1,5 @@
-/// ListOffsets v6, FindCoordinator v4, OffsetFetch v8 and v9, and OffsetCommit v8 to v10. All brokers that
-/// this client supports have the first version of each. OffsetCommit v10 has topic IDs, so Kafka refuses an
+/// ListOffsets v6, FindCoordinator v4, OffsetFetch v8 and v9, OffsetCommit v8 to v10, and OffsetDelete v0. All brokers
+/// that this client supports have the first version of each. OffsetCommit v10 has topic IDs, so Kafka refuses an
 /// offset for a topic that was deleted and created again.
 namespace kafka
 
@@ -7,6 +7,8 @@ priv const LIST_OFFSETS: i16 = 2
 priv const OFFSET_COMMIT: i16 = 8
 priv const OFFSET_FETCH: i16 = 9
 priv const FIND_COORDINATOR: i16 = 10
+/// Its only version has the old format, without tags.
+priv const OFFSET_DELETE: i16 = 47
 
 /// From this version of OffsetFetch and OffsetCommit, Kafka knows the members that share partitions.
 priv const FIRST_MEMBER_VERSION: i16 = 9
@@ -205,6 +207,42 @@ priv fn decode_offset_commit(version: i16, frame: [u8]) -> Vec<OffsetResult> fai
     results
 }
 
+priv fn write_offset_delete(mut w: std.bytes.Bytes, group: str, partitions: [PartitionOffset]) {
+    write_classic_string(mut w, group)
+    let topics = by_topic(partitions)
+    write_i32(mut w, topics.len().to_i32())
+    for t in topics {
+        write_classic_string(mut w, partitions[t[0]].topic.name)
+        write_i32(mut w, t.len().to_i32())
+        for i in t { write_i32(mut w, partitions[i].partition) }
+    }
+}
+
+/// An error for the group is the result of all `partitions`, because Kafka does not list them then.
+priv fn decode_offset_delete(partitions: [PartitionOffset], frame: [u8]) -> Vec<OffsetResult> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    let _correlation_id = read_i32(mut r)?
+    let group_code = read_i16(mut r)?
+    let _throttle_time_ms = read_i32(mut r)?
+    let results: Vec<OffsetResult> = []
+    for _ in 0..read_count(mut r)? {
+        let topic: TopicKey = .Name(read_classic_string(frame, mut r)?)
+        for _ in 0..read_count(mut r)? {
+            let partition = read_i32(mut r)?
+            let error_code = read_i16(mut r)?
+            results.push(OffsetResult { topic: topic.clone(), partition, error_code, offset: -1 })
+        }
+    }
+    if !r.is_empty() { fail .Malformed }
+    if group_code == 0 { return results }
+    let refused: Vec<OffsetResult> = []
+    for p in partitions {
+        let topic: TopicKey = .Name(p.topic.name.clone())
+        refused.push(OffsetResult { topic: move topic, partition: p.partition, error_code: group_code, offset: -1 })
+    }
+    refused
+}
+
 priv fn address(move host: str, port: i32) -> Address fails { Error } {
     if port < 1 || port > 65_535 { fail .Malformed }
     Address { host: move host, port: port.to_u16() }
@@ -224,14 +262,7 @@ priv fn write_topics(
     partitions: [PartitionOffset],
     write: (mut std.bytes.Bytes, PartitionOffset) -> (),
 ) {
-    // The indexes of the partitions of each topic.
-    let topics: Vec<Vec<u64>> = []
-    for i in 0..partitions.len() {
-        match topics.find_index({ t => partitions[t[0]].topic == partitions[i].topic }) {
-            .Some(t) => topics[t].push(i),
-            .None => topics.push([i]),
-        }
-    }
+    let topics = by_topic(partitions)
     write_len(mut w, topics.len())
     for t in topics {
         let topic = partitions[t[0]].topic
@@ -240,6 +271,18 @@ priv fn write_topics(
         for i in t { write(mut w, partitions[i]) }
         write_no_tags(mut w)
     }
+}
+
+/// The indexes of the partitions of each topic.
+priv fn by_topic(partitions: [PartitionOffset]) -> Vec<Vec<u64>> {
+    let topics: Vec<Vec<u64>> = []
+    for i in 0..partitions.len() {
+        match topics.find_index({ t => partitions[t[0]].topic == partitions[i].topic }) {
+            .Some(t) => topics[t].push(i),
+            .None => topics.push([i]),
+        }
+    }
+    topics
 }
 
 /// An array of topics in the response of this API.

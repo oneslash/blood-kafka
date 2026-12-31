@@ -460,23 +460,13 @@ priv fn classic_assignment(data: [u8]) -> Vec<MemberTopic> fails { Error } {
     if read_i16(mut r)? < 0 { fail .Malformed } // the version
     let topics: Vec<MemberTopic> = []
     for _ in 0..read_count(mut r)? {
-        let size = read_i16(mut r)?
-        if size < 0 { fail .Malformed }
-        let s = read_span(mut r, size.to_u64())?
-        let topic = std.text.from_utf8_slice(data[s.from..s.to]) catch { std.Malformed { .. } => fail Error.Malformed }
+        let topic = read_classic_string(data, mut r)?
         let partitions: Vec<i32> = []
         for _ in 0..read_count(mut r)? { partitions.push(read_i32(mut r)?) }
         topics.push(MemberTopic { topic: move topic, partitions: move partitions })
     }
     // Newer versions can have more fields.
     topics
-}
-
-/// The length of an array in the old format.
-priv fn read_count(mut r: std.bytes.Reader) -> i32 fails { Error } {
-    let count = read_i32(mut r)?
-    if count < 0 { fail .Malformed }
-    count
 }
 
 priv fn described(move group: str, move state: str, move members: Vec<GroupMember>, move error: Option<AdminError>)

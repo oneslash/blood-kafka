@@ -443,6 +443,18 @@ fn Connection.offset_commit(
     decode_offset_commit(version, c.round_trip(move w, 0)?)?
 }
 
+/// Deletes saved offsets of the group. This broker must be its coordinator. The offsets in `partitions` are not used,
+/// and the topics can be without an ID.
+fn Connection.offset_delete(mut c: Connection, group: str, partitions: [PartitionOffset]) -> Vec<OffsetResult>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, OFFSET_DELETE, 0, 0)?
+    let w = c.request_v1(OFFSET_DELETE, version)
+    write_offset_delete(mut w, group, partitions)
+    decode_offset_delete(partitions, c.round_trip(move w, 0)?)?
+}
+
 /// Creates or deletes topics, adds partitions, or changes settings. `topics` is the first part of the body. This
 /// broker must be the controller.
 fn Connection.change_topics(mut c: Connection, api_key: i16, topics: [u8], mode: Option<AdminMode>) -> Vec<TopicResult>
@@ -579,8 +591,7 @@ fn Connection.request_v1(c: Connection, api_key: i16, version: i16) -> std.bytes
     write_i16(mut w, version)
     write_i32(mut w, c.next_id)
     // The client ID is a classic string in all header versions.
-    write_i16(mut w, c.client_id.len().to_i16())
-    w.push_str(c.client_id)
+    write_classic_string(mut w, c.client_id)
     w
 }
 

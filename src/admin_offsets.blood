@@ -11,15 +11,15 @@ pub struct GroupOffset {
     pub offset: i64,
 }
 
-/// From `Admin.set_group_offsets`.
+/// From `Admin.set_group_offsets` and `Admin.delete_group_offsets`.
 @derive(Eq, Show)
 pub struct GroupOffsetResult {
     pub topic: str,
     pub partition: i32,
     /// `.None` if it worked. For example `Broker(25)` if the group has members, or `Broker(3)` if the partition does
-    /// not exist.
+    /// not exist. For a delete, `Broker(86)` if a member of the group reads the topic.
     ///
-    /// After `Broker(7)`, `Broker(15)` or `Broker(16)`, Kafka can have saved the offset.
+    /// After `Broker(7)`, `Broker(15)` or `Broker(16)`, Kafka can have made the change.
     pub error: Option<Error>,
 }
 
@@ -33,6 +33,13 @@ pub fn Admin.group_offsets(mut a: Admin, group: str) -> Vec<GroupOffset>
     fails { Error }
 {
     let until = a.until()
+    a.group_offsets_until(group, until)?
+}
+
+priv fn Admin.group_offsets_until(mut a: Admin, group: str, until: u64) -> Vec<GroupOffset>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
     loop {
         try {
             let i = a.coordinator_peer(group, until)?
@@ -71,14 +78,70 @@ pub fn Admin.set_group_offsets(mut a: Admin, group: str, offsets: [GroupOffset])
     }
     if wanted.is_empty() { return [] }
     let until = a.until()
+    a.change_offsets(group, wanted, .Save, until)?
+}
+
+/// Deletes all saved offsets of a group for these topics, for example if the group does not read a topic any more. This
+/// cannot be undone. The next consumer of the group that reads such a topic starts as `ConsumerConfig.start` says.
+///
+/// Kafka refuses this with `Broker(86)` while a member of the group reads the topic. The other members can stay. But a
+/// consumer without `share_partitions` is not a member, so first stop it: its next commit saves an offset again. If the
+/// members are not consumers, for example in Kafka Connect, Kafka refuses all topics with `Broker(68)`.
+///
+/// This function first reads the offsets, like `group_offsets`, and then deletes them. It does not delete an offset that
+/// is only in an open transaction, or the first offset of a partition if it comes during the call.
+///
+/// Returns one result for each offset that it found, sorted by topic and partition. So the list is empty if the group
+/// does not exist, if it has no offsets for these topics, or if you may not see the topics. If another program deletes
+/// the group or a topic during the call, the error is `Broker(69)` or `Broker(3)`.
+///
+/// If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have deleted the offsets, and this
+/// function does not send the request again. You can call it again if the group did not start to read the topic since
+/// then.
+///
+/// If the group moves to another broker during the call, there is a new try, although in rare cases the first broker
+/// already deleted the offsets. Then the result can be `Broker(69)`, or the new try deletes offsets that are newer.
+pub fn Admin.delete_group_offsets(mut a: Admin, group: str, topics: [str]) -> Vec<GroupOffsetResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let names = without_copies(topics)
+    if names.is_empty() { return [] }
+    let until = a.until()
+    let wanted: Vec<PartitionOffset> = []
+    for o in a.group_offsets_until(group, until)? {
+        if !names.contains(o.topic) { continue }
+        let topic = Topic { name: o.topic.clone(), id: NO_TOPIC_ID }
+        wanted.push(PartitionOffset { topic: move topic, partition: o.partition, offset: o.offset })
+    }
+    if wanted.is_empty() { return [] }
+    a.change_offsets(group, wanted, .Delete, until)?
+}
+
+@derive(Copy)
+priv enum OffsetChange {
+    Save,
+    Delete,
+}
+
+/// One result for each partition in `wanted`, in the same order.
+priv fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset], change: OffsetChange, until: u64)
+    -> Vec<GroupOffsetResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
     loop {
         // Kafka did nothing until now, so all errors here are safe for a new try.
         let found: Result<u64, Error> = try { .Ok(a.coordinator_peer(group, until)?) } catch { e => .Err(e) }
         match found {
             .Ok(i) => {
                 a.cluster.peers[i].conn.until = until
-                let results = offset_results(wanted, a.cluster.peers[i].conn.offset_commit(group, .None, wanted)?)?
-                // Not after 7 and 15: Kafka uses them if it needed too much time, and it can still save the offsets.
+                let answers = match change {
+                    .Save => a.cluster.peers[i].conn.offset_commit(group, .None, wanted)?,
+                    .Delete => a.cluster.peers[i].conn.offset_delete(group, wanted)?,
+                }
+                let results = offset_results(wanted, answers)?
+                // Not after 7 and 15: Kafka uses them if it needed too much time, and it can still make the change.
                 let moving = results.find_index({ r =>
                     r.error is .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS | NOT_COORDINATOR))
                 }) is .Some(_)

@@ -4,7 +4,8 @@ namespace broker_tests
 priv const NON_EMPTY_GROUP: i16 = 68
 priv const GROUP_ID_NOT_FOUND: i16 = 69
 
-/// Three groups on one topic: one only saves offsets, one has a Java consumer, and one has our consumer.
+/// Three groups that read one topic: one only saves offsets, one has a Java consumer, and one has our consumer. The
+/// last two also have offsets for a topic that they do not read any more.
 priv fn test_groups(can_share: bool)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
@@ -12,12 +13,14 @@ priv fn test_groups(can_share: bool)
     let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
     defer a.close()
     let topic = kafka.NewTopic { name: "admin-h", partitions: .Some(3), replicas: .Some(2) }
-    check_results(a.create_topics([topic])?, [(0, "admin-h")])
+    let old = kafka.NewTopic { name: "admin-old", partitions: .Some(2), replicas: .Some(2) }
+    check_results(a.create_topics([topic, old])?, [(0, "admin-h"), (0, "admin-old")])
     // The next clients can ask any broker, so both must know the topic.
     for host in ["localhost:19092", "localhost:19093"] {
         let b = kafka.Admin.open(kafka.AdminConfig { hosts: [host.clone()] })?
         defer b.close()
         let _ = leaders_after(mut b, "admin-h", 3)?
+        let _ = leaders_after(mut b, "admin-old", 2)?
     }
     {
         let p = open_producer()?
@@ -28,6 +31,7 @@ priv fn test_groups(can_share: bool)
         let _ = read(mut c, 30)?
         c.commit()?
     }
+    check_offsets(a.set_group_offsets("admin-java", old_offsets())?, [0, 0], "admin-old")
     // The file has the process ID, so that we can stop the consumer.
     let java = "${TOOLS}/kafka-console-consumer.sh ${SERVER} --topic admin-h --group admin-java"
     let _ = in_container("nohup ${java} >/dev/null 2>&1 & echo $$! >/tmp/admin-java")?
@@ -48,7 +52,8 @@ priv fn test_groups(can_share: bool)
         // Also in a group of the new kind, if it has no members.
         let start = [kafka.GroupOffset { topic: "admin-h", partition: 2, offset: 4 }]
         check_offsets(a.set_group_offsets("admin-new", start)?, [0])
-        assert a.group_offsets("admin-new")? == start.to_vec()
+        let now = a.group_offsets("admin-new")?
+        assert now.len() == 3 && now[2] == start[0]
         names = ["admin-java", "admin-new", "admin-saved"].to_vec()
     }
     let listed: Vec<str> = []
@@ -76,7 +81,7 @@ priv fn test_groups(can_share: bool)
     if can_share { check_groups(a.delete_groups(["admin-new"]), [(0, "admin-new")]) }
     for d in a.describe_groups(names)? { assert d.error is .Some(e) && e.code == GROUP_ID_NOT_FOUND }
     for g in a.groups()? { assert !std.text.starts_with(g.name, "admin-") }
-    check_results(a.delete_topics(["admin-h"])?, [(0, "admin-h")])
+    check_results(a.delete_topics(["admin-h", "admin-old"])?, [(0, "admin-h"), (0, "admin-old")])
 }
 
 /// Reads and changes the offsets of a group that has read all 30 records of the topic, and of a group with a member.
@@ -119,15 +124,53 @@ priv fn test_group_offsets(mut a: kafka.Admin)
     check_offsets(a.set_group_offsets("admin-java", back)?, [25])
     check_offsets(a.set_group_offsets("admin-made", saved)?, [0, 0, 0])
     assert a.group_offsets("admin-made")? == saved
+    check_offsets(a.set_group_offsets("admin-made", old_offsets())?, [0, 0], "admin-old")
+    assert a.delete_group_offsets("admin-made", ["admin-none"])?.is_empty()
+    check_offsets(a.delete_group_offsets("admin-made", ["admin-old"])?, [0, 0], "admin-old")
+    assert a.group_offsets("admin-made")? == saved
     check_groups(a.delete_groups(["admin-made"]), [(0, "admin-made")])
     assert a.group_offsets("admin-made")?.is_empty()
+    assert a.delete_group_offsets("admin-made", ["admin-h"])?.is_empty()
+
+    // The Java consumer saves its offsets every 5 seconds.
+    for _ in 0..200 {
+        if a.group_offsets("admin-java")?.len() == 5 { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    delete_old_offsets(mut a, "admin-java")?
 }
 
-priv fn check_offsets(results: Vec<kafka.GroupOffsetResult>, codes: [i16]) needs { std.sys.Stdio } {
+/// The group has a member that reads "admin-h", and offsets for both topics.
+priv fn delete_old_offsets(mut a: kafka.Admin, group: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { kafka.Error }
+{
+    let before = a.group_offsets(group)?
+    assert before.len() == 5 && before[3..] == old_offsets()
+    // 86: a member reads the topic.
+    let results = a.delete_group_offsets(group, ["admin-old", "admin-h"])?
+    assert results.len() == 5
+    check_offsets(results[..3].to_vec(), [86, 86, 86])
+    check_offsets(results[3..].to_vec(), [0, 0], "admin-old")
+    let after = a.group_offsets(group)?
+    assert after.len() == 3
+    for o in after { assert o.topic == "admin-h" }
+}
+
+priv fn old_offsets() -> Vec<kafka.GroupOffset> {
+    [
+        kafka.GroupOffset { topic: "admin-old", partition: 0, offset: 0 },
+        kafka.GroupOffset { topic: "admin-old", partition: 1, offset: 0 },
+    ]
+}
+
+priv fn check_offsets(results: Vec<kafka.GroupOffsetResult>, codes: [i16], topic: str = "admin-h")
+    needs { std.sys.Stdio }
+{
     let same = results.len() == codes.len()
     for i in 0..std.num.min(results.len(), codes.len()) {
         let error: Option<kafka.Error> = if codes[i] == 0 { .None } else { .Some(.Broker(codes[i])) }
-        same = same && results[i].topic == "admin-h" && results[i].error == error
+        same = same && results[i].topic == topic && results[i].error == error
     }
     if !same { for r in results { std.sys.Stdio.eprintln("${r}") } }
     assert same
@@ -136,8 +179,9 @@ priv fn check_offsets(results: Vec<kafka.GroupOffsetResult>, codes: [i16]) needs
 /// Kafka shares the partitions of this group.
 priv fn our_group(mut a: kafka.Admin)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { kafka.Error }
+    fails { kafka.Error, kafka.PollError }
 {
+    check_offsets(a.set_group_offsets("admin-new", old_offsets())?, [0, 0], "admin-old")
     let c = kafka.Consumer.open(kafka.ConsumerConfig {
         hosts: ["localhost:19092"],
         topics: [kafka.ConsumerTopic { name: "admin-h" }],
@@ -158,6 +202,9 @@ priv fn our_group(mut a: kafka.Admin)
     check_groups(a.delete_groups(["admin-new"]), [(NON_EMPTY_GROUP, "admin-new")])
     let start = [kafka.GroupOffset { topic: "admin-h", partition: 2, offset: 4 }]
     check_offsets(a.set_group_offsets("admin-new", start)?, [25])
+    let _ = read(mut c, 30)?
+    c.commit()?
+    delete_old_offsets(mut a, "admin-new")?
 }
 
 /// Waits until the members of the group have this number of partitions.

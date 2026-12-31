@@ -366,6 +366,211 @@ test "the versions for the offsets of a group" {
     }
 }
 
+/// OffsetDelete. For each partition its topic and the error code.
+priv fn offsets_deleted(group_code: i16, partitions: [(str, i32, i16)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_i16(mut w, group_code)
+    write_i32(mut w, 0) // throttle time
+    write_i32(mut w, partitions.len().to_i32())
+    for (topic, partition, code) in partitions {
+        write_classic_string(mut w, topic)
+        write_i32(mut w, 1)
+        write_i32(mut w, partition)
+        write_i16(mut w, code)
+    }
+    w.into_vec()
+}
+
+priv fn delete_error_of(mut a: Admin, topics: [str]) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let _ = a.delete_group_offsets("g", topics)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "delete the offsets of topics" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        for _ in 0..2 { one.answer(coordinators([("g", 2, 0)])) }
+        two.answer(all_saved([("u", 0, 7, 0), ("t", 258, 1, 0), ("x", 0, 1, 0), ("t", 2, 5, 0), ("t", 3, -1, 0)], 0))
+        // Kafka has no order. A member still reads "u".
+        two.answer(offsets_deleted(0, [("u", 0, 86), ("t", 258, 0), ("t", 2, 3)]))
+        let results = a.delete_group_offsets("g", ["u", "t", "u", "y"])?
+        assert results == [change("t", 2, 3), change("t", 258, 0), change("u", 0, 86)]
+        assert one.requests()?.len() == 2
+        let sent = two.requests_with_version()?
+        // Only the partitions with an offset, and not "x".
+        let body = b"\x00\x01g\x00\x00\x00\x02\x00\x01t\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x01\x02\x00\x01u\x00\x00\x00\x01\x00\x00\x00\x00"
+        assert sent.len() == 2 && sent[0].0 == OFFSET_FETCH && sent[1] == (OFFSET_DELETE, 0, body.to_vec())
+
+        // Nothing to delete.
+        assert a.delete_group_offsets("g", [])?.is_empty()
+        assert one.requests()?.is_empty()
+        for saved in [all_saved([], 0), all_saved([("x", 0, 1, 0), ("t", 0, -1, 0)], 0)] {
+            one.answer(coordinators([("g", 2, 0)]))
+            two.answer(saved)
+            assert a.delete_group_offsets("g", ["t"])?.is_empty()
+            assert one.requests()?.len() == 1 && two.requests()?.len() == 1
+        }
+    }
+}
+
+test "errors when offsets are deleted" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // We may not read the offsets, so there is no second request.
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(all_saved([], 30))
+        assert delete_error_of(mut a, ["t"]) == .Some(.Broker(30))
+        assert one.requests()?.len() == 2
+        // Errors for the group. With 68, its members are not consumers. After 7 and 15, Kafka can still do it.
+        for code in [30i16, 68, 69, REQUEST_TIMED_OUT, COORDINATOR_NOT_AVAILABLE] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(all_saved([("t", 0, 5, 0), ("t", 1, 5, 0)], 0))
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(offsets_deleted(code, []))
+            assert a.delete_group_offsets("g", ["t"])? == [change("t", 0, code), change("t", 1, code)]
+            assert one.requests()?.len() == 4
+        }
+        // The last two have a wrong length: of the list, and of the name.
+        let count = b"\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff".to_vec()
+        let name = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\xff\xff\x00\x00\x00\x00".to_vec()
+        let long = offsets_deleted(0, [("t", 0, 0), ("t", 1, 0)])
+        long.push(0)
+        for answer in [
+            offsets_deleted(0, [("t", 0, 0)]),
+            offsets_deleted(0, [("t", 0, 0), ("t", 2, 0)]),
+            offsets_deleted(0, [("t", 0, 0), ("u", 1, 0)]),
+            offsets_deleted(0, [("t", 0, 0), ("t", 1, 0), ("t", 2, 0)]),
+            long,
+            count,
+            name,
+        ] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(all_saved([("t", 0, 5, 0), ("t", 1, 5, 0)], 0))
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(answer)
+            assert delete_error_of(mut a, ["t"]) == .Some(.Malformed)
+        }
+    }
+}
+
+test "new tries when offsets are deleted" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        for code in [COORDINATOR_LOAD_IN_PROGRESS, NOT_COORDINATOR] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(all_saved([("t", 0, 5, 0)], 0))
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(offsets_deleted(code, []))
+            one.answer(coordinators([("g", 2, 0)]))
+            two.answer(offsets_deleted(0, [("t", 0, 0)]))
+            assert a.delete_group_offsets("g", ["t"])? == [change("t", 0, 0)]
+            assert one.requests()?.len() == 5 && two.requests()?.len() == 1
+        }
+        // Problems before the request to delete.
+        let unknown = coordinators([("g", 0, COORDINATOR_NOT_AVAILABLE)])
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(all_saved([], NOT_COORDINATOR))
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(all_saved([("t", 0, 5, 0)], 0))
+        one.answer(unknown)
+        two.answer(unknown)
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(offsets_deleted(0, [("t", 0, 0)]))
+        assert a.delete_group_offsets("g", ["t"])? == [change("t", 0, 0)]
+        assert one.requests()?.len() == 7 && two.requests()?.len() == 1
+        // Without time for a new try, the results say why.
+        a.cluster.config.timeout_ms = 90
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(all_saved([("t", 0, 5, 0)], 0))
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(offsets_deleted(NOT_COORDINATOR, []))
+        assert a.delete_group_offsets("g", ["t"])? == [change("t", 0, NOT_COORDINATOR)]
+        assert one.requests()?.len() == 4
+    }
+}
+
+test "a lost answer when offsets are deleted" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for closes in [true, false] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            // Broker 1 gets the request but does not answer, and there is time for a new try.
+            a.cluster.peers[0].conn.timeout_ms = 200
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(all_saved([("t", 0, 5, 0)], 0))
+            one.answer(coordinators([("g", 1, 0)]))
+            if closes {
+                std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 50_000_000 })
+                std.sys.Net.shutdown_write(one.fd)?
+                std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            }
+            two.answer(coordinators([("g", 2, 0)]))
+            two.answer(offsets_deleted(0, [("t", 0, 0)]))
+            let start = std.sys.Clock.now()
+            // Kafka can have deleted them, so the request is not sent again.
+            assert delete_error_of(mut a, ["t"]) == .Some(if closes { .Closed } else { .TimedOut })
+            assert std.sys.Clock.now() - start <= 200_000_000
+            assert one.requests()?.len() == 4 && two.requests()?.is_empty()
+        }
+    }
+}
+
+test "the time to delete offsets" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // To read the offsets needs 400 ms of the 1000 ms for the call.
+        a.cluster.config.timeout_ms = 1000
+        one.answer(coordinators([("g", 1, 0)]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 400_000_000 })
+        one.answer(all_saved([("t", 0, 5, 0)], 0))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        one.answer(coordinators([("g", 1, 0)]))
+        let start = std.sys.Clock.now()
+        assert delete_error_of(mut a, ["t"]) == .Some(.TimedOut)
+        assert std.sys.Clock.now() - start == 1_000_000_000
+        assert one.requests()?.len() == 4
+    }
+}
+
+test "a broker that cannot delete offsets" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        for api in mut a.cluster.peers[0].conn.apis { if api.api_key == OFFSET_DELETE { api.min_version = 1 } }
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(all_saved([("t", 0, 5, 0)], 0))
+        one.answer(coordinators([("g", 1, 0)]))
+        assert delete_error_of(mut a, ["t"]) == .Some(.UnsupportedVersion)
+        assert one.requests()?.len() == 3
+    }
+}
+
 test "find the offsets of all partitions" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let a = admin()

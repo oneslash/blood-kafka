@@ -100,6 +100,21 @@ priv fn read_string(frame: [u8], mut r: std.bytes.Reader) -> str fails { Error }
     s
 }
 
+/// A string in the old format.
+priv fn read_classic_string(frame: [u8], mut r: std.bytes.Reader) -> str fails { Error } {
+    let size = read_i16(mut r)?
+    if size < 0 { fail .Malformed }
+    let s = read_span(mut r, size.to_u64())?
+    std.text.from_utf8_slice(frame[s.from..s.to]) catch { std.Malformed { .. } => fail Error.Malformed }
+}
+
+/// The length of an array in the old format.
+priv fn read_count(mut r: std.bytes.Reader) -> i32 fails { Error } {
+    let count = read_i32(mut r)?
+    if count < 0 { fail .Malformed }
+    count
+}
+
 /// Moves past a compact string or compact bytes.
 priv fn skip_nullable(mut r: std.bytes.Reader) fails { Error } {
     let _ = read_span(mut r, read_compact_len(mut r)? ?? 0)?
@@ -114,6 +129,12 @@ priv fn skip_tags(mut r: std.bytes.Reader) fails { Error } {
 }
 
 priv fn write_i16(mut w: std.bytes.Bytes, value: i16) { w.push_u16_be(value.to_u16()) }
+
+/// A string in the old format.
+priv fn write_classic_string(mut w: std.bytes.Bytes, s: str) {
+    write_i16(mut w, s.len().to_i16())
+    w.push_str(s)
+}
 
 priv fn write_i32(mut w: std.bytes.Bytes, value: i32) { w.push_u32_be(value.to_u32()) }
 
