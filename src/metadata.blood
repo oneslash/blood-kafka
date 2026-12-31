@@ -52,7 +52,8 @@ pub struct Metadata {
     pub topics: Vec<TopicMetadata>,
 }
 
-/// Decodes a response frame without its 4-byte length prefix.
+/// Decodes a response frame without its 4-byte length prefix. Fails with `Malformed` if a topic is there two times, or
+/// a partition of a topic.
 pub fn Metadata.decode(version: i16, frame: [u8]) -> Metadata fails { Error } {
     if version < 12 || version > 13 { fail .UnsupportedVersion }
     let r = std.bytes.Reader.new(frame)
@@ -73,8 +74,11 @@ pub fn Metadata.decode(version: i16, frame: [u8]) -> Metadata fails { Error } {
     let controller = read_i32(mut r)?
 
     let topics: Vec<TopicMetadata> = []
+    let names = Set.new<str>()
     for _ in 0..read_len(mut r)? {
-        topics.push(read_topic_metadata(frame, mut r)?)
+        let t = read_topic_metadata(frame, mut r)?
+        if !names.insert(t.topic.name.clone()) { fail .Malformed }
+        topics.push(move t)
     }
     let error_code: i16 = if version >= 13 { read_i16(mut r)? } else { 0 }
     skip_tags(mut r)?
@@ -94,9 +98,11 @@ priv fn read_topic_metadata(frame: [u8], mut r: std.bytes.Reader) -> TopicMetada
     let id = read_topic_id(mut r)?
     let _is_internal = read_u8(mut r)?
     let partitions: Vec<PartitionMetadata> = []
+    let numbers = Set.new<i32>()
     for _ in 0..read_len(mut r)? {
         let partition_error = read_i16(mut r)?
         let partition = read_i32(mut r)?
+        if !numbers.insert(partition) { fail .Malformed }
         let leader = read_i32(mut r)?
         let leader_epoch = read_i32(mut r)?
         let replicas = read_brokers(mut r)?

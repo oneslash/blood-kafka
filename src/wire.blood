@@ -121,8 +121,9 @@ priv fn read_classic_string(frame: [u8], mut r: std.bytes.Reader) -> str fails {
 /// How many bytes the copies of names from this answer can need, for `copy_name`.
 ///
 /// Kafka sends a name one time for many entries, for example for all partitions of a topic, and each entry gets a copy.
-/// Without a limit, a small wrong answer could need all memory. But a topic name has at most 249 bytes, and an entry at
-/// least 6, so the copies of a right answer never need 50 times its size.
+/// Without a limit, a small wrong answer could need all memory. A topic name has at most 249 bytes, and an entry at
+/// least 6, so the copies of topic names in a right answer never need 50 times its size. Error texts and long names in
+/// access rules can need more than that. For them, `MAX_RESPONSE` is large enough.
 priv fn copy_limit(frame: [u8]) -> u64 { std.num.max(MAX_RESPONSE.to_u64(), frame.len() * 50) }
 
 /// A copy of a name from an answer. `left` is the rest of `copy_limit`.

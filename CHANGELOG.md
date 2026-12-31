@@ -19,6 +19,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 - If Kafka gives an error code and then no broker answers until the time limit, the functions of `Admin` return this code. Before, it could fail with `TimedOut`, for example after a change of the settings of a broker that is down. This looked as if Kafka could have made the change.
 - `Admin.delete_groups`, `Admin.set_group_offsets` and `Admin.delete_group_offsets`: if a group moves, Kafka can have made the change (`Broker(16)`). If Kafka refuses the new try, for example with `Broker(30)`, this does not replace the result any more. It looked as if nothing changed.
+- If an answer for `Consumer.poll` has a partition that is wrong or is there two times, the consumer uses nothing of this answer, and the next `poll` reads the records again. Before, it could use a part of it. `Metadata.decode` also refuses an answer that has a topic or a partition two times.
 - A wrong answer with a very long name, for example of a topic with many partitions, could need far too much memory. Now the client refuses it if a name or a text is longer than Kafka allows (32767 bytes), or if the copies of the names need more than 100 MiB and more than 50 times the size of the answer.
 
 ## [0.4.0] - 2026-12-31

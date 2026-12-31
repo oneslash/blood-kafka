@@ -220,6 +220,22 @@ test "the admin client does not use a closed connection" {
     }
 }
 
+test "a question for metadata has each name one time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        a.cluster.nodes.truncate(1)
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        let _ = a.metadata(["b", "a", "b", "a"])?
+        let want = std.bytes.Bytes.new()
+        write_metadata(mut want, ["b", "a"])
+        let requests = one.requests()?
+        assert requests.len() == 1 && requests[0].1 == want.view_of()
+    }
+}
+
 test "the admin client does not try again after a wrong answer" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let a = admin()

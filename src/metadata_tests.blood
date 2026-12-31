@@ -72,6 +72,46 @@ test "the brokers with a copy of a partition" {
     }]
 }
 
+/// Metadata v13 without brokers. Each topic has a name and the numbers of its partitions.
+priv fn metadata_of(topics: [(str, Vec<i32>)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x01")
+    write_len(mut w, topics.len())
+    for (name, partitions) in topics {
+        write_i16(mut w, 0)
+        write_bytes(mut w, name)
+        w.push_bytes(NO_TOPIC_ID)
+        w.push_byte(0)
+        write_len(mut w, partitions.len())
+        for p in partitions {
+            write_i16(mut w, 0)
+            write_i32(mut w, p)
+            write_i32(mut w, 1)
+            write_i32(mut w, 0)
+            w.push_bytes(b"\x01\x01\x01\x00")
+        }
+        w.push_bytes(b"\x80\x00\x00\x00\x00")
+    }
+    w.push_bytes(b"\x00\x00\x00")
+    w.into_vec()
+}
+
+test "Metadata with a topic or a partition two times" {
+    // The order stays, and two topics can have the same partition numbers.
+    let m = Metadata.decode(13, metadata_of([("b", [2, 0, 1]), ("a", [0, 2]), ("B", [])]))?
+    let found: Vec<(str, Vec<i32>)> = []
+    for t in m.topics {
+        let numbers: Vec<i32> = []
+        for p in t.partitions { numbers.push(p.partition) }
+        found.push((t.topic.name.clone(), move numbers))
+    }
+    assert found == [("b", [2, 0, 1]), ("a", [0, 2]), ("B", [])]
+
+    assert metadata_error(13, metadata_of([("a", [0]), ("b", [0]), ("a", [1])])) == .Some(.Malformed)
+    assert metadata_error(13, metadata_of([("a", [0, 1, 0])])) == .Some(.Malformed)
+    assert metadata_error(13, metadata_of([("b", [0]), ("a", [3, 3])])) == .Some(.Malformed)
+}
+
 test "Metadata request" {
     let all = std.bytes.Bytes.new()
     write_metadata(mut all, [])
