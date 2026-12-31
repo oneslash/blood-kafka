@@ -74,7 +74,7 @@ pub fn Admin.transactions(mut a: Admin) -> Vec<TransactionListing>
         a.cluster.check_peers()
         try {
             let end = end_of_try(until)
-            let brokers = a.cluster.broker_ids(share(end, 2))?
+            let brokers = a.cluster.broker_ids(end)?
             return a.cluster.transactions(brokers, [], end)?
         } catch { e => wait_after(e, until)? }
     }
@@ -260,24 +260,22 @@ fn Admin.try_hanging_transactions(mut a: Admin, names: [str], newest: i64, end: 
     old.retain { t => t.last_timestamp <= newest }
     if old.is_empty() { return [] }
 
-    a.cluster.check_peers()
-    let m = a.cluster.metadata([STATE_TOPIC], end)?
-    let tests = test_ids(topic_metadata(m, STATE_TOPIC)?.partitions.len())
-    if tests.is_empty() { fail .Malformed }
+    // While a coordinator moves, its transactions can be on no broker for a moment, and Kafka does not say it. A broker
+    // that did not hear of the move still has the old state. So all brokers must agree on the leaders, and nothing may
+    // change before all questions have an answer.
     let brokers: Vec<i32> = []
     for n in a.cluster.nodes { brokers.push(n.id) }
-    a.cluster.check_same_brokers(brokers, end)?
-
-    // While a coordinator moves, its transactions can be on no broker for a moment, and Kafka does not say it. A broker
-    // that did not hear of the move still has the old state. So for each part of the state there must be exactly one
-    // broker, and the same one before and after the list.
+    let leaders = a.cluster.state_leaders(brokers, end)?
+    let tests = test_ids(leaders.len())
+    if tests.is_empty() { fail .Malformed }
     let (before, _) = a.cluster.describe_everywhere(brokers, tests, [], end)?
     let producers: Vec<i64> = []
     for t in old { if !producers.contains(t.producer_id) { producers.push(t.producer_id) } }
     let ids: Vec<str> = []
     for t in a.cluster.transactions(brokers, producers, end)? { ids.push(t.id.clone()) }
     let (after, known) = a.cluster.describe_everywhere(brokers, tests, ids, end)?
-    if before != after { fail .Broker(NOT_COORDINATOR) }
+    // The epoch also shows a partition that moved away and came back.
+    if before != after || a.cluster.state_leaders(brokers, end)? != leaders { fail .Broker(NOT_COORDINATOR) }
     old.retain { t => known.find_index({ d => is_part_of(t, d) }) is .None }
     if old.is_empty() { return [] }
 
@@ -287,24 +285,38 @@ fn Admin.try_hanging_transactions(mut a: Admin, names: [str], newest: i64, end: 
     old
 }
 
-/// Fails if one of the brokers knows other brokers. Then it did not hear of a change yet, and we could miss a broker.
-fn Cluster.check_same_brokers(mut c: Cluster, brokers: Vec<i32>, until: u64)
+/// The partitions of the topic with the state of all transactions, sorted: number, leader and epoch of the leader.
+/// Fails if the brokers do not agree on this, or if one knows other brokers. Then it did not hear of a change yet.
+fn Cluster.state_leaders(mut c: Cluster, brokers: Vec<i32>, until: u64) -> Vec<(i32, i32, i32)>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    // Not what we may do with the cluster.
-    let answers = c.ask_all(brokers, DESCRIBE_CLUSTER, 0, b"\x00\x00", { f =>
-        try { .Ok(decode_cluster_info(0, f)?.brokers) } catch { e => .Err(e) }
+    let w = std.bytes.Bytes.new()
+    write_metadata(mut w, [STATE_TOPIC])
+    let answers = c.ask_all(brokers, METADATA, 12, w.view_of(), { f =>
+        try { .Ok([Metadata.decode(12, f)?].to_vec()) } catch { e => .Err(e) }
     }, until)?
-    for (_, known) in answers {
-        if known.len() != brokers.len() || known.find_index({ b => !brokers.contains(b.node_id) }) is .Some(_) {
-            fail .Broker(COORDINATOR_NOT_AVAILABLE)
+    let all: Option<Vec<(i32, i32, i32)>> = .None
+    for (_, found) in answers {
+        for m in found {
+            let unknown = m.brokers.find_index { b => !brokers.contains(b.node_id) }
+            if m.brokers.len() != brokers.len() || unknown is .Some(_) {
+                fail .Broker(COORDINATOR_NOT_AVAILABLE)
+            }
+            let leaders: Vec<(i32, i32, i32)> = []
+            for p in topic_metadata(m, STATE_TOPIC)?.partitions {
+                leaders.push((p.partition, p.leader, p.leader_epoch))
+            }
+            leaders.sort_by { x, y => x.0.cmp(y.0) }
+            if all is .Some(others) && others != leaders { fail .Broker(NOT_COORDINATOR) }
+            all = .Some(move leaders)
         }
     }
+    all ?? []
 }
 
 /// Asks each of these brokers about all these IDs. Returns the broker with the state of each test ID, and the
-/// transactions of all IDs that the brokers know. Fails if the state of a test ID is on no broker or on two.
+/// transactions of all IDs that the brokers know. Fails if the state of one of all these IDs is on no broker or on two.
 fn Cluster.describe_everywhere(mut c: Cluster, brokers: [i32], tests: [str], ids: [str], until: u64)
     -> (Vec<i32>, Vec<TransactionDescription>)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
@@ -335,10 +347,12 @@ fn Cluster.describe_everywhere(mut c: Cluster, brokers: [i32], tests: [str], ids
         }
     }
     let all: Vec<i32> = []
-    for id in tests {
-        let before = all.len()
-        for (owned, broker) in owners { if owned == id { all.push(broker) } }
-        if all.len() != before + 1 { fail .Broker(NOT_COORDINATOR) }
+    for n in 0..asked.len() {
+        let mine: Vec<i32> = []
+        for (id, broker) in owners { if id == asked[n] { mine.push(broker) } }
+        // A coordinator can also move in the middle of its answer.
+        if mine.len() != 1 { fail .Broker(NOT_COORDINATOR) }
+        if n < tests.len() { all.push(mine[0]) }
     }
     (move all, move known)
 }
@@ -371,11 +385,11 @@ priv fn is_part_of(t: OpenTransaction, d: TransactionDescription) -> bool {
 }
 
 /// Fails if one broker does not answer. `ids` has no ID two times.
-priv fn Admin.try_describe_transactions(mut a: Admin, ids: [str], end: u64) -> Vec<TransactionDescription>
+fn Admin.try_describe_transactions(mut a: Admin, ids: [str], end: u64) -> Vec<TransactionDescription>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let (brokers, refused) = a.coordinators_of(.Transaction, ids, share(end, 2))?
+    let (brokers, refused) = a.coordinators_of(.Transaction, ids, end)?
     let all: Vec<TransactionDescription> = []
     for (id, error) in move refused { all.push(TransactionDescription {
         id: move id, state: "", producer_id: -1, producer_epoch: -1, timeout_ms: 0, started_ms: .None, topics: [],
@@ -384,7 +398,7 @@ priv fn Admin.try_describe_transactions(mut a: Admin, ids: [str], end: u64) -> V
     for n in 0..brokers.len() {
         // This can be long after the last check.
         a.cluster.check_peers()
-        let i = a.cluster.peer(brokers[n].0, share(end, brokers.len() - n))?
+        let i = a.cluster.peer(brokers[n].0, end)?
         let w = std.bytes.Bytes.new()
         write_describe_transactions(mut w, brokers[n].1)
         let answer = a.cluster.peers[i].conn.ask(DESCRIBE_TRANSACTIONS, 0, 0, w.view_of())?

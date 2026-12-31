@@ -191,7 +191,7 @@ fn Cluster.groups(mut c: Cluster, until: u64) -> Vec<GroupListing>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let brokers = c.broker_ids(share(until, 2))?
+    let brokers = c.broker_ids(until)?
     let w = std.bytes.Bytes.new()
     write_list_groups(mut w)
     let answers = c.ask_all(brokers, LIST_GROUPS, 5, w.view_of(), { f =>

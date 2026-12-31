@@ -22,8 +22,8 @@ test "real Kafka 4.4.0 Metadata response" {
             id: b"\x62\xd6\x15\x81\x8f\x28\x49\xd9\x9a\x12\x29\xbd\xfd\xe1\xca\xe7",
         }
         assert m.topics[0].partitions == [
-            PartitionMetadata { partition: 0, error_code: 0, leader: 1, replicas: [1], in_sync: [1] },
-            PartitionMetadata { partition: 1, error_code: 0, leader: 1, replicas: [1], in_sync: [1] },
+            PartitionMetadata { partition: 0, error_code: 0, leader: 1, leader_epoch: 0, replicas: [1], in_sync: [1] },
+            PartitionMetadata { partition: 1, error_code: 0, leader: 1, leader_epoch: 0, replicas: [1], in_sync: [1] },
         ]
 
         for n in 0..frame.len() { assert metadata_error(13, frame[0..n]) is .Some(_) }
@@ -57,7 +57,7 @@ test "the brokers with a copy of a partition" {
     let w = std.bytes.Bytes.new()
     w.push_bytes(b"\x00\x02t")
     w.push_bytes(b"0123456789abcdef\x00\x02")
-    w.push_bytes(b"\x00\x00\x00\x00\x00\x05\x00\x00\x00\x02\x00\x00\x00\x00")
+    w.push_bytes(b"\x00\x00\x00\x00\x00\x05\x00\x00\x00\x02\x00\x00\x00\x07")
     // Broker 1 is slow, and broker 3 is down.
     w.push_bytes(b"\x04\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\x03\x02\x00\x00\x00\x02\x02\x00\x00\x00\x03\x00")
     w.push_bytes(b"\x80\x00\x00\x00\x00")
@@ -67,7 +67,9 @@ test "the brokers with a copy of a partition" {
     let r = std.bytes.Reader.new(topic.view_of())
     let t = read_topic_metadata(topic.view_of(), mut r)?
     assert r.is_empty()
-    assert t.partitions == [PartitionMetadata { partition: 5, error_code: 0, leader: 2, replicas: [1, 2, 3], in_sync: [2] }]
+    assert t.partitions == [PartitionMetadata {
+        partition: 5, error_code: 0, leader: 2, leader_epoch: 7, replicas: [1, 2, 3], in_sync: [2],
+    }]
 }
 
 test "Metadata request" {
