@@ -1,0 +1,109 @@
+/// Shows how much space the records need on the disks of a broker. DescribeLogDirs v4 and v5.
+namespace kafka
+
+priv const DESCRIBE_LOG_DIRS: i16 = 35
+
+/// A directory of a broker, from its setting `log.dirs`.
+@derive(Eq, Show)
+pub struct LogDir {
+    pub path: str,
+    /// `Broker(56)` if the broker cannot use the directory any more, for example because the disk is broken. Then the
+    /// other values are empty.
+    pub error: Option<Error>,
+    /// The size of the disk with this directory. Two directories can be on the same disk.
+    pub total_bytes: Option<u64>,
+    /// How much of the disk Kafka can still use.
+    pub free_bytes: Option<u64>,
+    /// The broker puts no new partitions here. Kafka before 4.4 does not say this, so it is false.
+    pub is_cordoned: bool,
+    /// Sorted by topic and partition.
+    pub partitions: Vec<StoredPartition>,
+}
+
+/// The copy of a partition in a `LogDir`.
+@derive(Eq, Show)
+pub struct StoredPartition {
+    pub topic: str,
+    pub partition: i32,
+    /// The size of its records on this broker, without the index files. Each broker with a copy needs this space.
+    pub bytes: u64,
+    /// How many offsets this copy is behind the end for consumers. If `is_future`, it is behind the copy that it
+    /// replaces. `.None` if the broker does not know it.
+    pub offset_lag: Option<u64>,
+    /// The broker moves the partition to this directory. Until this is ready, the partition is also in another one.
+    pub is_future: bool,
+}
+
+/// Gets the directories of the broker with this `node_id`, with the size of each partition, sorted by path. For all
+/// brokers, call it for each one of `cluster_info`.
+///
+/// It fails with `Broker(31)` if you may not see them, and with `Broker(5)` if the broker is not there until the end of
+/// `connection.timeout_ms`.
+pub fn Admin.log_dirs(mut a: Admin, broker: i32) -> Vec<LogDir>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if broker < 0 { fail .InvalidInput }
+    let until = a.until()
+    let last: Option<Error> = .None
+    loop {
+        try {
+            let i = a.open_broker(.Some(broker), until)?
+            return a.cluster.peers[i].conn.log_dirs()?
+        } catch { e => wait_after(mut last, e, until)? }
+    }
+}
+
+/// Request body of DescribeLogDirs.
+fn write_describe_log_dirs(mut w: std.bytes.Bytes) {
+    write_null(mut w) // all topics
+    write_no_tags(mut w)
+}
+
+fn decode_log_dirs(version: i16, frame: [u8]) -> Vec<LogDir> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let code = read_i16(mut r)?
+    if code != 0 { fail .Broker(code) }
+    let dirs: Vec<LogDir> = []
+    for _ in 0..read_len(mut r)? {
+        let code = read_i16(mut r)?
+        let path = read_string(frame, mut r)?
+        let partitions = read_stored_partitions(frame, mut r)?
+        let total_bytes = read_known(mut r)?
+        let free_bytes = read_known(mut r)?
+        let is_cordoned = version >= 5 && read_u8(mut r)? != 0
+        skip_tags(mut r)?
+        let error: Option<Error> = if code == 0 { .None } else { .Some(.Broker(code)) }
+        dirs.push(LogDir { path: move path, error, total_bytes, free_bytes, is_cordoned, partitions: move partitions })
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    dirs.sort_by { x, y => x.path.cmp(y.path) }
+    dirs
+}
+
+/// All topics of one directory.
+priv fn read_stored_partitions(frame: [u8], mut r: std.bytes.Reader) -> Vec<StoredPartition> fails { Error } {
+    let all: Vec<StoredPartition> = []
+    for _ in 0..read_len(mut r)? {
+        let topic = read_string(frame, mut r)?
+        for _ in 0..read_len(mut r)? {
+            let partition = read_i32(mut r)?
+            let .Some(bytes) = read_known(mut r)? else { fail .Malformed }
+            let offset_lag = read_known(mut r)?
+            let is_future = read_u8(mut r)? != 0
+            skip_tags(mut r)?
+            all.push(StoredPartition { topic: topic.clone(), partition, bytes, offset_lag, is_future })
+        }
+        skip_tags(mut r)?
+    }
+    all.sort_by { x, y => x.topic.cmp(y.topic).then(x.partition.cmp(y.partition)) }
+    all
+}
+
+/// A number that is -1 if the broker does not know it.
+priv fn read_known(mut r: std.bytes.Reader) -> Option<u64> fails { Error } {
+    let n = read_i64(mut r)?
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}

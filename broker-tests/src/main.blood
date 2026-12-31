@@ -67,8 +67,10 @@ pub fn broker_tests.main()
         let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
         defer a.close()
         test_brokers(mut a)?
+        passed("our admin client lists the brokers, and reads and changes their settings")
+        test_disks(mut a)?
+        passed("our admin client reads how much space the records need on the disks")
     }
-    passed("our admin client lists the brokers, and reads and changes their settings")
     {
         let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
         defer a.close()

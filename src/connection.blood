@@ -504,6 +504,17 @@ fn Connection.cluster_info(mut c: Connection) -> ClusterInfo
     decode_cluster_info(version, c.round_trip(move w, 0)?)?
 }
 
+/// Gets the directories of this broker.
+fn Connection.log_dirs(mut c: Connection) -> Vec<LogDir>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, DESCRIBE_LOG_DIRS, 4, 5)?
+    let w = c.request(DESCRIBE_LOG_DIRS, version)
+    write_describe_log_dirs(mut w)
+    decode_log_dirs(version, c.round_trip(move w, 0)?)?
+}
+
 /// Sends this body with the newest version from `min` to `max`, and returns the answer. The body must be the same in all
 /// of them.
 fn Connection.ask(mut c: Connection, api_key: i16, min: i16, max: i16, body: [u8]) -> Vec<u8>

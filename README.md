@@ -464,6 +464,9 @@ for b in admin.cluster_info()?.brokers {
 for s in admin.broker_settings(.Some(1))? {
     if s.source == .Broker { std.sys.Stdio.eprintln("${s.name} = ${s.value ?? "?"}") }
 }
+for d in admin.log_dirs(1)? {
+    for p in d.partitions { std.sys.Stdio.eprintln("${d.path}: ${p.topic} ${p.partition} has ${p.bytes} bytes") }
+}
 let change = kafka.BrokerChange { broker: .None, set: [("log.cleaner.threads", "2")] }
 if admin.change_broker_settings(change)? is .Some(e) { std.sys.Stdio.eprintln("${e.message} (${e.code})") }
 ```
@@ -483,6 +486,14 @@ if admin.change_broker_settings(change)? is .Some(e) { std.sys.Stdio.eprintln("$
   means that the broker is not there, and each call waits for it until the end of `connection.timeout_ms`.
 - If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
   it. You can make the same call again.
+
+### Disk use
+
+- `log_dirs(1)` returns the directories of the broker with this `node_id`, how much space its disks have, and the size of
+  each partition there. A broker only knows its own disks. For all of them, call it for each broker of `cluster_info`.
+- Each broker with a copy of a partition needs space for it. The sizes are without the index files.
+- If a disk is broken, its directory has an `error`, and the other directories still have their values.
+- `Broker(31)` means that you may not see this, and `Broker(5)` that the broker is not there.
 
 ## Move partitions
 
