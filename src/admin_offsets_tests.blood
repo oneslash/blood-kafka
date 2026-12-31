@@ -77,6 +77,24 @@ priv fn find_error(mut a: Admin, topics: [str], start: Start) -> Option<Error>
 /// The answer to ListOffsets for the topic "t": partition, error code and offset.
 priv fn found(partitions: [(i32, i16, i64)]) -> Vec<u8> { offsets_answer(LIST_OFFSETS, partitions) }
 
+/// The same for partition 0 of each topic, without errors: the topic and the offset.
+priv fn found_in(topics: [(str, i64)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_len(mut w, topics.len())
+    for (name, offset) in topics {
+        write_bytes(mut w, name)
+        write_len(mut w, 1)
+        write_i32(mut w, 0)
+        write_i16(mut w, 0)
+        write_i64(mut w, 0) // time
+        write_i64(mut w, offset)
+        write_i32(mut w, 0) // leader epoch
+        write_no_tags(mut w)
+        write_no_tags(mut w)
+    }
+    group_answer(w)
+}
+
 test "the saved offsets of a group" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let a = admin()
@@ -380,16 +398,7 @@ test "find the offsets of all partitions" {
 
         // Two topics.
         one.answer(metadata_of_two_topics())
-        let w = std.bytes.Bytes.new()
-        w.push_bytes(b"\x00\x00\x00\x00\x00\x03")
-        for (name, offset) in [("u", 4u8), ("t", 9)] {
-            write_bytes(mut w, name)
-            w.push_bytes(b"\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
-            w.push_byte(offset)
-            w.push_bytes(b"\x00\x00\x00\x00\x00\x00")
-        }
-        w.push_byte(0)
-        one.answer(w.view_of())
+        one.answer(found_in([("u", 4), ("t", 9)]))
         assert a.find_offsets(["u", "t"], .Earliest)? == [at("t", 0, 9), at("u", 0, 4)]
     }
 }
@@ -500,11 +509,13 @@ test "new tries when the admin client finds offsets" {
         one.answer(found([(0, 0, -1)]))
         assert a.find_offsets(["t"], .Time(5))? == [at("t", 0, 9)]
         assert one.requests()?.len() == 6
-        // One of two topics is not ready.
+        // One of two topics is not ready. The offset of the other one is not enough.
         one.answer(metadata_of_two_topics(LEADER_NOT_AVAILABLE))
-        one.answer(metadata_without_topic())
-        assert find_error(mut a, ["t"], .Latest) == .Some(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
-        assert one.requests()?.len() == 2
+        one.answer(found_in([("u", 4)]))
+        one.answer(metadata_of_two_topics())
+        one.answer(found_in([("u", 5), ("t", 9)]))
+        assert a.find_offsets(["t", "u"], .Latest)? == [at("t", 0, 9), at("u", 0, 5)]
+        assert one.requests()?.len() == 4
         // A partition has no leader at the moment.
         one.answer(metadata_with(TOPIC_ID, [-1]))
         one.answer(metadata_with(TOPIC_ID, [1]))
