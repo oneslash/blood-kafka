@@ -15,6 +15,9 @@ pub struct PartitionMetadata {
     pub error_code: i16,
     /// The `node_id` of the leader, or -1 if there is no leader.
     pub leader: i32,
+    /// Kafka makes it larger each time when the partition gets a leader or loses it, and sometimes also if the leader
+    /// stays the same.
+    pub leader_epoch: i32 = -1,
     /// The `node_id` of each broker that must have a copy. The first one is the preferred leader.
     pub replicas: Vec<i32> = [],
     /// The brokers of `replicas` that have all records. If some are missing, a broker is down or slow.
@@ -95,12 +98,15 @@ priv fn read_topic_metadata(frame: [u8], mut r: std.bytes.Reader) -> TopicMetada
         let partition_error = read_i16(mut r)?
         let partition = read_i32(mut r)?
         let leader = read_i32(mut r)?
-        let _leader_epoch = read_i32(mut r)?
+        let leader_epoch = read_i32(mut r)?
         let replicas = read_brokers(mut r)?
         let in_sync = read_brokers(mut r)?
         let _offline = read_brokers(mut r)?
         skip_tags(mut r)?
-        partitions.push(PartitionMetadata { partition, error_code: partition_error, leader, replicas: move replicas, in_sync: move in_sync })
+        partitions.push(PartitionMetadata {
+            partition, error_code: partition_error, leader, leader_epoch, replicas: move replicas,
+            in_sync: move in_sync,
+        })
     }
     let _authorized_operations = read_i32(mut r)?
     skip_tags(mut r)?

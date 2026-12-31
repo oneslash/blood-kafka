@@ -204,6 +204,8 @@ test "new tries for the moves of partitions" {
             two.answer(if action == "list" { RUNNING.to_vec() } else { good })
             if action == "list" {
                 assert a.running_moves()?.len() == 3
+                // The time for Kafka is half of the time of the second try, and not what is left of the first one.
+                assert two.requests()?[0].1[0..4] == b"\x00\x00\x00\x64"
             } else {
                 // Kafka can have done the work, so the request is not sent again.
                 let result = if action == "move" {

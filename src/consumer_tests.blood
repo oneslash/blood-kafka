@@ -31,6 +31,7 @@ priv fn fake_broker(mut c: Cluster, broker: i32) -> FakeBroker
         DESCRIBE_CONFIGS, INCREMENTAL_ALTER_CONFIGS, LIST_GROUPS, DESCRIBE_GROUPS, CONSUMER_GROUP_DESCRIBE, DELETE_GROUPS,
         DELETE_RECORDS, OFFSET_DELETE, DESCRIBE_ACLS, CREATE_ACLS, DELETE_ACLS, DESCRIBE_CLUSTER,
         DESCRIBE_QUOTAS, ALTER_QUOTAS, DESCRIBE_SCRAM, ALTER_SCRAM, ELECT_LEADERS, MOVE_PARTITIONS, LIST_MOVES,
+        WRITE_TXN_MARKERS, DESCRIBE_PRODUCERS, DESCRIBE_TRANSACTIONS, LIST_TRANSACTIONS,
     ] {
         conn.apis.push(ApiRange { api_key: api, min_version: 0, max_version: 99 })
     }
@@ -163,7 +164,7 @@ priv fn fetched_until(partitions: [(i32, i16, Vec<u8>)], high: i64, stable: i64,
 }
 
 /// Metadata v13 with the leader of each partition.
-priv fn metadata_with(topic_id: [u8; 16], leaders: [i32]) -> Vec<u8> {
+priv fn metadata_with(topic_id: [u8; 16], leaders: [i32], topic: str = "t") -> Vec<u8> {
     let w = std.bytes.Bytes.new()
     w.push_bytes(b"\x00\x00\x00\x00\x00")
     write_len(mut w, 2)
@@ -175,7 +176,8 @@ priv fn metadata_with(topic_id: [u8; 16], leaders: [i32]) -> Vec<u8> {
     }
     w.push_bytes(b"\x00\x00\x00\x00\x01") // cluster ID, controller
     write_len(mut w, 1)
-    w.push_bytes(b"\x00\x00\x02t")
+    write_i16(mut w, 0)
+    write_bytes(mut w, topic)
     w.push_bytes(topic_id)
     w.push_byte(0)
     write_len(mut w, leaders.len())

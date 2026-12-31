@@ -186,42 +186,76 @@ fn Cluster.find_coordinator(mut c: Cluster, of: CoordinatorOf, key: str, until: 
     fail last ?? .Broker(COORDINATOR_NOT_AVAILABLE)
 }
 
-/// The groups of all brokers, sorted by name. All brokers get the request at the same time.
+/// The groups of all brokers, sorted by name.
 fn Cluster.groups(mut c: Cluster, until: u64) -> Vec<GroupListing>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let _ = c.metadata([], share(until, 2), true)?
+    let brokers = c.broker_ids(until)?
+    let w = std.bytes.Bytes.new()
+    write_list_groups(mut w)
+    let answers = c.ask_all(brokers, LIST_GROUPS, 5, w.view_of(), { f =>
+        try { .Ok(decode_list_groups(f)?) } catch { e => .Err(e) }
+    }, until)?
+    let all: Vec<GroupListing> = []
+    for (_, mine) in move answers { for g in move mine { all.push(move g) } }
+    all.sort_by { x, y => x.name.cmp(y.name) }
+    let groups: Vec<GroupListing> = []
+    // A group that just moved can be on two brokers.
+    for g in move all { if groups.is_empty() || groups[groups.len() - 1].name != g.name { groups.push(move g) } }
+    groups
+}
+
+/// The `node_id` of all brokers.
+fn Cluster.broker_ids(mut c: Cluster, until: u64) -> Vec<i32>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let _ = c.metadata([], until, true)?
     let ids: Vec<i32> = []
     for n in c.nodes { ids.push(n.id) }
-    // All brokers are starting or stopping. An empty list would say that there are no groups.
+    // All brokers are starting or stopping. An empty list would say that there is nothing.
     if ids.is_empty() { fail .Broker(COORDINATOR_NOT_AVAILABLE) }
+    ids
+}
+
+/// Sends the same question to all these brokers at the same time, for things that only their coordinator knows. Returns
+/// the answer of each one, or fails if one has a problem, because then something would be missing.
+fn Cluster.ask_all<T>(
+    mut c: Cluster,
+    ids: [i32],
+    api_key: i16,
+    version: i16,
+    body: [u8],
+    decode: ([u8]) -> Result<Vec<T>, Error>,
+    until: u64,
+) -> Vec<(i32, Vec<T>)>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    // This can be long after the last check.
+    c.check_peers()
     let problem: Option<Error> = .None
     let (brokers, failed) = c.leaders(ids, until)
     for (_, e) in failed { problem = .Some(clearer(problem, e)) }
     // The next try keeps the open connections, so it needs less time.
     if problem is .Some(e) { fail e }
 
-    let waiting: Vec<(u64, Sent)> = []
-    for (_, i) in brokers {
-        try { waiting.push((i, c.peers[i].conn.send_list_groups()?)) } catch {
+    let waiting: Vec<(i32, u64, Sent)> = []
+    for (id, i) in brokers {
+        try { waiting.push((id, i, c.peers[i].conn.send_question(api_key, version, body)?)) } catch {
             e => problem = .Some(clearer(problem, e))
         }
     }
-    let all: Vec<GroupListing> = []
-    for (i, sent) in waiting {
+    let all: Vec<(i32, Vec<T>)> = []
+    for (id, i, sent) in waiting {
         // Also after a problem, because a connection with an open answer is not usable.
-        try {
-            for g in move c.peers[i].conn.receive_list_groups(sent)? { all.push(move g) }
-        } catch { e => problem = .Some(clearer(problem, e)) }
+        try { all.push((id, decode(c.peers[i].conn.receive_response(sent)?)?)) } catch {
+            e => problem = .Some(clearer(problem, e))
+        }
     }
     if problem is .Some(e) { fail e }
-
-    all.sort_by { x, y => x.name.cmp(y.name) }
-    let groups: Vec<GroupListing> = []
-    // A group that just moved can be on two brokers.
-    for g in move all { if groups.is_empty() || groups[groups.len() - 1].name != g.name { groups.push(move g) } }
-    groups
+    all
 }
 
 /// For questions that each broker can answer. The open connections are first.
