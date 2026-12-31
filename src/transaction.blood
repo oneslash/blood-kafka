@@ -240,9 +240,9 @@ fn Producer.add_partitions(mut p: Producer, batches: [Batch], until: u64)
 
 /// Asks until there is an answer. It is safe to ask a question again.
 ///
-/// A coordinator that stops can save the new epoch of an `Init` and still answer with `NOT_COORDINATOR`. The next
-/// coordinator then refuses our old epoch. For Kafka and for us, this looks the same as a newer producer with our ID.
-/// So we must not ask for a new epoch without the old one, because this would stop the newer producer.
+/// A coordinator that stops can save the new epoch of an `Init` and still answer with `NOT_COORDINATOR`, or not at all.
+/// The next coordinator then refuses our old epoch. For Kafka and for us, this looks the same as a newer producer with
+/// our ID. So we must not ask for a new epoch without the old one, because this would stop the newer producer.
 priv fn Producer.ask_coordinator(mut p: Producer, question: TransactionRequest, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }

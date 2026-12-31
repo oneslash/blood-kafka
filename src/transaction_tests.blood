@@ -554,7 +554,6 @@ test "the coordinator stops after it saved the new epoch" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = transactional()
         defer p.close()
-        p.first_sequence = .Some(FIRST)
         p.transaction.open = true
         p.transaction.coordinator = .Some(address_of(1))
         let one = fake_broker(mut p.cluster, 1)?

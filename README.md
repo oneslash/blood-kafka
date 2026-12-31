@@ -132,8 +132,9 @@ pub fn main()
   too. Call `commit` again, or close the producer.
 - Give each producer that works at the same time its own `transactional_id`, and use the same one after a
   restart. A new producer aborts the open transaction of the old one. The old one then fails with
-  `Broker(47)`, `Broker(49)` or `Broker(90)`, also in `abort`, and you can only close it. In rare cases, `abort` fails
-  like this because a broker stops at the same time. Then close the producer and open a new one.
+  `Broker(47)`, `Broker(49)` or `Broker(90)`, also in `abort`, and you can only close it.
+- In rare cases, `abort` fails with `Broker(47)` or `Broker(90)` because a broker stops at the same time. Then close the
+  producer, and open a new one if no other program uses the ID.
 - Kafka aborts a transaction that is open for longer than `transaction_timeout_ms`, by default 1 minute.
   Then the producer gets the same errors, and you need a new one.
 - While a transaction is open, consumers wait with all later records of its partitions. So keep it short.
