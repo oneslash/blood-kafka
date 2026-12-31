@@ -120,22 +120,39 @@ test "each round knows the records without a batch" {
         let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         q.push(ProducerRecord.new("x", .None, .Some("a"), []))?
-        let seen: Vec<u64> = []
+        let seen: Vec<(u64, u64)> = []
         q.run { move record, _ => {
-            seen.push(q.stats().producer.failed_records)
+            let now = q.stats().producer
+            seen.push((now.failed_records, now.network.requests))
             if seen.len() == 1 { q.push(move record) ?? () } else { q.finish() }
         } }
-        assert seen == [1, 2] && q.stats().producer.failed_records == 2
+        // The second round has the request of the first one.
+        assert seen == [(1, 0), (2, 1)] && q.stats().producer.failed_records == 2
+    }
+}
+
+/// Waits until the broker has this number of requests.
+priv fn wait_for_requests(b: FakeBroker, count: u64) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let seen: u64 = 0
+    // The test must also end if a request does not come.
+    for _ in 0..20_000 {
+        if seen >= count { return }
+        if std.sys.Net.readable(b.fd)? > 0 {
+            seen += b.requests()?.len()
+        } else {
+            scope { let _ = std.tasks.scope_token().wait_timeout(1_000_000) }
+        }
     }
 }
 
 test "the queue counts the records that it drops at its end" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = producer([1, 1])
-        // The first try does not end in this test.
+        // Kafka refuses the first try, and does not answer the request for new metadata.
         p.cluster.config.timeout_ms = 60_000
         let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
         defer one.close()
+        one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1), (1, NOT_LEADER, -1)]))
         let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         push_all(q, values(["a", "b", "c"]))?
@@ -146,12 +163,15 @@ test "the queue counts the records that it drops at its end" {
                     let now = q.stats().producer
                     seen.with { mut all => all.push((now.failed_records, now.network.requests)) }
                 } } }
-                // The broker has a request, and does not answer.
-                while (std.sys.Net.readable(one.fd) ?? 1u64) == 0 { let _ = std.tasks.scope_token().wait_timeout(1_000_000) }
+                let problem: Option<std.sys.IoError> = try {
+                    wait_for_requests(one, 2)?
+                    .None
+                } catch { e => .Some(e) }
                 running.cancel()
+                assert problem is .None
             }
         }
-        assert seen.into_inner() == [(1, 1), (2, 1), (3, 1)]
+        assert seen.into_inner() == [(1, 2), (2, 2), (3, 2)]
         assert q.stats().used_bytes == 0 && q.stats().producer.failed_records == 3
     }
 }
@@ -242,6 +262,15 @@ test "the consumer counts the bytes of each batch one time" {
             one.answer(fetched([(0, 0, second.clone()), (1, 0, [])]))
             assert poll_summary(mut c) == .Ok([(0, 12, 2)])
             assert c.stats().bytes == first.len() + second.len()
+
+            // Two batches in one answer.
+            let next = records_from(14, 2)?
+            for b in records_from(16, 1)? { next.push(b) }
+            c.max_records_bytes = DEFAULT_MAX_BYTES
+            let all = first.len() + second.len() + next.len()
+            one.answer(fetched([(0, 0, move next), (1, 0, [])]))
+            assert poll_summary(mut c) == .Ok([(0, 14, 3)])
+            assert c.stats().bytes == all
         }
     }
 }
