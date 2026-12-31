@@ -1,0 +1,40 @@
+/// Our admin client reads how much space the records need on the disks.
+namespace broker_tests
+
+/// `large` and `one-copy` have no new records at this time.
+priv fn test_disks(mut a: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    // Broker 1 has all of `large`. Each partition of `one-copy` is only on its leader.
+    for (broker, want) in [
+        (1i32, ["large-0", "large-1", "one-copy-0"].to_vec()),
+        (2, ["one-copy-1"].to_vec()),
+    ] {
+        let dirs = a.log_dirs(broker)?
+        assert dirs.len() == 1
+        let d = dirs[0]
+        assert std.text.starts_with(d.path, "/") && d.error is .None && !d.is_cordoned
+        assert d.total_bytes is .Some(total) && d.free_bytes is .Some(free) && free > 0 && free <= total
+        let tool = "${TOOLS}/kafka-log-dirs.sh ${SERVER} --describe --broker-list ${broker} --topic-list large,one-copy"
+        let output = in_container(tool)?
+        assert output.contains("\"logDir\":\"${d.path}\"")
+        let found: Vec<str> = []
+        for p in d.partitions {
+            assert !p.is_future
+            if p.topic != "large" && p.topic != "one-copy" { continue }
+            let name = "${p.topic}-${p.partition}"
+            assert p.offset_lag == .Some(0) && (p.topic != "large" || p.bytes > 900_000)
+            // The part of the output for this partition. Its fields can have another order.
+            let start = "\"partition\":\"${name}\""
+            let same = 0u64
+            for part in std.text.split(output, "{") {
+                let has_size = part.contains("\"size\":${p.bytes},") || part.contains("\"size\":${p.bytes}}")
+                if part.contains(start) && has_size { same += 1 }
+            }
+            assert same == 1
+            found.push(name)
+        }
+        assert found == want
+    }
+}

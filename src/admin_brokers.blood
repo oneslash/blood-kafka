@@ -148,7 +148,7 @@ pub fn Admin.change_broker_settings(mut a: Admin, change: BrokerChange, mode: Ad
 }
 
 /// Like `open_peer`, but for this broker. Another one would refuse the request.
-priv fn Admin.open_broker(mut a: Admin, broker: Option<i32>, until: u64) -> u64
+fn Admin.open_broker(mut a: Admin, broker: Option<i32>, until: u64) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {

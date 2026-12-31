@@ -117,6 +117,11 @@ priv fn test_access(trusted: kafka.Tls)
         .None
     } catch { e => .Some(e) }
     assert hidden == .Some(.Broker(CLUSTER_NOT_ALLOWED))
+    let no_dirs: Option<kafka.Error> = try {
+        let _ = bob.log_dirs(1)?
+        .None
+    } catch { e => .Some(e) }
+    assert no_dirs == .Some(.Broker(CLUSTER_NOT_ALLOWED))
     let no_quotas: Option<kafka.Error> = try {
         let _ = bob.quotas()?
         .None

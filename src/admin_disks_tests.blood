@@ -1,0 +1,215 @@
+/// Uses the simulated brokers of `consumer_tests`.
+namespace kafka
+
+/// The start of the answer, until the code for all directories.
+priv fn dirs_start(code: i16) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00")
+    write_i16(mut w, code)
+    w
+}
+
+/// The end of a directory. -1 means that the broker does not know a size.
+priv fn write_disk(mut w: std.bytes.Bytes, version: i16, total: i64, free: i64, is_cordoned: bool) {
+    write_i64(mut w, total)
+    write_i64(mut w, free)
+    if version >= 5 { w.push_byte(if is_cordoned { 1 } else { 0 }) }
+    write_no_tags(mut w)
+}
+
+priv fn write_stored(mut w: std.bytes.Bytes, partition: i32, bytes: i64, lag: i64, is_future: bool) {
+    write_i32(mut w, partition)
+    write_i64(mut w, bytes)
+    write_i64(mut w, lag)
+    w.push_byte(if is_future { 1 } else { 0 })
+    write_no_tags(mut w)
+}
+
+/// "/b" with two topics, "/a" without a partition, and "/c" that is broken. Nothing is sorted.
+priv fn dirs_answer(version: i16) -> Vec<u8> {
+    let w = dirs_start(0)
+    write_len(mut w, 3)
+    write_i16(mut w, 0)
+    write_bytes(mut w, "/b")
+    write_len(mut w, 2)
+    write_bytes(mut w, "t")
+    write_len(mut w, 3)
+    write_stored(mut w, 10, 5_000_000_000, 0, false)
+    write_stored(mut w, 2, 0, 7, true)
+    write_stored(mut w, 0, 2, -5, true)
+    write_no_tags(mut w)
+    write_bytes(mut w, "s")
+    write_len(mut w, 1)
+    write_stored(mut w, 3, 1, -1, false)
+    write_no_tags(mut w)
+    write_disk(mut w, version, 9_000_000_000, 1, true)
+    write_i16(mut w, 0)
+    write_bytes(mut w, "/a")
+    write_len(mut w, 0)
+    write_disk(mut w, version, 100, 0, false)
+    write_i16(mut w, 56)
+    write_bytes(mut w, "/c")
+    write_len(mut w, 0)
+    write_disk(mut w, version, -1, -1, false)
+    write_no_tags(mut w)
+    w.into_vec()
+}
+
+priv fn dirs_of(version: i16) -> Vec<LogDir> {
+    let stored: Vec<StoredPartition> = [
+        StoredPartition { topic: "s", partition: 3, bytes: 1, offset_lag: .None, is_future: false },
+        StoredPartition { topic: "t", partition: 0, bytes: 2, offset_lag: .None, is_future: true },
+        StoredPartition { topic: "t", partition: 2, bytes: 0, offset_lag: .Some(7), is_future: true },
+        StoredPartition { topic: "t", partition: 10, bytes: 5_000_000_000, offset_lag: .Some(0), is_future: false },
+    ]
+    [
+        LogDir {
+            path: "/a", error: .None, total_bytes: .Some(100), free_bytes: .Some(0), is_cordoned: false, partitions: [],
+        },
+        LogDir {
+            path: "/b", error: .None, total_bytes: .Some(9_000_000_000), free_bytes: .Some(1),
+            is_cordoned: version >= 5, partitions: move stored,
+        },
+        LogDir {
+            path: "/c", error: .Some(.Broker(56)), total_bytes: .None, free_bytes: .None, is_cordoned: false,
+            partitions: [],
+        },
+    ]
+}
+
+priv fn dirs_in(version: i16, frame: [u8]) -> Result<Vec<LogDir>, Error> {
+    try { .Ok(decode_log_dirs(version, frame)?) } catch { e => .Err(e) }
+}
+
+priv fn dirs_result(mut a: Admin, broker: i32) -> Result<Vec<LogDir>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.log_dirs(broker)?) } catch { e => .Err(e) }
+}
+
+test "the directories in an answer" {
+    for version in 4..6i16 {
+        let frame = with_id(dirs_answer(version))
+        assert dirs_in(version, frame) == .Ok(dirs_of(version))
+        for n in 0..frame.len() { assert dirs_in(version, frame[0..n]) is .Err(_) }
+        frame.push(0)
+        assert dirs_in(version, frame) == .Err(.Malformed)
+        // Each other byte at each place gives an error or a result, and never a crash.
+        let _ = frame.pop()?
+        for n in 0..frame.len() {
+            for b in [0u8, 1, 127, 128, 255] {
+                let changed = frame.clone()
+                changed[n] = b
+                let _ = dirs_in(version, changed)
+            }
+        }
+    }
+    let w = dirs_start(31)
+    write_len(mut w, 0)
+    write_no_tags(mut w)
+    assert dirs_in(4, with_id(w.into_vec())) == .Err(.Broker(31))
+    // The length of the topic name, the partition, its size, the size of the disk and the free space. The broker always
+    // knows the size of a partition.
+    for (length, partition, bytes, total, free, is_right) in [
+        (249u64, 0i32, 0i64, -1i64, -1i64, true), (250, 0, 0, 1, 1, false), (1, -1, 0, 1, 1, false),
+        (1, 0, -1, 1, 1, false), (1, 0, 0, -2, 1, false), (1, 0, 0, 1, -2, false),
+    ] {
+        let w = dirs_start(0)
+        write_len(mut w, 1)
+        write_i16(mut w, 0)
+        write_bytes(mut w, "/a")
+        write_len(mut w, 1)
+        write_bytes(mut w, std.text.repeat("t", length))
+        write_len(mut w, 1)
+        write_stored(mut w, partition, bytes, 0, false)
+        write_no_tags(mut w)
+        write_disk(mut w, 4, total, free, false)
+        write_no_tags(mut w)
+        let result = dirs_in(4, with_id(w.into_vec()))
+        assert if is_right { result is .Ok(_) } else { result == .Err(.Malformed) }
+    }
+}
+
+test "get the directories of a broker" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        assert dirs_result(mut a, -1) == .Err(.InvalidInput)
+        for (newest, version) in [(4i16, 4i16), (5, 5), (6, 5)] {
+            for api in mut a.cluster.peers[1].conn.apis {
+                if api.api_key == DESCRIBE_LOG_DIRS { api.max_version = newest }
+            }
+            // Broker 1 lists the brokers, and broker 2 answers for its own disks.
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            two.answer(dirs_answer(version))
+            assert dirs_result(mut a, 2) == .Ok(dirs_of(version))
+            assert one.requests()?.len() == 1
+            let sent = two.requests_with_version()?
+            assert sent == [(DESCRIBE_LOG_DIRS, version, b"\x00\x00".to_vec())]
+        }
+        // Without the rights, a new try does not help.
+        let w = dirs_start(31)
+        write_len(mut w, 0)
+        write_no_tags(mut w)
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        two.answer(w.into_vec())
+        assert dirs_result(mut a, 2) == .Err(.Broker(31))
+        assert one.requests()?.len() == 1 && two.requests()?.len() == 1
+        // An old Kafka does not say if the rights are missing.
+        for api in mut a.cluster.peers[1].conn.apis {
+            if api.api_key == DESCRIBE_LOG_DIRS { api.max_version = 3 }
+        }
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        assert dirs_result(mut a, 2) == .Err(.UnsupportedVersion)
+        assert two.requests()?.is_empty()
+    }
+}
+
+test "there is no broker with these directories" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // Broker 7 is never there.
+        for _ in 0..20 { one.answer(metadata_with(TOPIC_ID, [1, 1])) }
+        let before = std.sys.Clock.now()
+        assert dirs_result(mut a, 7) == .Err(.Broker(LEADER_NOT_AVAILABLE))
+        assert ms_since(before) <= 1000 && one.requests()?.len() > 1
+    }
+}
+
+test "the broker of the directories needs a new try" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // Broker 1 is not ready at first, and then it answers on the same connection.
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let w = dirs_start(COORDINATOR_NOT_AVAILABLE)
+        write_len(mut w, 0)
+        write_no_tags(mut w)
+        for body in [w.into_vec(), dirs_answer(5)] {
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(body)
+        }
+        assert dirs_result(mut a, 1) == .Ok(dirs_of(5))
+        assert one.requests()?.len() == 4
+
+        // Broker 2 is in the list, but it never answers.
+        let b = admin()
+        defer b.close()
+        let first = fake_broker(mut b.cluster, 1)?
+        defer first.close()
+        let second = fake_broker(mut b.cluster, 2)?
+        defer second.close()
+        for _ in 0..20 { first.answer(metadata_with(TOPIC_ID, [1, 1])) }
+        let before = std.sys.Clock.now()
+        assert dirs_result(mut b, 2) is .Err(e) && !(e is .Broker(_))
+        assert ms_since(before) <= 1000 && second.requests()?.len() == 1
+    }
+}
