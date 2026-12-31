@@ -63,7 +63,8 @@ pub struct GroupResult {
     pub group: str,
     /// `.None` if it worked. For example `Broker(68)` if the group has members, or `Broker(69)` if it does not exist.
     ///
-    /// After an error that is not `Broker`, for example `TimedOut` or `Closed`, Kafka can have deleted the group.
+    /// After `Broker(7)`, and after an error that is not `Broker`, for example `TimedOut` or `Closed`, Kafka can have
+    /// deleted the group.
     pub error: Option<Error>,
 }
 
@@ -93,7 +94,9 @@ pub fn Admin.describe_groups(mut a: Admin, names: [str]) -> Vec<GroupDescription
         let (answers, problem) = a.ask_coordinators(left, end_of_try(until))
         // A group moves to another broker, and a later try can help.
         let moving: Vec<GroupDescription> = []
-        for d in move answers { if is_moving(d) { moving.push(move d) } else { done.push(move d) } }
+        for d in move answers {
+            if d.error is .Some(e) && is_moving(.Broker(e.code)) { moving.push(move d) } else { done.push(move d) }
+        }
         left.retain { name => done.find_index({ d => d.group == name }) is .None }
         if left.is_empty() { break }
         if problem is .Some(e) {
@@ -120,6 +123,7 @@ pub fn Admin.describe_groups(mut a: Admin, names: [str]) -> Vec<GroupDescription
 /// function never fails, and you must look at the results.
 ///
 /// If you do not know if Kafka deleted a group, you can call it again. Then `Broker(69)` means that the group is gone.
+/// But if another program created the group again, this deletes the new one.
 pub fn Admin.delete_groups(mut a: Admin, names: [str]) -> Vec<GroupResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
@@ -158,12 +162,15 @@ priv fn Admin.try_delete_groups(mut a: Admin, names: [str], until: u64, mut done
             addresses.push(move address)
             groups.push(move mine)
         }
-        for d in refused { if d.error is .Some(e) { problems.push((d.group.clone(), .Broker(e.code))) } }
+        for d in refused {
+            problems.push((d.group.clone(), if d.error is .Some(e) { .Broker(e.code) } else { .Malformed }))
+        }
     } catch { e => for name in names { problems.push((name.clone(), e)) } }
 
     // Each step can take long. An error after the request would not say if Kafka did the work.
     a.cluster.check_peers()
-    let connected = a.cluster.connect_all(addresses, end)
+    // The question for the coordinators can need most of the time until `end`.
+    let connected = a.cluster.connect_all(addresses, end_of_try(until))
     a.cluster.check_peers()
     let waiting: Vec<(u64, u64, Sent)> = []
     for n in 0..groups.len() {
@@ -192,7 +199,7 @@ priv fn Admin.try_delete_groups(mut a: Admin, names: [str], until: u64, mut done
     let next: Vec<str> = []
     for (name, e) in problems {
         for r in mut done { if r.group == name { r.error = error_after(r.error, e) } }
-        if can_help(e) { next.push(name.clone()) }
+        if is_moving(e) || !(e is .Broker(_)) && can_help(e) { next.push(name.clone()) }
     }
     next
 }
@@ -266,8 +273,10 @@ priv fn check_names(names: [str], answered: Vec<str>) fails { Error } {
     for name in names { if !answered.contains(name) { fail .Malformed } }
 }
 
-/// Another broker or a later try can help.
-priv fn is_moving(d: GroupDescription) -> bool { d.error is .Some(e) && can_help(.Broker(e.code)) }
+/// Another broker or a later try can help. Kafka did nothing for the group.
+priv fn is_moving(e: Error) -> bool {
+    e is .Broker(COORDINATOR_LOAD_IN_PROGRESS | COORDINATOR_NOT_AVAILABLE | NOT_COORDINATOR)
+}
 
 priv fn failed_group(move group: str, move error: Option<AdminError>) -> GroupDescription {
     GroupDescription { group: move group, state: "", members: [], error: move error }

@@ -578,3 +578,82 @@ test "describe fails if no broker says where the groups are" {
         assert describe_error(mut a, ["a"]) == .Some(.HostNotFound)
     }
 }
+
+test "error codes for deleted groups" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // After these codes, there is a new try.
+        for code in [COORDINATOR_LOAD_IN_PROGRESS, COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR] {
+            one.answer(coordinators([("a", 1, 0), ("b", 1, 0)]))
+            // The answers have another order.
+            one.answer(deleted([("b", NON_EMPTY_GROUP), ("a", code)]))
+            one.answer(coordinators([("a", 1, 0)]))
+            one.answer(deleted([("a", 0)]))
+            assert a.delete_groups(["a", "b"]) == [deletion("a", 0), deletion("b", NON_EMPTY_GROUP)]
+            assert one.requests()?.len() == 4
+        }
+        // All other ones are final. After 7, Kafka can have deleted the group.
+        for code in [REQUEST_TIMED_OUT, LEADER_NOT_AVAILABLE, GROUP_ID_NOT_FOUND] {
+            one.answer(coordinators([("a", 1, 0)]))
+            one.answer(deleted([("a", code)]))
+            assert a.delete_groups(["a"]) == [deletion("a", code)]
+            assert one.requests()?.len() == 2
+        }
+        one.answer(coordinators([("a", 0, LEADER_NOT_AVAILABLE)]))
+        assert a.describe_groups(["a"])? == [refused_group("a", LEADER_NOT_AVAILABLE, "why")]
+        assert one.requests()?.len() == 1
+    }
+}
+
+test "a lost delete is not sent again, and the other groups get a new try" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for closes in [true, false] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            one.answer(coordinators([("a", 2, 0), ("b", 1, 0)]))
+            one.answer(deleted([("b", NOT_COORDINATOR)]))
+            one.answer(coordinators([("b", 1, 0)]))
+            one.answer(deleted([("b", 0)]))
+            // Broker 2 gets the request, and there is still time for a new try.
+            if closes {
+                std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 50_000_000 })
+                std.sys.Net.shutdown_write(two.fd)?
+                std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            } else {
+                a.cluster.peers[1].conn.timeout_ms = 300
+            }
+            let want: Error = if closes { .Closed } else { .TimedOut }
+            assert a.delete_groups(["a", "b"]) == [no_deletion("a", want), deletion("b", 0)]
+            let sent = one.requests()?
+            assert sent.len() == 4 && sent[1] == (DELETE_GROUPS, names_body(["b"], false)) && sent[3] == sent[1]
+            assert two.requests()? == [(DELETE_GROUPS, names_body(["a"], false))]
+            // The connection to broker 1 has no open answer, so it still works.
+            one.answer(coordinators([("b", 1, 0)]))
+            one.answer(deleted([("b", GROUP_ID_NOT_FOUND)]))
+            assert a.delete_groups(["b"]) == [deletion("b", GROUP_ID_NOT_FOUND)]
+        }
+    }
+}
+
+test "a broken connection changes the indexes of the other ones" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = two_brokers()
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let two = fake_broker(mut c, 2)?
+        defer two.close()
+        c.peers[0].conn.usable = false
+        // Broker 2 is at index 1, and at index 0 after the connection to broker 1 is gone.
+        let connected = c.connect_all([address_of(2), address_of(1)], deadline_after(1000))
+        assert connected.len() == 2 && connected[0] == .Ok(0) && connected[1] == .Err(.HostNotFound)
+        assert c.peers.len() == 1 && c.peers[0].address == address_of(2)
+    }
+}
