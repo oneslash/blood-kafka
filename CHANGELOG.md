@@ -26,6 +26,7 @@ Needs Blood 0.0.28.
 - **Monitoring:** `Producer.stats`, `SendQueue.stats` and `Consumer.stats` return counters for records, bytes, new tries, problems and connections. See "Monitoring" in the README. ([#34](https://github.com/oneslash/blood-kafka/pull/34))
 - `Consumer.seek_to_last_commit` goes back to the last commit, to read the same records again. ([#33](https://github.com/oneslash/blood-kafka/pull/33))
 - `PartitionMetadata.replicas` and `PartitionMetadata.in_sync` are the brokers with a copy of a partition. ([#36](https://github.com/oneslash/blood-kafka/pull/36))
+- `Metadata.controller` is a broker for changes of topics. ([#35](https://github.com/oneslash/blood-kafka/pull/35))
 - You can read the `topic`, `key` and `value` of a `ProducerRecord`. ([#30](https://github.com/oneslash/blood-kafka/pull/30))
 - **Start from a time:** `Start.Time` starts at the first record with this time or a later one. `Consumer.seek_all` moves all partitions to the start, to the end or to a time, also if the group has saved offsets. ([#31](https://github.com/oneslash/blood-kafka/pull/31))
 - `Consumer.partitions` returns the partitions of a consumer with their position, their end and the lag. ([#31](https://github.com/oneslash/blood-kafka/pull/31))
@@ -35,9 +36,9 @@ Needs Blood 0.0.28.
 
 ### Changed
 
-- With `isolation: .ReadCommitted`, which is the default, a consumer waits for the saved offsets that are in an open transaction. Before, it started at the older offset. ([#33](https://github.com/oneslash/blood-kafka/pull/33))
+- With `isolation: .ReadCommitted`, which is the default, a consumer waits for the saved offsets that are in an open transaction. Before, it started at the older offset. If the transaction is open for longer than `connection.timeout_ms`, `Consumer.open` or `Consumer.poll` fails with `Broker(88)`. ([#33](https://github.com/oneslash/blood-kafka/pull/33))
 - `PartitionMetadata` is not `Copy` any more, because it has lists now. Use `.clone()`. ([#36](https://github.com/oneslash/blood-kafka/pull/36))
-- If one broker refuses the login or has a wrong certificate, and another one is down, you get the error of the first one. Before, it was often `TimedOut`. ([#36](https://github.com/oneslash/blood-kafka/pull/36))
+- If one broker refuses the login or has a wrong certificate, and another one is down, you get the error of the first one. Before, it was often `TimedOut`. ([#35](https://github.com/oneslash/blood-kafka/pull/35), [#36](https://github.com/oneslash/blood-kafka/pull/36))
 - `Start` has a new case, `Time`. If your code has a `match` for it, add this case. ([#31](https://github.com/oneslash/blood-kafka/pull/31))
 - `Consumer.close` needs `std.sys.Dns`, `std.sys.Clock` and `std.sys.Random` too, because it can leave a group. `Producer.close` needs them too, because it can abort a transaction. ([#28](https://github.com/oneslash/blood-kafka/pull/28), [#32](https://github.com/oneslash/blood-kafka/pull/32))
 
