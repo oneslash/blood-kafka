@@ -225,13 +225,13 @@ priv fn decode_offset_delete(partitions: [PartitionOffset], frame: [u8]) -> Vec<
     let group_code = read_i16(mut r)?
     let _throttle_time_ms = read_i32(mut r)?
     let results: Vec<OffsetResult> = []
-    let copies = NameCopies {}
+    let copied = 0u64
     for _ in 0..read_count(mut r)? {
         let topic: TopicKey = .Name(read_classic_string(frame, mut r)?)
         for _ in 0..read_count(mut r)? {
             let partition = read_i32(mut r)?
             let error_code = read_i16(mut r)?
-            results.push(OffsetResult { topic: copy_key(mut copies, topic)?, partition, error_code, offset: -1 })
+            results.push(OffsetResult { topic: copy_key(mut copied, topic)?, partition, error_code, offset: -1 })
         }
     }
     if !r.is_empty() { fail .Malformed }
@@ -289,22 +289,22 @@ priv fn by_topic(partitions: [PartitionOffset]) -> Vec<Vec<u64>> {
 /// An array of topics in the response of this API.
 priv fn read_topics(api_key: i16, with_id: bool, frame: [u8], mut r: std.bytes.Reader) -> Vec<OffsetResult> fails { Error } {
     let results: Vec<OffsetResult> = []
-    let copies = NameCopies {}
+    let copied = 0u64
     for _ in 0..read_len(mut r)? {
         let topic: TopicKey = if with_id { .Id(read_topic_id(mut r)?) } else { .Name(read_string(frame, mut r)?) }
         for _ in 0..read_len(mut r)? {
             let partition = read_i32(mut r)?
             let (error_code, offset) = read_partition(api_key, mut r)?
             skip_tags(mut r)?
-            results.push(OffsetResult { topic: copy_key(mut copies, topic)?, partition, error_code, offset })
+            results.push(OffsetResult { topic: copy_key(mut copied, topic)?, partition, error_code, offset })
         }
         skip_tags(mut r)?
     }
     results
 }
 
-priv fn copy_key(mut copies: NameCopies, topic: TopicKey) -> TopicKey fails { Error } {
-    match topic { .Name(name) => .Name(copies.copied(name)?), .Id(id) => .Id(id) }
+priv fn copy_key(mut copied: u64, topic: TopicKey) -> TopicKey fails { Error } {
+    match topic { .Name(name) => .Name(copy_name(mut copied, name)?), .Id(id) => .Id(id) }
 }
 
 /// The fields after the partition number. Returns the error code and the offset.

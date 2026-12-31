@@ -116,7 +116,9 @@ test "the copies of a topic name for its changes and its producers have a limit"
         w.push_bytes(b"\x00\x00\x00")
         let topic = Topic { name: name.clone(), id: NO_TOPIC_ID }
         let wanted = PartitionOffset { topic: move topic, partition: 0, offset: 0 }
-        let found: Result<u64, Error> = try { .Ok(decode_open_transactions([wanted], w.view_of())?.len()) } catch { e => .Err(e) }
+        let found: Result<u64, Error> = try {
+            .Ok(decode_open_transactions([wanted], w.view_of())?.len())
+        } catch { e => .Err(e) }
         assert found == (if is_right { .Ok(count) } else { .Err(.Malformed) })
     }
 }
