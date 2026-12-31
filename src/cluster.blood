@@ -186,7 +186,7 @@ fn Cluster.find_coordinator(mut c: Cluster, of: CoordinatorOf, key: str, until: 
     fail last ?? .Broker(COORDINATOR_NOT_AVAILABLE)
 }
 
-/// The groups of all brokers, sorted by name.
+/// The groups of all brokers, sorted by name. All brokers get the request at the same time.
 fn Cluster.groups(mut c: Cluster, until: u64) -> Vec<GroupListing>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -194,11 +194,27 @@ fn Cluster.groups(mut c: Cluster, until: u64) -> Vec<GroupListing>
     let _ = c.metadata([], share(until, 2), true)?
     let ids: Vec<i32> = []
     for n in c.nodes { ids.push(n.id) }
-    let all: Vec<GroupListing> = []
-    for n in 0..ids.len() {
-        let i = c.leader(ids[n], share(until, ids.len() - n))?
-        for g in move c.peers[i].conn.list_groups()? { all.push(move g) }
+    let problem: Option<Error> = .None
+    let (brokers, failed) = c.leaders(ids, until)
+    for (_, e) in failed { problem = .Some(clearer(problem, e)) }
+    // The next try keeps the open connections, so it needs less time.
+    if problem is .Some(e) { fail e }
+
+    let waiting: Vec<(u64, Sent)> = []
+    for (_, i) in brokers {
+        try { waiting.push((i, c.peers[i].conn.send_list_groups()?)) } catch {
+            e => problem = .Some(clearer(problem, e))
+        }
     }
+    let all: Vec<GroupListing> = []
+    for (i, sent) in waiting {
+        // Also after a problem, because a connection with an open answer is not usable.
+        try {
+            for g in move c.peers[i].conn.receive_list_groups(sent)? { all.push(move g) }
+        } catch { e => problem = .Some(clearer(problem, e)) }
+    }
+    if problem is .Some(e) { fail e }
+
     all.sort_by { x, y => x.name.cmp(y.name) }
     let groups: Vec<GroupListing> = []
     // A group that just moved can be on two brokers.

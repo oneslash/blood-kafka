@@ -109,7 +109,7 @@ pub struct TopicResult {
 /// can fail while Kafka changes the others.
 ///
 /// If such a function fails with an error, for example `TimedOut` or `Closed`, you cannot know if Kafka did the
-/// work, because it sends the request only one time. If you call it again, a topic of the first call can fail with
+/// work, because it sends the request only one time. If you call it again, a topic or a group of the first call can fail with
 /// "exists" (36), with "unknown topic" (3) after `delete_topics`, or with "unknown group" (69) after
 /// `delete_groups`. The same is true for a topic that fails with 7 (Kafka needed too much time).
 ///

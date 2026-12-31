@@ -13,7 +13,12 @@ priv fn test_groups(can_share: bool)
     defer a.close()
     let topic = kafka.NewTopic { name: "admin-h", partitions: .Some(3), replicas: .Some(2) }
     check_results(a.create_topics([topic])?, [(0, "admin-h")])
-    let _ = leaders_after(mut a, "admin-h", 3)?
+    // The next clients can ask any broker, so both must know the topic.
+    for host in ["localhost:19092", "localhost:19093"] {
+        let b = kafka.Admin.open(kafka.AdminConfig { hosts: [host.clone()] })?
+        defer b.close()
+        let _ = leaders_after(mut b, "admin-h", 3)?
+    }
     {
         let p = open_producer()?
         defer p.close()
@@ -38,6 +43,7 @@ priv fn test_groups(can_share: bool)
     let names = ["admin-java", "admin-saved"].to_vec()
     if can_share {
         our_group(mut a)?
+        let _ = group_after(mut a, "admin-new", 0)?
         names = ["admin-java", "admin-new", "admin-saved"].to_vec()
     }
     let listed: Vec<str> = []
@@ -83,7 +89,13 @@ priv fn our_group(mut a: kafka.Admin)
     })?
     defer c.close()
     let ours = group_after(mut a, "admin-new", 3)?
+    // Kafka removes a silent consumer after 8 seconds.
+    c.keep_alive()?
     assert ours.members.len() == 1 && ours.members[0].client_id == "our consumer"
+    // All kinds in one call. Kafka 4.0.0 can have a group two times in this answer.
+    let all = a.describe_groups(["admin-java", "admin-new", "admin-saved", "admin-x"])?
+    assert all[0].state == "Stable" && all[1] == ours && all[2].state == "Empty"
+    assert all[3].error is .Some(e) && e.code == GROUP_ID_NOT_FOUND
     check_groups(a.delete_groups(["admin-new"])?, [(NON_EMPTY_GROUP, "admin-new")])
 }
 

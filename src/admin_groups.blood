@@ -156,7 +156,11 @@ priv fn Admin.ask_coordinators(mut a: Admin, names: [str], question: GroupQuesti
     try {
         let i = a.cluster.any(end)?
         a.cluster.peers[i].conn.until = end
-        for c in move a.cluster.peers[i].conn.find_coordinators(.Group, names)? {
+        let found = a.cluster.peers[i].conn.find_coordinators(.Group, names)?
+        let keys: Vec<str> = []
+        for c in found { keys.push(c.key.clone()) }
+        check_names(names, keys)?
+        for c in move found {
             let Coordinator { key, address, error } = move c
             if move address is .Some(at) {
                 match brokers.find_index({ b => b.0 == at }) {
@@ -170,7 +174,8 @@ priv fn Admin.ask_coordinators(mut a: Admin, names: [str], question: GroupQuesti
     } catch { e => problem = .Some(e) }
 
     for n in 0..brokers.len() {
-        let part = share(end, brokers.len() - n)
+        // A delete can need more time than one try, and the others still get the rest.
+        let part = share(if question == .Delete { end_of_try(until) } else { end }, brokers.len() - n)
         // This can be long after the last check. An error after the request would not say if Kafka did the work.
         a.cluster.check_peers()
         let connected: Result<u64, Error> = try { .Ok(a.cluster.peer(brokers[n].0, part)?) } catch { e => .Err(e) }
@@ -183,14 +188,31 @@ priv fn Admin.ask_coordinators(mut a: Admin, names: [str], question: GroupQuesti
         }
         if question == .Delete {
             a.cluster.peers[i].conn.until = until
-            for d in move a.cluster.peers[i].conn.delete_groups(brokers[n].1)? { answers.push(move d) }
+            let deleted = a.cluster.peers[i].conn.delete_groups(brokers[n].1)?
+            check_answers(brokers[n].1, deleted)?
+            for d in move deleted { answers.push(move d) }
             continue
         }
         try {
-            for d in move a.cluster.peers[i].conn.describe_groups(brokers[n].1)? { answers.push(move d) }
+            let all = a.cluster.peers[i].conn.describe_groups(brokers[n].1)?
+            check_answers(brokers[n].1, all)?
+            for d in move all { answers.push(move d) }
         } catch { e => problem = .Some(clearer(problem, e)) }
     }
     (move answers, problem)
+}
+
+/// Without this, a group that is not in the answer would be asked again, also for a delete.
+priv fn check_answers(names: [str], all: Vec<GroupDescription>) fails { Error } {
+    let answered: Vec<str> = []
+    for d in all { answered.push(d.group.clone()) }
+    check_names(names, answered)?
+}
+
+/// Each name must be in the answer one time. `names` has no name two times.
+priv fn check_names(names: [str], answered: Vec<str>) fails { Error } {
+    if answered.len() != names.len() { fail .Malformed }
+    for name in names { if !answered.contains(name) { fail .Malformed } }
 }
 
 /// Another broker or a later try can help.
@@ -282,6 +304,22 @@ priv fn decode_consumer_groups(version: i16, frame: [u8]) -> Vec<GroupDescriptio
     all
 }
 
+/// The groups that are not classic ones. If a broker of Kafka 4.0 has two of the groups, a group can be in the
+/// answer two times: one time with its members, and one time with an error, for example that it does not exist.
+priv fn new_groups_in(all: Vec<GroupDescription>) -> Vec<GroupDescription> {
+    let groups: Vec<GroupDescription> = []
+    for d in all { if d.error is .None { groups.push(d.clone()) } }
+    // All other errors count only without a description.
+    for d in all {
+        if d.error is .Some(e) && e.code != GROUP_ID_NOT_FOUND && e.code != UNSUPPORTED_VERSION
+            && groups.find_index({ g => g.group == d.group }) is .None
+        {
+            groups.push(d.clone())
+        }
+    }
+    groups
+}
+
 priv fn read_assignment(frame: [u8], mut r: std.bytes.Reader) -> Vec<MemberTopic> fails { Error } {
     let topics: Vec<MemberTopic> = []
     for _ in 0..read_len(mut r)? {
@@ -318,7 +356,7 @@ priv fn decode_classic_groups(frame: [u8]) -> Vec<GroupDescription> fails { Erro
             let span = read_span(mut r, read_len(mut r)?)?
             let topics: Vec<MemberTopic> = []
             // Other programs have their own format.
-            if protocol == "consumer" {
+            if code == 0 && protocol == "consumer" {
                 let read: Result<Vec<MemberTopic>, Error> = try {
                     .Ok(classic_assignment(frame[span.from..span.to])?)
                 } catch { e => .Err(e) }
@@ -357,19 +395,26 @@ priv fn classic_assignment(data: [u8]) -> Vec<MemberTopic> fails { Error } {
     // The member does not have its partitions yet.
     if data.is_empty() { return [] }
     let r = std.bytes.Reader.new(data)
-    let _version = read_i16(mut r)?
+    if read_i16(mut r)? < 0 { fail .Malformed } // the version
     let topics: Vec<MemberTopic> = []
-    for _ in 0..read_i32(mut r)? {
+    for _ in 0..read_count(mut r)? {
         let size = read_i16(mut r)?
         if size < 0 { fail .Malformed }
         let s = read_span(mut r, size.to_u64())?
         let topic = std.text.from_utf8_slice(data[s.from..s.to]) catch { std.Malformed { .. } => fail Error.Malformed }
         let partitions: Vec<i32> = []
-        for _ in 0..read_i32(mut r)? { partitions.push(read_i32(mut r)?) }
+        for _ in 0..read_count(mut r)? { partitions.push(read_i32(mut r)?) }
         topics.push(MemberTopic { topic: move topic, partitions: move partitions })
     }
     // Newer versions can have more fields.
     topics
+}
+
+/// The length of an array in the old format.
+priv fn read_count(mut r: std.bytes.Reader) -> i32 fails { Error } {
+    let count = read_i32(mut r)?
+    if count < 0 { fail .Malformed }
+    count
 }
 
 priv fn described(move group: str, move state: str, move members: Vec<GroupMember>, move error: Option<AdminError>)

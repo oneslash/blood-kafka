@@ -97,9 +97,9 @@ priv fn classic_groups(groups: [(str, i16, str, str, Option<Vec<u8>>)]) -> Vec<u
     group_answer(w)
 }
 
-/// Version 3, the topics "t" (0 and 5) and "u" (none), and no other data.
-priv const JAVA_ASSIGNMENT: [u8; 28] =
-    b"\x00\x03\x00\x00\x00\x02\x00\x01t\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x05\x00\x01u\x00\x00\x00\x00"
+/// Version 3, the topics "t" (0 and 5) and "u" (none), and no other data (-1).
+priv const JAVA_ASSIGNMENT: [u8; 32] =
+    b"\x00\x03\x00\x00\x00\x02\x00\x01t\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x05\x00\x01u\x00\x00\x00\x00\xff\xff\xff\xff"
 
 priv fn deleted(groups: [(str, i16)]) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
@@ -213,6 +213,18 @@ test "the answers about groups" {
     assert decode_delete_groups(frame)? == [failed_group("a", .None), refused_group("b", NON_EMPTY_GROUP, "")]
 }
 
+test "Kafka 4.0 has a group two times in its answer" {
+    let not_found = refused_group("a", GROUP_ID_NOT_FOUND, "not found")
+    let starts = refused_group("a", COORDINATOR_LOAD_IN_PROGRESS, "")
+    let old = refused_group("b", UNSUPPORTED_VERSION, "")
+    for wrong in [not_found.clone(), starts.clone()] {
+        assert new_groups_in([wrong.clone(), old.clone(), new_group("a"), old.clone()]) == [new_group("a")]
+        assert new_groups_in([new_group("a"), wrong.clone()]) == [new_group("a")]
+    }
+    assert new_groups_in([not_found.clone(), starts.clone(), starts.clone()]) == [starts]
+    assert new_groups_in([not_found.clone(), not_found.clone()]).is_empty()
+}
+
 test "the answer about classic groups" {
     let java = JAVA_ASSIGNMENT.to_vec()
     let frame = frame_of(DESCRIBE_GROUPS, 5, classic_groups([
@@ -239,6 +251,18 @@ test "the answer about classic groups" {
         refused_group("g", UNKNOWN_SERVER_ERROR, unknown),
         refused_group("h", UNKNOWN_SERVER_ERROR, unknown),
     ]
+    // A wrong size of the name, version, number of topics, or number of partitions.
+    for wrong in [
+        b"\x00\x00\x00\x00\x00\x01\xff\xff".to_vec(), b"\xff\xff\x00\x00\x00\x00".to_vec(),
+        b"\x00\x00\xff\xff\xff\xff".to_vec(), b"\x00\x00\x00\x00\x00\x01\x00\x01t\xff\xff\xff\xff".to_vec(),
+    ] {
+        let read: Result<Vec<MemberTopic>, Error> = try { .Ok(classic_assignment(wrong)?) } catch { e => .Err(e) }
+        assert read == .Err(.Malformed)
+    }
+    // The error of the broker is more important than a wrong assignment.
+    let refused = b"\x00\x00\x00\x07".to_vec()
+    for b in classic_groups([("a", 30, "", "consumer", .Some(b"\x00".to_vec()))]) { refused.push(b) }
+    assert decode_classic_groups(refused)? == [refused_group("a", 30, "")]
     // A newer version can have more data at the end.
     java.push(9)
     assert classic_assignment(java)? == topics
@@ -270,15 +294,22 @@ test "the groups of all brokers" {
         // 29: the user does not have the permission. A new try does not help.
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(listed(29, []))
-        assert list_error(mut a) == .Some(.Broker(29)) && two.requests()?.is_empty()
+        two.answer(listed(0, []))
+        assert list_error(mut a) == .Some(.Broker(29))
+        assert one.requests()?.len() == 2 && two.requests()?.len() == 1
 
-        // Without broker 2, the list would not be complete.
+        // After this, the connections are still open.
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(listed(0, [("b", "classic")]))
+        two.answer(listed(0, []))
+        assert a.groups()? == [listing("b", "classic")]
+        assert one.requests()?.len() == 2 && two.requests()?.len() == 1
+
+        // Without broker 2, the list would not be complete, so broker 1 does not need to answer.
         std.sys.Net.shutdown_write(two.fd)?
-        for _ in 0..20 {
-            one.answer(metadata_with(TOPIC_ID, [1, 1]))
-            one.answer(listed(0, [("b", "classic")]))
-        }
+        for _ in 0..20 { one.answer(metadata_with(TOPIC_ID, [1, 1])) }
         assert list_error(mut a) == .Some(.HostNotFound)
+        for (api_key, _) in one.requests()? { assert api_key == METADATA }
     }
 }
 
@@ -308,7 +339,7 @@ test "describe groups of two brokers" {
         assert sent == [
             (FIND_COORDINATOR, 4, find.into_vec()),
             (CONSUMER_GROUP_DESCRIBE, 1, names_body(["a", "c", "d"], true)),
-            (DESCRIBE_GROUPS, 5, names_body(["d", "c"], true)),
+            (DESCRIBE_GROUPS, 5, names_body(["c", "d"], true)),
         ]
         assert two.requests()? == [(CONSUMER_GROUP_DESCRIBE, names_body(["b"], true))]
 
@@ -410,6 +441,65 @@ test "a broker does not say where the groups are" {
             // the connection, it gets no request.
             assert (std.sys.Clock.now() - before) / 1_000_000 == if silent { 600u64 } else { 0u64 }
             assert one.requests()?.len() == if silent { 1u64 } else { 0u64 }
+        }
+    }
+}
+
+test "an answer without a group, or with a group two times" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        for wrong in [
+            coordinators([("a", 1, 0)]), coordinators([("a", 1, 0), ("a", 1, 0)]),
+            coordinators([("a", 1, 0), ("b", 1, 0), ("a", 1, 0)]),
+        ] {
+            one.answer(wrong)
+            assert delete_error(mut a, ["a", "b"]) == .Some(.Malformed)
+            assert one.requests()?.len() == 1
+        }
+        // Kafka could have deleted both, so there is no second delete.
+        for wrong in [deleted([("a", 0)]), deleted([("a", 0), ("a", 0)]), deleted([("a", 0), ("c", 0)])] {
+            one.answer(coordinators([("a", 1, 0), ("b", 1, 0)]))
+            one.answer(wrong)
+            assert delete_error(mut a, ["a", "b"]) == .Some(.Malformed)
+            assert one.requests()?.len() == 2
+        }
+        one.answer(coordinators([("a", 1, 0), ("b", 1, 0)]))
+        one.answer(new_groups(1, [("a", 0), ("c", 0), ("b", 0)]))
+        assert describe_error(mut a, ["a", "b"]) == .Some(.Malformed)
+        assert one.requests()?.len() == 2
+    }
+}
+
+test "a slow delete, and then another broker" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (slow_ms, login_ends) in [(910u64, false), (100, true)] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            if login_ends {
+                // The login of broker 2 is over before the delete on broker 1 ends.
+                a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 50_000_000
+            } else {
+                a.cluster.peers[1].conn.usable = false
+            }
+            one.answer(coordinators([("a", 1, 0), ("b", 2, 0)]))
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: slow_ms * 1_000_000 })
+            one.answer(deleted([("a", 0)]))
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            for _ in 0..20 { one.answer(coordinators([("b", 2, 0)])) }
+            two.answer(deleted([("b", 0)]))
+            // It has time to connect again, which is not possible here. It does not use the old connection.
+            assert delete_error(mut a, ["a", "b"]) == .Some(.HostNotFound)
+            assert two.requests()?.is_empty()
+            let deletes: u64 = 0
+            for (api_key, _) in one.requests()? { if api_key == DELETE_GROUPS { deletes += 1 } }
+            assert deletes == 1
         }
     }
 }
