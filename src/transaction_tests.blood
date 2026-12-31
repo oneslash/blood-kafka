@@ -737,3 +737,20 @@ test "the configuration of a transaction" {
         assert e == .Some(.InvalidInput)
     }
 }
+
+test "the connection to the coordinator is too old after a slow answer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = transactional()
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        p.cluster.peers[1].conn.idle_until = deadline_after(10)
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
+        one.answer(coordinator_is(2))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert send_error(mut p, ["a"]) is .Some(_)
+        assert one.requests()?[0] == finds() && two.requests()?.is_empty()
+    }
+}

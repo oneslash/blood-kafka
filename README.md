@@ -686,7 +686,8 @@ std.sys.Stdio.eprintln("${s.records / std.num.max(s.batches, 1)} records in each
 - Any task can call `queue.stats()`. If `used_bytes` is often near `max_bytes`, Kafka is slower than your tasks.
 - For the consumer, look at `problems`, and at `lag()` of each partition in `consumer.partitions()`.
 - `network` has the connections, the requests and the bytes. Many new `connections` mean that brokers or the
-  network have problems. Kafka also closes connections that nobody uses for some time, by default 10 minutes.
+  network have problems. But a client that is quiet for `connection.max_idle_ms`, by default 3 minutes, also opens
+  new ones.
 
 ## TLS and login
 

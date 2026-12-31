@@ -161,7 +161,7 @@ priv fn kafka_refuses_topics(mut a: kafka.Admin)
     {
         let b = kafka.Admin.open(kafka.AdminConfig {
             hosts: ["localhost:19092"],
-            connection: kafka.Config { client_id: "slow", timeout_ms: 60_000 },
+            connection: kafka.Config { client_id: "slow", timeout_ms: 60_000, max_idle_ms: 1000 },
         })?
         defer b.close()
         // Both connections are open before the time is measured.

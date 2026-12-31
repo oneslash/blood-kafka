@@ -280,7 +280,6 @@ fn Producer.load_producer_id(mut p: Producer, until: u64)
     fails { Error }
 {
     if p.acks != .All || p.first_sequence is .Some(_) { return }
-    p.cluster.check_peers()
     p.first_sequence = .Some(p.cluster.init_producer_id(until)?)
 }
 
@@ -322,7 +321,6 @@ priv fn Producer.load_topics(mut p: Producer, records: [ProducerRecord], until: 
         names.push(r.topic.clone())
     }
     if names.is_empty() { return }
-    p.cluster.check_peers()
     let m = p.cluster.metadata(names, until)?
     for name in names { p.use_metadata(topic_metadata(m, name)?) }
 }
@@ -522,8 +520,6 @@ fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
         b.tried = true
         if !ids.contains(b.leader) { ids.push(b.leader) }
     }
-    // A request on a connection that is closed has no clear result.
-    p.cluster.check_peers()
     let (peers, failed) = p.cluster.leaders(ids, until)
     for (id, e) in failed { for n in waiting_for(batches, id) { batches[n].failed(e, false) } }
 

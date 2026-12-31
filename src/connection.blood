@@ -19,7 +19,7 @@ pub struct Config {
     /// `.None` means no encryption.
     pub tls: Option<Tls> = .None,
     pub login: Option<Login> = .None,
-    /// A `Producer`, a `Consumer` and an `Admin` do not use a connection again if it had no answer for this time. They
+    /// A `Producer`, a `Consumer` and an `Admin` do not use a connection again if it had no request for this time. They
     /// open a new one. This must be less than `connections.max.idle.ms` of the brokers (10 minutes by default) and less
     /// than the limit of all firewalls and load balancers on the way (often 4 minutes). If a broker closes a connection
     /// at the moment of a change, nobody knows if Kafka made the change.
@@ -43,7 +43,8 @@ pub linear struct Connection {
     /// When to stop using the connection, because Kafka ends the login soon after it.
     priv login_until: u64 = std.u64.MAX,
     priv max_idle_ms: u32,
-    /// When to stop using the connection if it gets no other answer.
+    /// When to stop using the connection if there is no new request. This counts from the last request and not from its
+    /// answer, because we can read an answer long after Kafka sent it.
     priv idle_until: u64 = NO_LIMIT,
     /// All requests end at this time, also if `timeout_ms` is longer.
     priv until: u64 = NO_LIMIT,
@@ -647,6 +648,7 @@ priv fn Connection.send_request(mut c: Connection, move request: std.bytes.Bytes
     let id = c.next_id
     c.next_id = if id == std.i32.MAX { 0 } else { id + 1 }
     c.usable = false
+    c.idle_until = deadline_after(c.max_idle_ms.to_u64())
     c.requests += 1
     c.send(request, deadline)?
     Sent { id, deadline }
@@ -667,7 +669,6 @@ fn Connection.receive_response(mut c: Connection, sent: Sent) -> Vec<u8>
     let frame = c.receive(length.to_u64(), sent.deadline)?
     if std.bytes.load_u32_be(frame, 0) != sent.id.to_u32() { fail .Malformed }
     c.usable = true
-    c.idle_until = deadline_after(c.max_idle_ms.to_u64())
     frame
 }
 

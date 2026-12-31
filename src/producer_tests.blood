@@ -723,6 +723,28 @@ test "Kafka closed an idle connection" {
     }
 }
 
+test "the producer does not use a connection that was idle for too long" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        // Without a producer ID, there is no new try after a missing answer.
+        p.acks = .Leader
+        p.first_sequence = .None
+        p.cluster.config.max_idle_ms = 5000
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        one.answer(produced(TOPIC_ID, [(0, 0, 100)]))
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(100))]) && one.requests()?.len() == 1
+        std.sim.Env.advance(std.time.millis(5000))
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(produced(TOPIC_ID, [(1, 0, 200)]))
+        assert send(mut p, values(["b"])) == .Ok([(1, [0], .Ok(200))])
+        assert one.requests()?.is_empty() && two.requests()?.len() == 2
+    }
+}
+
 test "a request that was not sent is sent again" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = producer([1, 2])

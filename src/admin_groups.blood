@@ -77,7 +77,6 @@ pub fn Admin.groups(mut a: Admin) -> Vec<GroupListing>
     let until = a.until()
     let last: Option<Error> = .None
     loop {
-        a.cluster.check_peers()
         try { return a.cluster.groups(end_of_try(until))? } catch { e => wait_after(mut last, e, until)? }
     }
 }
@@ -176,11 +175,8 @@ priv fn Admin.try_delete_groups(mut a: Admin, names: [str], until: u64, mut done
         }
     } catch { e => for name in names { problems.push((name.clone(), e)) } }
 
-    // Each step can take long. An error after the request would not say if Kafka did the work.
-    a.cluster.check_peers()
     // The question for the coordinators can need most of the time until `end`.
     let connected = a.cluster.connect_all(addresses, end_of_try(until))
-    a.cluster.check_peers()
     let waiting: Vec<(u64, u64, Sent)> = []
     for n in 0..groups.len() {
         try {
@@ -233,7 +229,6 @@ fn Admin.coordinators_of(mut a: Admin, of: CoordinatorOf, names: [str], end: u64
 {
     let brokers: Vec<(Address, Vec<str>)> = []
     let refused: Vec<(str, Option<AdminError>)> = []
-    a.cluster.check_peers()
     let i = a.cluster.any(end)?
     a.cluster.peers[i].conn.until = end
     let found = a.cluster.peers[i].conn.find_coordinators(of, names)?
@@ -264,8 +259,6 @@ priv fn Admin.ask_coordinators(mut a: Admin, names: [str], end: u64) -> (Vec<Gro
         let (brokers, refused) = a.coordinators_of(.Group, names, end)?
         for (name, error) in move refused { answers.push(failed_group(move name, move error)) }
         for n in 0..brokers.len() {
-            // This can be long after the last check.
-            a.cluster.check_peers()
             try {
                 let i = a.cluster.peer(brokers[n].0, share(end, brokers.len() - n))?
                 let all = a.cluster.peers[i].conn.describe_groups(brokers[n].1)?

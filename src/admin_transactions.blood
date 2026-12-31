@@ -72,7 +72,6 @@ pub fn Admin.transactions(mut a: Admin) -> Vec<TransactionListing>
     let until = a.until()
     let last: Option<Error> = .None
     loop {
-        a.cluster.check_peers()
         try {
             let end = end_of_try(until)
             let brokers = a.cluster.broker_ids(end)?
@@ -217,11 +216,8 @@ priv fn Admin.leader_with(mut a: Admin, t: OpenTransaction, end: u64) -> Option<
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    a.cluster.check_peers()
     let m = a.cluster.metadata([t.topic.clone()], end)?
     let leader = leader_of(topic_metadata(m, t.topic)?, t.partition)?
-    // The metadata can take long.
-    a.cluster.check_peers()
     let i = a.cluster.leader(leader, end)?
     let wanted = PartitionOffset {
         topic: Topic { name: t.topic.clone(), id: NO_TOPIC_ID }, partition: t.partition, offset: NO_OFFSET,
@@ -240,14 +236,11 @@ priv fn Admin.try_open_transactions(mut a: Admin, names: [str], end: u64) -> Vec
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    a.cluster.check_peers()
     let m = a.cluster.metadata(names, end)?
     let brokers: Vec<(i32, Vec<PartitionOffset>)> = []
     for name in names { add_by_leader(mut brokers, topic_metadata(m, name)?, NO_OFFSET) }
     let all: Vec<OpenTransaction> = []
     for n in 0..brokers.len() {
-        // This can be long after the last check.
-        a.cluster.check_peers()
         // Without a leader, the ID is -1, and no broker has it.
         let i = a.cluster.leader(brokers[n].0, end)?
         for t in move a.cluster.peers[i].conn.open_transactions(brokers[n].1)? { all.push(move t) }
@@ -424,8 +417,6 @@ fn Admin.try_describe_transactions(mut a: Admin, ids: [str], end: u64) -> Vec<Tr
         error: move error,
     }) }
     for n in 0..brokers.len() {
-        // This can be long after the last check.
-        a.cluster.check_peers()
         let i = a.cluster.peer(brokers[n].0, end)?
         let w = std.bytes.Bytes.new()
         write_describe_transactions(mut w, brokers[n].1)

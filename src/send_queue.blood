@@ -551,7 +551,6 @@ priv fn Sending.load(
         names.push(s.topics[t].name.clone())
     }
     if !names.is_empty() {
-        p.cluster.check_peers()
         try {
             let m = p.cluster.metadata(names, end_of_try(until))?
             for t in missing {
