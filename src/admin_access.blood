@@ -1,0 +1,369 @@
+/// Access rules of Kafka (ACLs): who can do what. DescribeAcls, CreateAcls and DeleteAcls, v2 and v3. All brokers that
+/// this client supports have v2. Only v3 has rules for users, but the format is the same.
+namespace kafka
+
+priv const DESCRIBE_ACLS: i16 = 29
+priv const CREATE_ACLS: i16 = 30
+priv const DELETE_ACLS: i16 = 31
+
+/// In a filter: all kinds, all operations, allowed and denied, and names of both types.
+priv const ANY: u8 = 1
+/// In a filter: all rules that Kafka uses for this name, also those for "*" and for a prefix.
+priv const MATCH: u8 = 2
+
+/// Allows or denies one operation. Kafka has no order for the rules: if one denies the operation, it does not matter
+/// how many allow it. Without a rule for a resource, only the super users can use it, but the brokers can have another
+/// default (`allow.everyone.if.no.acl.found`).
+@derive(Eq, Show)
+pub struct AccessRule {
+    pub kind: ResourceKind,
+    /// The name of the topic, the group, and so on. "*" means all of this kind. For `.Cluster`, it is always
+    /// "kafka-cluster".
+    pub name: str,
+    pub name_type: NameType = .Exact,
+    /// With its type, for example "User:alice". "User:*" means all users, and "User:ANONYMOUS" is a client without a
+    /// login.
+    pub user: str,
+    /// The IP address of the client. "*" means all.
+    pub host: str = "*",
+    pub operation: Operation,
+    pub access: Access = .Allow,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResourceKind {
+    Topic,
+    Group,
+    /// For example to create topics, or to change access rules.
+    Cluster,
+    /// The ID of a producer with transactions.
+    TransactionalId,
+    DelegationToken,
+    /// For delegation tokens of other users. The name has its type too, for example "User:alice".
+    User,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NameType {
+    Exact,
+    /// The rule is for all names that start with this one.
+    Prefix,
+}
+
+/// Each API of Kafka needs some of these. See "Operations and Resources on Protocols" in the documentation of Kafka.
+@derive(Copy, Eq, Show)
+pub enum Operation {
+    /// All operations of this kind of resource.
+    All,
+    /// To read a topic, or to use a group. This allows `Describe` too.
+    Read,
+    /// To write to a topic, or to use a transactional ID. This allows `Describe` too.
+    Write,
+    Create,
+    /// This allows `Describe` too.
+    Delete,
+    /// This allows `Describe` too.
+    Alter,
+    Describe,
+    ClusterAction,
+    DescribeConfigs,
+    /// This allows `DescribeConfigs` too.
+    AlterConfigs,
+    IdempotentWrite,
+    CreateTokens,
+    DescribeTokens,
+    /// Older versions of Kafka do not know it, and close the connection.
+    TwoPhaseCommit,
+    /// An operation of a newer Kafka, with its number.
+    Other(u8),
+}
+
+@derive(Copy, Eq, Show)
+pub enum Access {
+    Allow,
+    Deny,
+}
+
+/// For `Admin.access_rules`. `.None` means all.
+pub struct AccessFilter {
+    pub kind: Option<ResourceKind> = .None,
+    /// All rules that Kafka uses for a resource with this name. This includes the rules for "*", and for a prefix of
+    /// the name.
+    pub name: Option<str> = .None,
+    /// Only the rules with exactly this text, for example "User:alice". So the rules for "User:*" are not included.
+    pub user: Option<str> = .None,
+}
+
+/// From `Admin.add_access_rules`.
+@derive(Eq, Show)
+pub struct AddedRule {
+    pub rule: AccessRule,
+    /// `.None` if it worked, or if the rule existed before.
+    pub error: Option<AdminError>,
+}
+
+/// From `Admin.delete_access_rules`.
+@derive(Eq, Show)
+pub struct DeletedRule {
+    pub rule: AccessRule,
+    /// If not, there was nothing to delete. Then look for a mistake in the rule, because another one can still allow the
+    /// access.
+    pub existed: bool,
+    /// `.None` if the rule does not exist any more.
+    pub error: Option<AdminError>,
+}
+
+/// Lists access rules, in no fixed order.
+///
+/// It fails with `Broker(54)` if the brokers have no access rules (no authorizer), and with `Broker(31)` if you may not
+/// see them.
+pub fn Admin.access_rules(mut a: Admin, filter: AccessFilter = AccessFilter {}) -> Vec<AccessRule>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let w = std.bytes.Bytes.new()
+    write_access_filter(mut w, filter)
+    let until = a.until()
+    loop {
+        try {
+            let i = a.open_peer(until)?
+            return decode_access_rules(a.cluster.peers[i].conn.access(DESCRIBE_ACLS, w.view_of())?)?
+        } catch { e => wait_after(e, until)? }
+    }
+}
+
+/// Adds access rules. A rule that exists already stays, and has no error. A user without a type, for example "alice"
+/// and not "User:alice", is `InvalidInput`.
+///
+/// Returns one result for each rule, in the order of `rules`. If the call fails with an error, for example `TimedOut`
+/// or `Closed`, Kafka can have added the rules, and this function does not send them again. You can call it again with the
+/// same rules, because Kafka never has a rule two times.
+///
+/// The first rule for a resource can take the access away from all other users, if the brokers have
+/// `allow.everyone.if.no.acl.found`.
+pub fn Admin.add_access_rules(mut a: Admin, rules: [AccessRule]) -> Vec<AddedRule>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if rules.is_empty() { return [] }
+    // Kafka 3.8.1 takes a user without a type, but then it cannot check the access to this resource any more.
+    for r in rules { if !std.text.contains(r.user, ":") { fail .InvalidInput } }
+    decode_added_rules(rules, a.change_access(CREATE_ACLS, rules)?)?
+}
+
+/// Deletes exactly these access rules, for example some from `access_rules`. All parts must be the same: a rule for "*"
+/// does not delete the rules for single names.
+///
+/// Returns one result for each rule, in the order of `rules`. If the call fails with an error, for example `TimedOut`
+/// or `Closed`, Kafka can have deleted the rules, and this function does not send them again. You can call it again with
+/// the same rules, but then `existed` can be false.
+pub fn Admin.delete_access_rules(mut a: Admin, rules: [AccessRule]) -> Vec<DeletedRule>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if rules.is_empty() { return [] }
+    decode_deleted_rules(rules, a.change_access(DELETE_ACLS, rules)?)?
+}
+
+/// Sends the rules one time, to any broker. It sends them to the controller.
+priv fn Admin.change_access(mut a: Admin, api_key: i16, rules: [AccessRule]) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let w = std.bytes.Bytes.new()
+    write_access_rules(mut w, rules)?
+    let until = a.until()
+    loop {
+        // Kafka did nothing until now, so all errors here are safe for a new try.
+        let found: Result<u64, Error> = try { .Ok(a.open_peer(until)?) } catch { e => .Err(e) }
+        match found {
+            .Ok(i) => {
+                a.cluster.peers[i].conn.until = until
+                return a.cluster.peers[i].conn.access(api_key, w.view_of())?
+            }
+            .Err(e) => wait_after(e, until)?
+        }
+    }
+}
+
+priv fn ResourceKind.code(k: ResourceKind) -> u8 {
+    match k {
+        .Topic => 2,
+        .Group => 3,
+        .Cluster => 4,
+        .TransactionalId => 5,
+        .DelegationToken => 6,
+        .User => 7,
+    }
+}
+
+priv fn NameType.code(t: NameType) -> u8 { match t { .Exact => 3, .Prefix => 4 } }
+
+priv fn Access.code(a: Access) -> u8 { match a { .Deny => 2, .Allow => 3 } }
+
+priv fn Operation.code(o: Operation) -> u8 fails { Error } {
+    match o {
+        .All => 2,
+        .Read => 3,
+        .Write => 4,
+        .Create => 5,
+        .Delete => 6,
+        .Alter => 7,
+        .Describe => 8,
+        .ClusterAction => 9,
+        .DescribeConfigs => 10,
+        .AlterConfigs => 11,
+        .IdempotentWrite => 12,
+        .CreateTokens => 13,
+        .DescribeTokens => 14,
+        .TwoPhaseCommit => 15,
+        // 1 would delete the rules for all operations.
+        .Other(code) => if code <= 15 { fail .InvalidInput } else { code },
+    }
+}
+
+priv fn operation(code: u8) -> Operation fails { Error } {
+    match code {
+        0 | 1 => fail .Malformed,
+        2 => .All,
+        3 => .Read,
+        4 => .Write,
+        5 => .Create,
+        6 => .Delete,
+        7 => .Alter,
+        8 => .Describe,
+        9 => .ClusterAction,
+        10 => .DescribeConfigs,
+        11 => .AlterConfigs,
+        12 => .IdempotentWrite,
+        13 => .CreateTokens,
+        14 => .DescribeTokens,
+        15 => .TwoPhaseCommit,
+        _ => .Other(code),
+    }
+}
+
+/// The body of CreateAcls. DeleteAcls has the same format, with filters: without null and `ANY`, a filter is for one
+/// rule.
+priv fn write_access_rules(mut w: std.bytes.Bytes, rules: [AccessRule]) fails { Error } {
+    write_len(mut w, rules.len())
+    for r in rules {
+        w.push_byte(r.kind.code())
+        write_bytes(mut w, r.name)
+        w.push_byte(r.name_type.code())
+        write_bytes(mut w, r.user)
+        write_bytes(mut w, r.host)
+        w.push_byte(r.operation.code()?)
+        w.push_byte(r.access.code())
+        write_no_tags(mut w)
+    }
+    write_no_tags(mut w)
+}
+
+/// The body of DescribeAcls.
+priv fn write_access_filter(mut w: std.bytes.Bytes, filter: AccessFilter) {
+    w.push_byte(match filter.kind { .Some(k) => k.code(), .None => ANY })
+    match filter.name { .Some(name) => write_bytes(mut w, name), .None => write_null(mut w) }
+    w.push_byte(if filter.name is .Some(_) { MATCH } else { ANY })
+    match filter.user { .Some(user) => write_bytes(mut w, user), .None => write_null(mut w) }
+    write_null(mut w) // all hosts
+    w.push_byte(ANY) // operation
+    w.push_byte(ANY) // allowed or denied
+    write_no_tags(mut w)
+}
+
+/// The kind, the name and its type.
+priv fn read_access_resource(frame: [u8], mut r: std.bytes.Reader) -> (ResourceKind, str, NameType) fails { Error } {
+    let kind: ResourceKind = match read_u8(mut r)? {
+        2 => .Topic,
+        3 => .Group,
+        4 => .Cluster,
+        5 => .TransactionalId,
+        6 => .DelegationToken,
+        7 => .User,
+        _ => fail .Malformed,
+    }
+    let name = read_string(frame, mut r)?
+    let name_type: NameType = match read_u8(mut r)? { 3 => .Exact, 4 => .Prefix, _ => fail .Malformed }
+    (kind, move name, name_type)
+}
+
+/// The rest of a rule.
+priv fn read_access_rule(frame: [u8], mut r: std.bytes.Reader, resource: (ResourceKind, str, NameType)) -> AccessRule
+    fails { Error }
+{
+    let user = read_string(frame, mut r)?
+    let host = read_string(frame, mut r)?
+    let operation = operation(read_u8(mut r)?)?
+    let access: Access = match read_u8(mut r)? { 2 => .Deny, 3 => .Allow, _ => fail .Malformed }
+    skip_tags(mut r)?
+    AccessRule {
+        kind: resource.0,
+        name: resource.1.clone(),
+        name_type: resource.2,
+        user: move user,
+        host: move host,
+        operation,
+        access,
+    }
+}
+
+priv fn read_admin_error(frame: [u8], mut r: std.bytes.Reader) -> Option<AdminError> fails { Error } {
+    let code = read_i16(mut r)?
+    let message = read_nullable_string(frame, mut r)? ?? ""
+    admin_error(code, move message)
+}
+
+priv fn decode_access_rules(frame: [u8]) -> Vec<AccessRule> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    if read_admin_error(frame, mut r)? is .Some(e) { fail .Broker(e.code) }
+    let rules: Vec<AccessRule> = []
+    for _ in 0..read_len(mut r)? {
+        let resource = read_access_resource(frame, mut r)?
+        for _ in 0..read_len(mut r)? { rules.push(read_access_rule(frame, mut r, resource)?) }
+        skip_tags(mut r)?
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    rules
+}
+
+/// The results do not say their rule, but they have the same order.
+priv fn decode_added_rules(rules: [AccessRule], frame: [u8]) -> Vec<AddedRule> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    if read_len(mut r)? != rules.len() { fail .Malformed }
+    let results: Vec<AddedRule> = []
+    for rule in rules {
+        let error = read_admin_error(frame, mut r)?
+        skip_tags(mut r)?
+        results.push(AddedRule { rule: rule.clone(), error: move error })
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    results
+}
+
+priv fn decode_deleted_rules(rules: [AccessRule], frame: [u8]) -> Vec<DeletedRule> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    if read_len(mut r)? != rules.len() { fail .Malformed }
+    let results: Vec<DeletedRule> = []
+    for rule in rules {
+        let error = read_admin_error(frame, mut r)?
+        let existed = false
+        for _ in 0..read_len(mut r)? {
+            existed = true
+            let problem = read_admin_error(frame, mut r)?
+            if error is .None { error = move problem }
+            let resource = read_access_resource(frame, mut r)?
+            let _ = read_access_rule(frame, mut r, resource)?
+        }
+        skip_tags(mut r)?
+        results.push(DeletedRule { rule: rule.clone(), existed, error: move error })
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    results
+}

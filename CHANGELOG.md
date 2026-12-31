@@ -15,6 +15,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 - **Topics:** `Admin` creates and deletes topics, adds partitions, and reads and changes the settings of topics. `Admin.stats` counts its connections, requests and bytes. See "Create and delete topics" in the README.
 - **Groups:** `Admin.groups` lists all groups, `Admin.describe_groups` returns the members of a group with their partitions, and `Admin.delete_groups` deletes groups with their saved offsets. See "List and delete groups" in the README.
 - **Offsets of groups:** `Admin.group_offsets` returns the saved offsets of a group, and `Admin.set_group_offsets` changes them, for example to read records again. `Admin.delete_group_offsets` deletes the offsets of topics that the group does not read any more. `Admin.find_offsets` returns the first offsets of topics, the last ones, or those at a time. See "List and delete groups" in the README.
+- **Access rules:** `Admin.access_rules` lists the access rules (ACLs) of Kafka, `Admin.add_access_rules` adds some, and `Admin.delete_access_rules` deletes them. See "Access rules" in the README.
 - **Delete old records:** `Admin.delete_records` deletes all records of a partition before an offset. See "Create and delete topics" in the README.
 - **Monitoring:** `Producer.stats`, `SendQueue.stats` and `Consumer.stats` return counters for records, bytes, new tries, problems and connections. See "Monitoring" in the README.
 - `Consumer.seek_to_last_commit` goes back to the last commit, to read the same records again.
