@@ -33,9 +33,10 @@ priv fn dirs_answer(version: i16) -> Vec<u8> {
     write_bytes(mut w, "/b")
     write_len(mut w, 2)
     write_bytes(mut w, "t")
-    write_len(mut w, 2)
+    write_len(mut w, 3)
     write_stored(mut w, 10, 5_000_000_000, 0, false)
     write_stored(mut w, 2, 0, 7, true)
+    write_stored(mut w, 0, 2, -5, true)
     write_no_tags(mut w)
     write_bytes(mut w, "s")
     write_len(mut w, 1)
@@ -57,6 +58,7 @@ priv fn dirs_answer(version: i16) -> Vec<u8> {
 priv fn dirs_of(version: i16) -> Vec<LogDir> {
     let stored: Vec<StoredPartition> = [
         StoredPartition { topic: "s", partition: 3, bytes: 1, offset_lag: .None, is_future: false },
+        StoredPartition { topic: "t", partition: 0, bytes: 2, offset_lag: .None, is_future: true },
         StoredPartition { topic: "t", partition: 2, bytes: 0, offset_lag: .Some(7), is_future: true },
         StoredPartition { topic: "t", partition: 10, bytes: 5_000_000_000, offset_lag: .Some(0), is_future: false },
     ]
@@ -106,19 +108,26 @@ test "the directories in an answer" {
     write_len(mut w, 0)
     write_no_tags(mut w)
     assert dirs_in(4, with_id(w.into_vec())) == .Err(.Broker(31))
-    // The broker always knows the size of a partition.
-    let w = dirs_start(0)
-    write_len(mut w, 1)
-    write_i16(mut w, 0)
-    write_bytes(mut w, "/a")
-    write_len(mut w, 1)
-    write_bytes(mut w, "t")
-    write_len(mut w, 1)
-    write_stored(mut w, 0, -1, 0, false)
-    write_no_tags(mut w)
-    write_disk(mut w, 4, 1, 1, false)
-    write_no_tags(mut w)
-    assert dirs_in(4, with_id(w.into_vec())) == .Err(.Malformed)
+    // The length of the topic name, the partition, its size, the size of the disk and the free space. The broker always
+    // knows the size of a partition.
+    for (length, partition, bytes, total, free, is_right) in [
+        (249u64, 0i32, 0i64, -1i64, -1i64, true), (250, 0, 0, 1, 1, false), (1, -1, 0, 1, 1, false),
+        (1, 0, -1, 1, 1, false), (1, 0, 0, -2, 1, false), (1, 0, 0, 1, -2, false),
+    ] {
+        let w = dirs_start(0)
+        write_len(mut w, 1)
+        write_i16(mut w, 0)
+        write_bytes(mut w, "/a")
+        write_len(mut w, 1)
+        write_bytes(mut w, std.text.repeat("t", length))
+        write_len(mut w, 1)
+        write_stored(mut w, partition, bytes, 0, false)
+        write_no_tags(mut w)
+        write_disk(mut w, 4, total, free, false)
+        write_no_tags(mut w)
+        let result = dirs_in(4, with_id(w.into_vec()))
+        assert if is_right { result is .Ok(_) } else { result == .Err(.Malformed) }
+    }
 }
 
 test "get the directories of a broker" {
@@ -168,7 +177,39 @@ test "there is no broker with these directories" {
         defer one.close()
         // Broker 7 is never there.
         for _ in 0..20 { one.answer(metadata_with(TOPIC_ID, [1, 1])) }
+        let before = std.sys.Clock.now()
         assert dirs_result(mut a, 7) == .Err(.Broker(LEADER_NOT_AVAILABLE))
-        assert one.requests()?.len() > 1
+        assert ms_since(before) <= 1000 && one.requests()?.len() > 1
+    }
+}
+
+test "the broker of the directories needs a new try" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // Broker 1 is not ready at first, and then it answers on the same connection.
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let w = dirs_start(COORDINATOR_NOT_AVAILABLE)
+        write_len(mut w, 0)
+        write_no_tags(mut w)
+        for body in [w.into_vec(), dirs_answer(5)] {
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(body)
+        }
+        assert dirs_result(mut a, 1) == .Ok(dirs_of(5))
+        assert one.requests()?.len() == 4
+
+        // Broker 2 is in the list, but it never answers.
+        let b = admin()
+        defer b.close()
+        let first = fake_broker(mut b.cluster, 1)?
+        defer first.close()
+        let second = fake_broker(mut b.cluster, 2)?
+        defer second.close()
+        for _ in 0..20 { first.answer(metadata_with(TOPIC_ID, [1, 1])) }
+        let before = std.sys.Clock.now()
+        assert dirs_result(mut b, 2) is .Err(e) && !(e is .Broker(_))
+        assert ms_since(before) <= 1000 && second.requests()?.len() == 1
     }
 }

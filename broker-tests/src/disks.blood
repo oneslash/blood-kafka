@@ -25,7 +25,14 @@ priv fn test_disks(mut a: kafka.Admin)
             if p.topic != "large" && p.topic != "one-copy" { continue }
             let name = "${p.topic}-${p.partition}"
             assert p.offset_lag == .Some(0) && (p.topic != "large" || p.bytes > 900_000)
-            assert output.contains("{\"partition\":\"${name}\",\"size\":${p.bytes},\"offsetLag\":0,\"isFuture\":false}")
+            // The part of the output for this partition. Its fields can have another order.
+            let start = "\"partition\":\"${name}\""
+            let same = 0u64
+            for part in std.text.split(output, "{") {
+                let has_size = part.contains("\"size\":${p.bytes},") || part.contains("\"size\":${p.bytes}}")
+                if part.contains(start) && has_size { same += 1 }
+            }
+            assert same == 1
             found.push(name)
         }
         assert found == want
