@@ -39,7 +39,7 @@ priv fn test_delete_records()
     assert end > 0 && end < 190
     assert results[2].first_offset == .Some(10) && results[2].error is .None
     for (i, code) in [(1u64, UNKNOWN_TOPIC), (3, POLICY_VIOLATION), (4, UNKNOWN_TOPIC)] {
-        assert results[i].error is .Some(e) && e.code == code && results[i].first_offset is .None
+        assert results[i].error == .Some(.Broker(code)) && results[i].first_offset is .None
     }
     let java = in_container("${TOOLS}/kafka-get-offsets.sh ${SERVER} --topic admin-r --time -2")?
     assert java.contains("admin-r:0:10\n") && java.contains("admin-r:1:${end}\n")
@@ -49,7 +49,7 @@ priv fn test_delete_records()
         kafka.RecordsBefore { topic: "admin-r", partition: 0, offset: .Some(1000) },
         kafka.RecordsBefore { topic: "admin-r", partition: 1, offset: .Some(1) },
     ])?
-    assert results[0].error is .Some(e) && e.code == OFFSET_OUT_OF_RANGE && results[1].first_offset == .Some(end)
+    assert results[0].error == .Some(.Broker(OFFSET_OUT_OF_RANGE)) && results[1].first_offset == .Some(end)
 
     // A consumer gets only the records that are left: the numbers of partition 0 after the first 10.
     let c = open("admin-r", "admin-r", .Earliest, kafka.FetchLimits {})?

@@ -376,7 +376,10 @@ pub fn main()
 - With `.OnlyCheck`, as in `create_topics(topics, .OnlyCheck)`, Kafka changes nothing and only says what would
   happen. `add_partitions` and `change_settings` have this too.
 - `delete_records([kafka.RecordsBefore { topic: "orders", partition: 0, offset: .Some(1000) }])` deletes all records
-  before this offset. With `.None`, it deletes all records that the partition has now. This cannot be undone.
+  before this offset. With `.None`, it deletes all records that the partition has now. This cannot be undone. Each
+  partition has its own result, also if a broker does not answer. After an error like `TimedOut` or `Closed`, Kafka can
+  have deleted the records. Then the same call again is safe with an offset, but with `.None` it can delete newer
+  records.
 - `metadata(["orders"])` returns the partitions of a topic, with their leader and the brokers that have a copy.
   `metadata([])` returns all topics.
 - `topic_settings(["orders"])` returns all settings of a topic. `is_own` is true if the topic has its own value and
