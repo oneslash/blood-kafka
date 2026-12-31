@@ -886,16 +886,18 @@ priv fn Consumer.poll_once(mut c: Consumer, mut records: Vec<PartitionRecords>, 
 
     // All brokers wait at the same time. Read each answer, also after an error, because an open
     // connection must not have an old answer.
-    let sent: Vec<(u64, Sent)> = []
+    let sent: Vec<(i32, u64, Sent)> = []
     for (id, i) in peers {
         let topics = c.fetch_topics(id)
-        try { sent.push((i, c.cluster.peers[i].conn.send_fetch(topics, limits, c.isolation)?)) } catch { e => c.report(e, .None) }
+        try {
+            sent.push((id, i, c.cluster.peers[i].conn.send_fetch(topics, limits, c.isolation)?))
+        } catch { e => c.report(e, .None) }
     }
     c.busy = false
-    for (i, s) in sent {
+    for (id, i, s) in sent {
         try {
             let f = c.cluster.peers[i].conn.receive_fetch(s)?
-            c.use_response(f, mut records)?
+            c.use_response(id, f, mut records)?
         } catch { e => c.report(e, .None) }
     }
 }
@@ -915,9 +917,10 @@ priv fn Consumer.fetch_topics(c: Consumer, leader: i32) -> Vec<FetchTopicRequest
     topics
 }
 
-/// The index in `positions` of each partition in the answer. Fails if one is unknown, or is there two times. Kafka
-/// can split the partitions of a topic, so the same topic can be there more than one time.
-priv fn answered_positions(positions: [Position], f: FetchResponse) -> Vec<u64> fails { Error } {
+/// The index in `positions` of each partition in the answer of a leader. Fails if `fetch_topics` did not ask for one, or
+/// if one is there two times. Kafka can split the partitions of a topic, so the same topic can be there more than one
+/// time.
+priv fn answered_positions(positions: [Position], leader: i32, f: FetchResponse) -> Vec<u64> fails { Error } {
     let seen = Vec.filled<bool>(positions.len(), false)
     let all: Vec<u64> = []
     for t in f.topics {
@@ -925,7 +928,7 @@ priv fn answered_positions(positions: [Position], f: FetchResponse) -> Vec<u64> 
             let .Some(i) = positions.find_index { x => x.partition == p.partition && t.key.matches(x.topic) } else {
                 fail .Malformed
             }
-            if seen[i] { fail .Malformed }
+            if seen[i] || positions[i].leader != leader || positions[i].offset == NO_OFFSET { fail .Malformed }
             seen[i] = true
             all.push(i)
         }
@@ -934,8 +937,10 @@ priv fn answered_positions(positions: [Position], f: FetchResponse) -> Vec<u64> 
 }
 
 /// Adds the new records to `records` and moves the positions. After an error, nothing has changed.
-priv fn Consumer.use_response(mut c: Consumer, f: FetchResponse, mut records: Vec<PartitionRecords>) fails { Error } {
-    let answered = answered_positions(c.positions, f)?
+priv fn Consumer.use_response(mut c: Consumer, leader: i32, f: FetchResponse, mut records: Vec<PartitionRecords>)
+    fails { Error }
+{
+    let answered = answered_positions(c.positions, leader, f)?
     let next: u64 = 0
     for t in 0..f.topics.len() {
         for n in 0..f.topics[t].partitions.len() {

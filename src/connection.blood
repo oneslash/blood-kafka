@@ -116,7 +116,8 @@ fn Connection.metadata_with(mut c: Connection, names: [str], only_brokers: bool)
 {
     let version = common_version(c.apis, METADATA, 12, 13)?
     let w = c.request(METADATA, version)
-    write_metadata(mut w, names, only_brokers)
+    // Kafka answers each name one time, but an error for the whole request repeats the names of the question.
+    write_metadata(mut w, without_copies(names), only_brokers)
     let m = Metadata.decode(version, c.round_trip(move w, 0)?)?
     if m.error_code != 0 { fail .Broker(m.error_code) }
     m

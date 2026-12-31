@@ -227,7 +227,8 @@ priv fn set_error(mut all: Vec<GroupResult>, group: str, error: Option<Error>) {
 
 priv fn without_copies(names: [str]) -> Vec<str> {
     let all: Vec<str> = []
-    for name in names { if !all.contains(name) { all.push(name.clone()) } }
+    let seen = Set.new<str>()
+    for name in names { if seen.insert(name.clone()) { all.push(name.clone()) } }
     all
 }
 
