@@ -50,6 +50,11 @@ services:
       KAFKA_LISTENER_NAME_SECURE_SCRAM___SHA___256_SASL_JAAS_CONFIG: &scram >-
         org.apache.kafka.common.security.scram.ScramLoginModule required;
       KAFKA_LISTENER_NAME_SECURE_SCRAM___SHA___512_SASL_JAAS_CONFIG: *scram
+      # For the access rules. All clients without a login are super users. bob is not, but can use everything that
+      # has no rules.
+      KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
+      KAFKA_SUPER_USERS: User:ANONYMOUS;User:alice
+      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "true"
       # Two seconds after a login, the client must log in again.
       KAFKA_CONNECTIONS_MAX_REAUTH_MS: 2000
     healthcheck:

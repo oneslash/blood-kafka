@@ -1,0 +1,170 @@
+/// Our admin client lists, adds and deletes access rules. In `compose.yml`, the clients without a login are super
+/// users, and bob is not one.
+namespace broker_tests
+
+priv const TOPIC_NOT_ALLOWED: i16 = 29
+priv const CLUSTER_NOT_ALLOWED: i16 = 31
+priv const INVALID_REQUEST: i16 = 42
+
+priv fn access_rule(user: str, name: str, operation: kafka.Operation) -> kafka.AccessRule {
+    kafka.AccessRule { kind: .Topic, name: name.clone(), user: user.clone(), operation }
+}
+
+priv fn test_access(trusted: kafka.Tls)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    // Broker 2 is not the controller. This client must not learn the address of broker 1, so another one creates the
+    // topic.
+    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
+    defer a.close()
+    let bob = kafka.Admin.open(kafka.AdminConfig {
+        hosts: ["localhost:${SECURE_PORT}"],
+        connection: secure(trusted, .ScramSha512, "bob", "bob-secret"),
+    })?
+    defer bob.close()
+    {
+        let b = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+        defer b.close()
+        check_results(b.create_topics([kafka.NewTopic { name: "access-a", replicas: .Some(2) }])?, [(0, "access-a")])
+    }
+    assert a.access_rules()?.is_empty()
+    topic_code_after(mut bob, 0)?
+
+    // The first rule for the topic takes the access away from bob.
+    let alice = access_rule("User:alice", "access-a", .Read)
+    let cluster = access_rule("User:bob", "x", .Alter)
+    cluster.kind = .Cluster
+    for _ in 0..2 {
+        let results = a.add_access_rules([alice.clone(), cluster.clone()])?
+        assert results.len() == 2 && results[0].error is .None && results[0].rule == alice
+        assert results[1].error is .Some(e) && e.code == INVALID_REQUEST && !e.message.is_empty()
+    }
+    topic_code_after(mut bob, TOPIC_NOT_ALLOWED)?
+    assert rules_after(mut a, kafka.AccessFilter {}, 1)? == [alice.clone()]
+
+    // A rule for a prefix gives it back.
+    let prefix = access_rule("User:bob", "access-", .Describe)
+    prefix.name_type = .Prefix
+    assert a.add_access_rules([prefix.clone()])?[0].error is .None
+    topic_code_after(mut bob, 0)?
+    let java = "--deny-principal User:bob --deny-host 10.0.0.1 --operation Write --topic access-a"
+    let _ = in_container("${TOOLS}/kafka-acls.sh ${SERVER} --add ${java}")?
+    let denied = access_rule("User:bob", "access-a", .Write)
+    denied.host = "10.0.0.1"
+    denied.access = .Deny
+
+    let of_topic = kafka.AccessFilter { kind: .Some(.Topic), name: .Some("access-a") }
+    let found = rules_after(mut a, of_topic, 3)?
+    for r in [alice.clone(), prefix.clone(), denied.clone()] { assert found.contains(r) }
+    let of_bob = rules_after(mut a, kafka.AccessFilter { user: .Some("User:bob") }, 2)?
+    assert of_bob.contains(prefix) && of_bob.contains(denied)
+    assert a.access_rules(kafka.AccessFilter { kind: .Some(.Group) })?.is_empty()
+    assert a.access_rules(kafka.AccessFilter { name: .Some("access") })?.is_empty()
+    let listed = in_container("${TOOLS}/kafka-acls.sh ${SERVER} --list")?
+    assert listed.contains("principal=User:alice, host=*, operation=READ, permissionType=ALLOW")
+    assert listed.contains("name=access-, patternType=PREFIXED")
+
+    // "*" is a rule of its own, also in a delete.
+    let everyone = access_rule("User:*", "*", .Read)
+    for r in a.add_access_rules([everyone.clone(), everyone.clone()])? { assert r.error is .None }
+    assert rules_after(mut a, of_topic, 4)?.contains(everyone)
+    assert a.access_rules(kafka.AccessFilter { user: .Some("User:bob") })?.len() == 2
+    for r in a.delete_access_rules([everyone.clone(), everyone.clone()])? { assert r.existed && r.error is .None }
+    let _ = rules_after(mut a, of_topic, 3)?
+
+    // Kafka knows the last one since 4.1. The version decides what we expect, not the result.
+    let version = in_container("${TOOLS}/kafka-topics.sh --version 2>/dev/null")?
+    let is_new = !std.text.starts_with(version, "3.") && !std.text.starts_with(version, "4.0.")
+    let token = kafka.AccessRule { kind: .User, name: "User:alice", user: "User:bob", operation: .CreateTokens }
+    let two_phase = kafka.AccessRule { kind: .TransactionalId, name: "x", user: "User:bob", operation: .TwoPhaseCommit }
+    let results = a.add_access_rules([token.clone(), two_phase.clone()])?
+    assert results[0].error is .None
+    if is_new {
+        assert results[1].error is .None
+    } else {
+        assert results[1].error is .Some(e) && e.code == INVALID_REQUEST
+    }
+    assert rules_after(mut a, kafka.AccessFilter { kind: .Some(.User) }, 1)? == [token.clone()]
+    if is_new {
+        let of_id = kafka.AccessFilter { kind: .Some(.TransactionalId) }
+        assert rules_after(mut a, of_id, 1)? == [two_phase.clone()]
+        for r in a.delete_access_rules([two_phase.clone()])? { assert r.existed && r.error is .None }
+    }
+    for r in a.delete_access_rules([token.clone()])? { assert r.existed && r.error is .None }
+    let _ = rules_after(mut a, kafka.AccessFilter {}, 3)?
+
+    // bob may not change the rules any more.
+    let no_change = kafka.AccessRule {
+        kind: .Cluster,
+        name: "kafka-cluster",
+        user: "User:bob",
+        operation: .All,
+        access: .Deny,
+    }
+    assert a.add_access_rules([no_change.clone()])?[0].error is .None
+    // bob asks broker 1, and `a` asks broker 2. Both must know the rule.
+    let _ = rules_after(mut a, kafka.AccessFilter {}, 4)?
+    bob_sees_no_rules(mut bob)?
+    assert bob.add_access_rules([alice.clone()])?[0].error is .Some(e) && e.code == CLUSTER_NOT_ALLOWED
+    let refused = bob.delete_access_rules([alice.clone()])?
+    assert refused[0].error is .Some(e) && e.code == CLUSTER_NOT_ALLOWED && !refused[0].existed
+
+    // Only the same rule, not one for all hosts or all operations.
+    let other_host = denied.clone()
+    other_host.host = "*"
+    let all = access_rule("User:alice", "access-a", .All)
+    let other_type = alice.clone()
+    other_type.name_type = .Prefix
+    for r in a.delete_access_rules([other_host, all, other_type])? { assert !r.existed && r.error is .None }
+    assert a.access_rules()?.len() == 4
+    let rules = [alice.clone(), prefix.clone(), denied.clone(), no_change.clone()]
+    let deleted = a.delete_access_rules(rules)?
+    assert deleted.len() == 4
+    for i in 0..4u64 { assert deleted[i].existed && deleted[i].error is .None && deleted[i].rule == rules[i] }
+    assert rules_after(mut a, kafka.AccessFilter {}, 0)?.is_empty()
+    for r in a.delete_access_rules(rules)? { assert !r.existed && r.error is .None }
+    let b = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+    defer b.close()
+    check_results(b.delete_topics(["access-a"])?, [(0, "access-a")])
+}
+
+/// Waits until the broker knows this number of rules.
+priv fn rules_after(mut a: kafka.Admin, filter: kafka.AccessFilter, count: u64) -> Vec<kafka.AccessRule>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for _ in 0..100 {
+        let rules = a.access_rules(filter)?
+        if rules.len() == count { return rules }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}
+
+/// Waits until the topic has this error code for the client.
+priv fn topic_code_after(mut a: kafka.Admin, code: i16)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for _ in 0..100 {
+        if a.metadata(["access-a"])?.topics[0].error_code == code { return () }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}
+
+priv fn bob_sees_no_rules(mut bob: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for _ in 0..100 {
+        let error: Option<kafka.Error> = try {
+            let _ = bob.access_rules()?
+            .None
+        } catch { e => .Some(e) }
+        if error == .Some(.Broker(CLUSTER_NOT_ALLOWED)) { return () }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}

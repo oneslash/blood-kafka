@@ -1,5 +1,6 @@
 /// Creates, changes and deletes topics, and reads their settings. The groups are in
-/// `admin_groups`, their offsets in `admin_offsets`, and `admin_records` deletes records.
+/// `admin_groups`, their offsets in `admin_offsets`, the access rules in `admin_access`, and `admin_records` deletes
+/// records.
 namespace kafka
 
 priv const CREATE_TOPICS: i16 = 19
@@ -206,11 +207,8 @@ pub fn Admin.topic_settings(mut a: Admin, names: [str]) -> Vec<TopicSettings>
     if names.is_empty() { return [] }
     let until = a.until()
     loop {
-        a.cluster.check_peers()
         try {
-            let i = a.cluster.any(end_of_try(until))?
-            // Not only for the rest of the time to connect.
-            a.cluster.peers[i].conn.until = end_of_try(until)
+            let i = a.open_peer(until)?
             return a.cluster.peers[i].conn.topic_settings(names)?
         } catch { e => wait_after(e, until)? }
     }
@@ -230,6 +228,18 @@ pub fn Admin.change_settings(mut a: Admin, topics: [TopicChange], mode: AdminMod
 
 fn Admin.until(a: Admin) -> u64 needs { std.sys.Clock } {
     deadline_after(a.cluster.config.timeout_ms.to_u64())
+}
+
+/// The index of an open connection to any broker. The next request has the time of one try.
+fn Admin.open_peer(mut a: Admin, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    a.cluster.check_peers()
+    let i = a.cluster.any(end_of_try(until))?
+    // Not only for the rest of the time to connect.
+    a.cluster.peers[i].conn.until = end_of_try(until)
+    i
 }
 
 /// Sends the request to the controller. `topics` is the first part of the body.

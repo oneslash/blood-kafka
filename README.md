@@ -18,7 +18,7 @@ without C libraries. It has a producer, a consumer and an admin client.
 - **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. Kafka can share the
   partitions between the consumers of a group (Kafka 4.0 or newer), or you choose them.
 - **Admin client**: creates and deletes topics, adds partitions, reads and changes settings, deletes old records, and
-  lists, describes and deletes groups.
+  lists, describes and deletes groups. It also changes the offsets of groups, and the access rules (ACLs).
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
@@ -449,6 +449,45 @@ for r in admin.set_group_offsets("billing", start)? {
 - By default, Kafka deletes offsets that were saved more than 7 days ago, if no member of the group reads the topic.
   This can also happen to consumers without `share_partitions` that have nothing new to commit for so long. For a group
   of Java consumers, the 7 days can also start when the last one stops.
+
+## Access rules
+
+If the brokers have an authorizer, access rules (ACLs) say who can do what:
+
+```blood
+let rules = [
+    kafka.AccessRule { kind: .Topic, name: "orders", user: "User:billing", operation: .Read },
+    // All groups with a name that starts with "billing-".
+    kafka.AccessRule { kind: .Group, name: "billing-", name_type: .Prefix, user: "User:billing", operation: .Read },
+]
+for r in admin.add_access_rules(rules)? {
+    if r.error is .Some(e) { std.sys.Stdio.eprintln("${r.rule.name}: ${e.message} (${e.code})") }
+}
+
+// All rules that Kafka uses for the topic, also those for "*" and for a prefix.
+let of_topic = admin.access_rules(kafka.AccessFilter { kind: .Some(.Topic), name: .Some("orders") })?
+for r in of_topic { std.sys.Stdio.eprintln("${r.access} ${r.operation} for ${r.user} from ${r.host}") }
+
+for r in admin.delete_access_rules(rules)? {
+    if r.error is .Some(e) {
+        // The user can still have access.
+        std.sys.Stdio.eprintln("${r.rule.name}: ${e.message} (${e.code})")
+    } else if !r.existed {
+        std.sys.Stdio.eprintln("there was no such rule for ${r.rule.name}")
+    }
+}
+```
+
+- A consumer needs `Read` for its topics and its group. A producer needs `Write` for its topics, and for its
+  transactional ID if it has one.
+- `.Deny` is stronger than `.Allow`. Without a rule, only super users have access, but the brokers can have another
+  default.
+- `delete_access_rules` deletes only exactly the same rules. Look at `error` and at `existed`: if there is an error, or
+  if `existed` is false, the user can still have access.
+- The code 54 means that the brokers have no authorizer, and 31 that you may not see or change the rules. `access_rules`
+  fails with `Broker(54)` or `Broker(31)`. The other two functions have the code in the `error` of each result.
+- After an error like `TimedOut` or `Closed`, call it again with the same rules. Kafka never has a rule two times.
+- It can take a moment until all brokers know a change.
 
 ## Monitoring
 
