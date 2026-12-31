@@ -74,8 +74,15 @@ fn Connection.connect_until(host: str, port: u16, config: Config, until: u64) ->
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    check_config(config)?
     let fd = dial(host, port, std.num.min(deadline_after(config.timeout_ms.to_u64()), until))?
     open_connection(move fd, host, config, until)?
+}
+
+/// Before the first connection, because the error of a broker that is down would hide this one.
+fn check_config(config: Config) fails { Error } {
+    // With a very short time, a new connection could be too old before its first request.
+    if config.client_id.len() > 32_767 || config.max_idle_ms < 1000 { fail .InvalidInput }
 }
 
 pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
@@ -564,8 +571,6 @@ priv fn Connection.handshake(mut c: Connection, host: str, config: Config)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    // With a very short time, a new connection could be too old before its first request.
-    if config.client_id.len() > 32_767 || config.max_idle_ms < 1000 { fail .InvalidInput }
     try {
         std.sys.Net.set_nonblocking(c.fd, true)?
         std.sys.Poll.register_fd(mut c.poll, c.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable))?

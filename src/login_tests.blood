@@ -168,10 +168,31 @@ test "a connection is not usable after it was idle for too long" {
             c.check()
             assert !c.usable
         }
-        for max_idle_ms in [0u32, 999] {
-            let (client, server) = std.sim.SimNet.pair()?
-            defer std.sys.Net.close_quiet(move server)
-            assert start_error(move client, Config { max_idle_ms }) == .Some(.InvalidInput)
+    }
+}
+
+priv fn cluster_error(config: Config) -> Option<Error> needs { std.sys.Net, std.sys.Poll } {
+    try {
+        // The host has no address.
+        let _ = Cluster.new(["broker-1:9092"], config.clone())?.close()
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "a wrong config fails before the first connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let cases: Vec<(Config, bool)> = [
+            (Config { max_idle_ms: 0 }, false), (Config { max_idle_ms: 999 }, false),
+            (Config { max_idle_ms: 1000 }, true), (Config { client_id: std.text.repeat("x", 32_768) }, false),
+            (Config { client_id: std.text.repeat("x", 32_767) }, true),
+        ]
+        for (config, is_right) in cases {
+            let error: Option<Error> = try {
+                Connection.connect("broker-1", 9092, config)?.close()
+                .None
+            } catch { e => .Some(e) }
+            assert error == .Some(if is_right { .HostNotFound } else { .InvalidInput })
+            assert cluster_error(config) == (if is_right { .None } else { .Some(.InvalidInput) })
         }
     }
 }

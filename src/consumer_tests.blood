@@ -1736,20 +1736,33 @@ test "the consumer does not use a connection that was idle for too long" {
     }
 }
 
-/// Each lookup takes 50 ms. `asked` says that there was one for a broker other than 3.
-priv layer LateDns(asked: std.sync.Atomic<bool>): std.sys.Dns needs { std.sys.Dns, std.sys.Clock } {
+/// The lookup of broker 3 takes 50 ms. The one of another broker sets `asked` and waits for `cancelled`.
+priv layer LateDns(asked: std.sync.Atomic<bool>, cancelled: std.sync.Atomic<bool>): std.sys.Dns
+    needs { std.sys.Dns, std.sys.Clock }
+{
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
-        if host != "broker-3" { asked.store(true, .SeqCst) }
-        std.sys.Clock.sleep(std.time.millis(50))
+        if host == "broker-3" {
+            std.sys.Clock.sleep(std.time.millis(50))
+        } else {
+            asked.store(true, .SeqCst)
+            wait_for_flag(cancelled)
+        }
         std.sys.Dns.resolve(host)?
     }
 }
 
-priv fn connect_slowly(mut c: Cluster, asked: std.sync.Atomic<bool>) -> Vec<Result<u64, Error>>
+/// The test must also end if nobody sets the flag.
+priv fn wait_for_flag(flag: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    let end = deadline_after(20_000)
+    while !flag.load(.SeqCst) && std.sys.Clock.now() < end {}
+}
+
+priv fn connect_slowly(mut c: Cluster, asked: std.sync.Atomic<bool>, cancelled: std.sync.Atomic<bool>)
+    -> Vec<Result<u64, Error>>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
-    provide { LateDns(asked) } {
-        c.connect_all([address_of(1), address_of(2), address_of(3)], deadline_after(5000))
+    provide { LateDns(asked, cancelled) } {
+        c.connect_all([address_of(1), address_of(2), address_of(3)], deadline_after(60_000))
     }
 }
 
@@ -1761,24 +1774,24 @@ test "a task that is cancelled in connect_all gets no connection" {
         let two = fake_broker(mut c, 2) catch { e => { c.close(); fail e } }
         defer two.close()
         let asked = std.sync.Atomic.new(false)
+        let cancelled = std.sync.Atomic.new(false)
         let connected: Vec<Result<u64, Error>> = []
         provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
             // Broker 3 is slow, so broker 2 needs a new connection. The cancel comes after the check of broker 1.
             c.peers[1].conn.idle_until = deadline_after(20)
-            let end = deadline_after(5000)
             scope {
                 let token = std.tasks.scope_token()
                 scope {
                     let waiting = fork {
-                        while !asked.load(.SeqCst) && std.sys.Clock.now() < end {}
+                        wait_for_flag(asked)
                         token.cancel()
+                        cancelled.store(true, .SeqCst)
                     }
-                    connected = connect_slowly(mut c, asked)
+                    connected = connect_slowly(mut c, asked, cancelled)
                     waiting.join_ok()
                 }
             }
         }
-        assert asked.load(.SeqCst)
         assert connected[0] == .Err(.Closed) && connected[1] is .Err(_) && connected[2] is .Err(_)
         c.close()
     }

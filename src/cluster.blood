@@ -35,6 +35,7 @@ linear struct Cluster {
 
 /// Does not connect. `hosts` are for example "localhost:9092".
 fn Cluster.new(hosts: [str], move config: Config) -> Cluster fails { Error } {
+    check_config(config)?
     let all: Vec<Address> = []
     for h in hosts { all.push(parse_host(h)?) }
     Cluster { config: move config, hosts: move all, nodes: [], peers: Vec.new_linear() }
