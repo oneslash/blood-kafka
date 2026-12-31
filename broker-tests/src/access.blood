@@ -107,6 +107,15 @@ priv fn test_access(trusted: kafka.Tls)
     let _ = rules_after(mut a, kafka.AccessFilter {}, 4)?
     bob_sees_no_rules(mut bob)?
     assert bob.add_access_rules([alice.clone()])?[0].error is .Some(e) && e.code == CLUSTER_NOT_ALLOWED
+    let more = kafka.BrokerChange { broker: .None, set: [("log.cleaner.threads", "2")] }
+    for mode in [kafka.AdminMode.OnlyCheck, .Apply] {
+        assert bob.change_broker_settings(more, mode)? is .Some(e) && e.code == CLUSTER_NOT_ALLOWED
+    }
+    let hidden: Option<kafka.Error> = try {
+        let _ = bob.broker_settings(.None)?
+        .None
+    } catch { e => .Some(e) }
+    assert hidden == .Some(.Broker(CLUSTER_NOT_ALLOWED))
     let refused = bob.delete_access_rules([alice.clone()])?
     assert refused[0].error is .Some(e) && e.code == CLUSTER_NOT_ALLOWED && !refused[0].existed
 

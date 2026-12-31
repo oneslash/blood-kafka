@@ -62,6 +62,13 @@ pub fn broker_tests.main()
     test_exactly_once(can_share)?
     test_admin()?
     passed("our admin client creates, changes and deletes topics")
+    {
+        // Broker 1 does not know the settings of broker 2.
+        let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19092"] })?
+        defer a.close()
+        test_brokers(mut a)?
+    }
+    passed("our admin client lists the brokers, and reads and changes their settings")
     test_groups(can_share)?
     passed("our admin client lists, describes and deletes groups")
     test_delete_records()?

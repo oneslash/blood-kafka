@@ -507,16 +507,28 @@ fn Connection.topic_settings(mut c: Connection, names: [str]) -> Vec<TopicSettin
 {
     let version = common_version(c.apis, DESCRIBE_CONFIGS, 4, 4)?
     let w = c.request(DESCRIBE_CONFIGS, version)
-    write_describe_topics(mut w, names)
+    write_describe_settings(mut w, TOPIC_RESOURCE, names)
     decode_topic_settings(names, c.round_trip(move w, 0)?)?
 }
 
-/// Lists or changes access rules. Any broker can do it. `min` is the first version that is enough for `body`.
-fn Connection.access(mut c: Connection, api_key: i16, min: i16, body: [u8]) -> Vec<u8>
+/// Gets the brokers and the ID of the cluster.
+fn Connection.cluster_info(mut c: Connection) -> ClusterInfo
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let version = common_version(c.apis, api_key, min, 3)?
+    let version = common_version(c.apis, DESCRIBE_CLUSTER, 0, 2)?
+    let w = c.request(DESCRIBE_CLUSTER, version)
+    write_describe_cluster(mut w, version)
+    decode_cluster_info(version, c.round_trip(move w, 0)?)?
+}
+
+/// Sends this body with the newest version from `min` to `max`, and returns the answer. The body must be the same in all
+/// of them.
+fn Connection.ask(mut c: Connection, api_key: i16, min: i16, max: i16, body: [u8]) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, api_key, min, max)?
     let w = c.request(api_key, version)
     w.push_bytes(body)
     c.round_trip(move w, 0)?

@@ -1,0 +1,128 @@
+/// Our admin client lists the brokers, and reads and changes their settings.
+namespace broker_tests
+
+priv const NO_BROKER: i16 = 5
+
+/// Some settings of broker 2 change, and are the same as before at the end.
+priv fn test_brokers(mut a: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let info = a.cluster_info()?
+    assert info.brokers.len() == 2 && !info.id.is_empty()
+    for (i, port) in [(0u64, 19092i32), (1, 19093)] {
+        let b = info.brokers[i]
+        assert b.node_id == i.to_i32() + 1 && b.host == "localhost" && b.port == port && b.rack is .None && !b.is_fenced
+    }
+
+    // Each broker answers for itself. In `compose.yml`, only broker 2 has a value for the second one.
+    let name = "connections.max.idle.ms"
+    for (id, idle, source) in [(1i32, "600000", kafka.SettingSource.Default), (2, "2000", .File)] {
+        let all = a.broker_settings(.Some(id))?
+        assert setting_in(all, "node.id") == .Some(broker_setting("node.id", "${id}", .File, false))
+        assert setting_in(all, name) == .Some(broker_setting(name, idle, source, false))
+        assert setting_in(all, "super.users") is .Some(s) && s.is_secret && s.value is .None && s.source == .File
+    }
+
+    // Broker 2 gets its own value, and all brokers get another one.
+    let size = "message.max.bytes"
+    let for_two = kafka.BrokerChange { broker: .Some(2), set: [(size.clone(), "3000000")] }
+    let for_all = kafka.BrokerChange { broker: .None, set: [(size.clone(), "2000000"), ("log.cleaner.threads", "2")] }
+    let changes = [for_two, for_all]
+    for c in changes { assert a.change_broker_settings(c, .OnlyCheck)? is .None }
+    let before = broker_setting(size, "1048588", .Default, true)
+    // After a newer change, the brokers would also know the checked ones.
+    let other = "log.cleaner.backoff.ms"
+    let newer = kafka.BrokerChange { broker: .None, set: [(other.clone(), "14000")] }
+    assert a.change_broker_settings(newer)? is .None
+    for id in [1i32, 2] {
+        setting_after(mut a, .Some(id), other, .Some(broker_setting(other, "14000", .AllBrokers, true)))?
+        assert setting_in(a.broker_settings(.Some(id))?, size) == .Some(before.clone())
+    }
+    for c in changes { assert a.change_broker_settings(c)? is .None }
+    setting_after(mut a, .Some(1), size, .Some(broker_setting(size, "2000000", .AllBrokers, true)))?
+    setting_after(mut a, .Some(2), size, .Some(broker_setting(size, "3000000", .Broker, true)))?
+    setting_after(mut a, .None, size, .Some(broker_setting(size, "2000000", .AllBrokers, true)))?
+    // Broker 2 knows the values for all brokers too. The tool can ask any broker.
+    let threads = "log.cleaner.threads"
+    setting_after(mut a, .Some(2), threads, .Some(broker_setting(threads, "2", .AllBrokers, true)))?
+    assert setting_in(a.broker_settings(.None)?, "node.id") is .None
+    let tool = "${TOOLS}/kafka-configs.sh ${SERVER} --describe --entity-type brokers"
+    assert in_container("${tool} --entity-name 2")?.contains("message.max.bytes=3000000")
+    assert in_container("${tool} --entity-default")?.contains("message.max.bytes=2000000")
+
+    // Kafka refuses these, and then it does not make the other changes either.
+    for (broker, name, value) in [
+        (Option<i32>.Some(2), "node.id", "7"),
+        (.Some(2), "log.cleaner.threads", "many"),
+        (.None, "listeners", "HOST://:19093"),
+    ] {
+        let wrong = kafka.BrokerChange { broker, set: [(size.clone(), "4000000"), (name.clone(), value.clone())] }
+        for mode in [kafka.AdminMode.OnlyCheck, .Apply] {
+            assert a.change_broker_settings(wrong, mode)? is .Some(e) && e.code == INVALID_REQUEST && e.message.contains(name)
+        }
+    }
+    // Kafka takes a name that it does not know.
+    let typo = "log.cleaner.thread"
+    assert a.change_broker_settings(kafka.BrokerChange { broker: .Some(2), set: [(typo.clone(), "1")] })? is .None
+    let hidden = kafka.BrokerSetting { name: typo.clone(), value: .None, source: .Broker, can_change: false, is_secret: true }
+    setting_after(mut a, .Some(2), typo, .Some(hidden))?
+    // The broker knows this newer change, so it would also know the refused ones.
+    assert setting_in(a.broker_settings(.Some(2))?, size) == .Some(broker_setting(size, "3000000", .Broker, true))
+
+    // Without its own value, broker 2 has the one for all brokers.
+    assert a.change_broker_settings(kafka.BrokerChange { broker: .Some(2), reset: [size.clone(), typo.clone()] })? is .None
+    setting_after(mut a, .Some(2), size, .Some(broker_setting(size, "2000000", .AllBrokers, true)))?
+    setting_after(mut a, .Some(2), typo, .None)?
+    assert a.change_broker_settings(kafka.BrokerChange { broker: .None, reset: [size.clone(), threads.clone(), other.clone()] })? is .None
+    for id in [1i32, 2] { setting_after(mut a, .Some(id), size, .Some(before.clone()))? }
+    setting_after(mut a, .None, size, .None)?
+}
+
+/// Not a secret one.
+priv fn broker_setting(name: str, value: str, source: kafka.SettingSource, can_change: bool) -> kafka.BrokerSetting {
+    kafka.BrokerSetting { name: name.clone(), value: .Some(value.clone()), source, can_change, is_secret: false }
+}
+
+priv fn setting_in(all: [kafka.BrokerSetting], name: str) -> Option<kafka.BrokerSetting> {
+    for s in all { if s.name == name { return .Some(s.clone()) } }
+    .None
+}
+
+/// Waits until the broker has this setting, or does not have it.
+priv fn setting_after(mut a: kafka.Admin, broker: Option<i32>, name: str, want: Option<kafka.BrokerSetting>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for _ in 0..100 {
+        if setting_in(a.broker_settings(broker)?, name) == want { return () }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}
+
+/// Kafka does not use broker 2 any more.
+priv fn broker_2_is_down()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let a = kafka.Admin.open(kafka.AdminConfig {
+        hosts: ["localhost:19092"],
+        connection: kafka.Config { timeout_ms: 2000 },
+    })?
+    defer a.close()
+    let brokers = a.cluster_info()?.brokers
+    assert brokers[0].node_id == 1 && !brokers[0].is_fenced
+    // Kafka 4.0 and newer still list it. These are the versions that can share partitions.
+    if can_share_partitions()? {
+        assert brokers.len() == 2 && brokers[1].node_id == 2 && brokers[1].is_fenced
+    } else {
+        assert brokers.len() == 1
+    }
+    let change = kafka.BrokerChange { broker: .Some(2), reset: ["log.cleaner.threads"] }
+    let error: Option<kafka.Error> = try {
+        let _ = a.change_broker_settings(change)?
+        .None
+    } catch { e => .Some(e) }
+    assert error == .Some(.Broker(NO_BROKER))
+}

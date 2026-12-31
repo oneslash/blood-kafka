@@ -131,7 +131,7 @@ pub fn Admin.access_rules(mut a: Admin, filter: AccessFilter = AccessFilter {}) 
     loop {
         try {
             let i = a.open_peer(until)?
-            return decode_access_rules(a.cluster.peers[i].conn.access(DESCRIBE_ACLS, version, w.view_of())?)?
+            return decode_access_rules(a.cluster.peers[i].conn.ask(DESCRIBE_ACLS, version, 3, w.view_of())?)?
         } catch { e => wait_after(e, until)? }
     }
 }
@@ -188,7 +188,7 @@ priv fn Admin.change_access(mut a: Admin, api_key: i16, rules: [AccessRule]) -> 
         match found {
             .Ok(i) => {
                 a.cluster.peers[i].conn.until = until
-                return a.cluster.peers[i].conn.access(api_key, version, w.view_of())?
+                return a.cluster.peers[i].conn.ask(api_key, version, 3, w.view_of())?
             }
             .Err(e) => wait_after(e, until)?
         }

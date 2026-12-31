@@ -17,8 +17,9 @@ without C libraries. It has a producer, a consumer and an admin client.
   transaction.
 - **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. Kafka can share the
   partitions between the consumers of a group (Kafka 4.0 or newer), or you choose them.
-- **Admin client**: creates and deletes topics, adds partitions, reads and changes settings, deletes old records, and
-  lists, describes and deletes groups. It also changes the offsets of groups, and the access rules (ACLs).
+- **Admin client**: creates and deletes topics, adds partitions, reads and changes the settings of topics and brokers,
+  deletes old records, and lists, describes and deletes groups. It also changes the offsets of groups, and the access
+  rules (ACLs).
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
@@ -449,6 +450,37 @@ for r in admin.set_group_offsets("billing", start)? {
 - By default, Kafka deletes offsets that were saved more than 7 days ago, if no member of the group reads the topic.
   This can also happen to consumers without `share_partitions` that have nothing new to commit for so long. For a group
   of Java consumers, the 7 days can also start when the last one stops.
+
+## Brokers and their settings
+
+With an open `kafka.Admin`:
+
+```blood
+for b in admin.cluster_info()?.brokers {
+    std.sys.Stdio.eprintln("broker ${b.node_id}: ${b.host}:${b.port}")
+}
+for s in admin.broker_settings(.Some(1))? {
+    if s.source == .Broker { std.sys.Stdio.eprintln("${s.name} = ${s.value ?? "?"}") }
+}
+let change = kafka.BrokerChange { broker: .None, set: [("log.cleaner.threads", "2")] }
+if admin.change_broker_settings(change)? is .Some(e) { std.sys.Stdio.eprintln("${e.message} (${e.code})") }
+```
+
+- `cluster_info` returns the ID of the cluster and its brokers. With Kafka 4.0 or newer, the list also has brokers that
+  are down, with `is_fenced`.
+- `broker_settings(.Some(1))` returns all settings of the broker with this `node_id`, and where each value comes from.
+  Kafka never shows secret values. `broker_settings(.None)` returns only the values that are for all brokers.
+- `change_broker_settings` changes settings of one broker, or of all brokers with `broker: .None`. This needs no
+  restart, and the settings stay after a restart. It can take a moment until all brokers use them. A value for one
+  broker wins over a value for all. The settings in `reset` lose their value from an earlier call.
+- With `.OnlyCheck` after the change, Kafka changes nothing and only says if it would work.
+- The result is an error if Kafka refuses the change, for example with 42 for a wrong value or for a setting that only
+  the configuration file can change. A mistake in a name is **not** an error: Kafka takes names that it does not know.
+- For all brokers, only one of them checks the values. If another one cannot use a value, it only writes this to its log.
+- `Broker(31)` means that you may not see the settings. `change_broker_settings` has the 31 in its result. `Broker(5)`
+  means that the broker is not there, and each call waits for it until the end of `connection.timeout_ms`.
+- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
+  it. You can make the same call again.
 
 ## Access rules
 
