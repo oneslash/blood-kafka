@@ -67,11 +67,11 @@ fn decode_log_dirs(version: i16, frame: [u8]) -> Vec<LogDir> fails { Error } {
     let code = read_i16(mut r)?
     if code != 0 { fail .Broker(code) }
     let dirs: Vec<LogDir> = []
-    let copied = 0u64
+    let left = copy_limit(frame)
     for _ in 0..read_len(mut r)? {
         let code = read_i16(mut r)?
         let path = read_string(frame, mut r)?
-        let partitions = read_stored_partitions(frame, mut r, mut copied)?
+        let partitions = read_stored_partitions(frame, mut r, mut left)?
         let total_bytes = read_size(mut r)?
         let free_bytes = read_size(mut r)?
         let is_cordoned = version >= 5 && read_u8(mut r)? != 0
@@ -85,8 +85,8 @@ fn decode_log_dirs(version: i16, frame: [u8]) -> Vec<LogDir> fails { Error } {
     dirs
 }
 
-/// All topics of one directory. `copied` is for `copy_name`.
-priv fn read_stored_partitions(frame: [u8], mut r: std.bytes.Reader, mut copied: u64) -> Vec<StoredPartition>
+/// All topics of one directory. `left` is for `copy_name`.
+priv fn read_stored_partitions(frame: [u8], mut r: std.bytes.Reader, mut left: u64) -> Vec<StoredPartition>
     fails { Error }
 {
     let all: Vec<StoredPartition> = []
@@ -101,7 +101,7 @@ priv fn read_stored_partitions(frame: [u8], mut r: std.bytes.Reader, mut copied:
             let is_future = read_u8(mut r)? != 0
             skip_tags(mut r)?
             if partition < 0 { fail .Malformed }
-            all.push(StoredPartition { topic: copy_name(mut copied, topic)?, partition, bytes, offset_lag, is_future })
+            all.push(StoredPartition { topic: copy_name(mut left, topic)?, partition, bytes, offset_lag, is_future })
         }
         skip_tags(mut r)?
     }

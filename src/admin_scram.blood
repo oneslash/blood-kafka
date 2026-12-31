@@ -188,7 +188,7 @@ priv fn decode_scram_passwords(user: Option<str>, frame: [u8]) -> Vec<ScramPassw
     skip_nullable(mut r)? // message
     if code != 0 { fail .Broker(code) }
     let passwords: Vec<ScramPassword> = []
-    let copied = 0u64
+    let left = copy_limit(frame)
     for _ in 0..read_len(mut r)? {
         let name = read_string(frame, mut r)?
         if user is .Some(u) && u != name { fail .Malformed }
@@ -200,7 +200,7 @@ priv fn decode_scram_passwords(user: Option<str>, frame: [u8]) -> Vec<ScramPassw
             let rounds = read_i32(mut r)?
             skip_tags(mut r)?
             if rounds < 0 { fail .Malformed }
-            passwords.push(ScramPassword { user: copy_name(mut copied, name)?, mechanism, rounds: rounds.to_u32() })
+            passwords.push(ScramPassword { user: copy_name(mut left, name)?, mechanism, rounds: rounds.to_u32() })
         }
         skip_tags(mut r)?
     }

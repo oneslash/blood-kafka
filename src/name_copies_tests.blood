@@ -143,6 +143,65 @@ test "the copies of topic names in two directories have one limit" {
     }
 }
 
+test "the copies of an error for all changes have a limit" {
+    let moves: Vec<(str, i32)> = []
+    for i in 0..MOST_COPIES + 1 { moves.push(("t", i.to_i32())) }
+    // The second answer also has a result without an error for each change. The copies of "t" need some bytes too.
+    for (with_results, count, is_right) in [
+        (false, MOST_COPIES, true), (false, MOST_COPIES + 1, false), (true, MOST_COPIES - 1, true),
+        (true, MOST_COPIES + 1, false),
+    ] {
+        let w = many_copies(b"\x00\x1f")
+        write_bytes(mut w, std.text.repeat("e", MAX_STRING))
+        if with_results {
+            write_len(mut w, 1)
+            write_bytes(mut w, "t")
+            write_len(mut w, count)
+            for i in 0..count {
+                write_i32(mut w, i.to_i32())
+                w.push_bytes(b"\x00\x00\x00\x00")
+            }
+            write_no_tags(mut w)
+        } else {
+            write_len(mut w, 0)
+        }
+        write_no_tags(mut w)
+        let refused = decoded_moved(moves[0..count], true, w.view_of())
+        if is_right {
+            assert refused is .Ok(all) && all.len() == count && all[count - 1].error is .Some(e) && e.code == 31
+        } else {
+            assert refused == .Err(.Malformed)
+        }
+    }
+}
+
+test "a large right answer is not refused" {
+    // The longest name of a topic, and the smallest entries. The copies need more than 100 MiB.
+    let count = 430_000u64
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")
+    write_classic_string(mut w, std.text.repeat("t", 249))
+    write_i32(mut w, count.to_i32())
+    for i in 0..count {
+        write_i32(mut w, i.to_i32())
+        write_i16(mut w, 0)
+    }
+    assert count * 249 > MAX_RESPONSE.to_u64()
+    assert decode_offset_delete([], w.view_of())?.len() == count
+
+    for (size, limit) in [(0u64, 104_857_600u64), (2_097_152, 104_857_600), (2_097_153, 104_857_650)] {
+        assert copy_limit(Vec.filled(size, 0u8)) == limit
+    }
+    let left = 5u64
+    assert copy_name(mut left, "abc")? == "abc" && left == 2
+    let error: Option<Error> = try {
+        let _ = copy_name(mut left, "abc")?
+        .None
+    } catch { e => .Some(e) }
+    assert error == .Some(.Malformed)
+    assert copy_name(mut left, "ab")? == "ab" && left == 0
+}
+
 test "a string can have at most 32767 bytes" {
     for (length, is_right) in [(MAX_STRING, true), (MAX_STRING + 1, false)] {
         let w = std.bytes.Bytes.new()
