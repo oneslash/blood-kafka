@@ -403,6 +403,7 @@ priv fn leader_stops(mut writer: kafka.Connection)
     }
     assert errors > 0
     c.commit()?
+    broker_2_is_down()?
 
     java_writes("two-brokers", 1011, 1020)?
     assert read(mut c, 10)? == numbers(1011, 1020)

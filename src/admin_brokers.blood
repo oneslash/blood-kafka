@@ -1,0 +1,240 @@
+/// Lists the brokers, and reads and changes their settings. DescribeCluster v0 to v2, DescribeConfigs v4 and
+/// IncrementalAlterConfigs v1.
+namespace kafka
+
+priv const DESCRIBE_CLUSTER: i16 = 60
+
+/// In the requests for settings.
+priv const BROKER_RESOURCE: u8 = 4
+
+@derive(Eq, Show)
+pub struct ClusterInfo {
+    /// The same for all brokers of the cluster. It never changes.
+    pub id: str,
+    /// Sorted by `node_id`.
+    pub brokers: Vec<BrokerInfo>,
+}
+
+@derive(Eq, Show)
+pub struct BrokerInfo {
+    pub node_id: i32,
+    /// The address for clients like this one.
+    pub host: str,
+    pub port: i32,
+    /// Where the broker is, for example a data center, from its setting `broker.rack`.
+    pub rack: Option<str>,
+    /// Kafka knows this broker, but does not use it, because it starts, stops or is down. Kafka before 4.0 does not
+    /// list such brokers.
+    pub is_fenced: bool,
+}
+
+/// Where the value of a setting comes from. The first one of these that has a value wins.
+@derive(Copy, Eq, Show)
+pub enum SettingSource {
+    /// `Admin.change_broker_settings` for this broker.
+    Broker,
+    /// `Admin.change_broker_settings` for all brokers.
+    AllBrokers,
+    /// The configuration file of the broker.
+    File,
+    /// Kafka itself.
+    Default,
+    /// Another one, with its number.
+    Other(u8),
+}
+
+@derive(Eq, Show)
+pub struct BrokerSetting {
+    pub name: str,
+    /// `.None` if the setting has no value, or if it is secret.
+    pub value: Option<str>,
+    pub source: SettingSource,
+    /// If not, only the configuration file can change it, and the broker must start again.
+    pub can_change: bool,
+    /// Kafka never shows the value, for example a password. This is also true for a setting that Kafka itself does not
+    /// know, for example `super.users` of the authorizer, or a name with a mistake.
+    pub is_secret: bool,
+}
+
+/// For `Admin.change_broker_settings`. The settings that are not here stay as they are.
+///
+/// Kafka makes all changes, or none of them if one is wrong. A setting can be here only one time.
+pub struct BrokerChange {
+    /// The `node_id`, or `.None` for all brokers. A value for one broker wins over a value for all.
+    pub broker: Option<i32>,
+    /// The name and the new value of each setting, for example `("log.cleaner.threads", "2")`.
+    pub set: Vec<(str, str)> = [],
+    /// The names of the settings that lose this value. Then the next source of `SettingSource` has the value.
+    pub reset: Vec<str> = [],
+}
+
+/// Gets the brokers and the ID of the cluster.
+pub fn Admin.cluster_info(mut a: Admin) -> ClusterInfo
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let until = a.until()
+    loop {
+        try {
+            let i = a.open_peer(until)?
+            return a.cluster.peers[i].conn.cluster_info()?
+        } catch { e => wait_after(e, until)? }
+    }
+}
+
+/// Gets all settings of the broker with this `node_id`, in no fixed order. `.None` gets only the settings with the source
+/// `AllBrokers`. Kafka can have some of them without a call of `change_broker_settings`.
+///
+/// It fails with `Broker(31)` if you may not see them, and with `Broker(5)` if the broker is not there until the end of
+/// `connection.timeout_ms`.
+pub fn Admin.broker_settings(mut a: Admin, broker: Option<i32>) -> Vec<BrokerSetting>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let name = broker_name(broker)?
+    let w = std.bytes.Bytes.new()
+    write_describe_settings(mut w, BROKER_RESOURCE, [name.clone()])
+    let until = a.until()
+    loop {
+        try {
+            let i = a.open_broker(broker, until)?
+            return decode_broker_settings(name, a.cluster.peers[i].conn.ask(DESCRIBE_CONFIGS, 4, 4, w.view_of())?)?
+        } catch { e => wait_after(e, until)? }
+    }
+}
+
+/// Changes some settings of one broker or of all brokers. The brokers use them at once, and also after a restart.
+///
+/// Returns `.None` if it worked, or why Kafka refused it. The code is for example 42 for a wrong value and for a setting
+/// that needs the configuration file, and 31 if you may not change it.
+///
+/// Kafka also takes a name that it does not know, so a mistake in a name is not an error.
+///
+/// If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have made the change, and this function
+/// does not send it again. You can call it again with the same change.
+pub fn Admin.change_broker_settings(mut a: Admin, change: BrokerChange, mode: AdminMode = .Apply) -> Option<AdminError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let name = broker_name(change.broker)?
+    let w = std.bytes.Bytes.new()
+    write_len(mut w, 1)
+    write_changes(mut w, BROKER_RESOURCE, name, change.set, change.reset)
+    w.push_byte(if mode == .OnlyCheck { 1 } else { 0 })
+    write_no_tags(mut w)
+    let until = a.until()
+    loop {
+        // Kafka did nothing until now, so all errors here are safe for a new try.
+        let found: Result<u64, Error> = try { .Ok(a.open_broker(change.broker, until)?) } catch { e => .Err(e) }
+        match found {
+            .Ok(i) => {
+                a.cluster.peers[i].conn.until = until
+                let frame = a.cluster.peers[i].conn.ask(INCREMENTAL_ALTER_CONFIGS, 1, 1, w.view_of())?
+                return decode_broker_change(name, frame)?
+            }
+            .Err(e) => wait_after(e, until)?
+        }
+    }
+}
+
+/// Like `open_peer`, but for this broker. Another one would refuse the request.
+priv fn Admin.open_broker(mut a: Admin, broker: Option<i32>, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let .Some(id) = broker else { return a.open_peer(until)? }
+    let end = end_of_try(until)
+    a.cluster.check_peers()
+    let _ = a.cluster.metadata([], end, true)?
+    // This can take long.
+    a.cluster.check_peers()
+    let i = a.cluster.leader(id, end)?
+    a.cluster.peers[i].conn.until = end_of_try(until)
+    i
+}
+
+/// In the requests, no name means all brokers.
+priv fn broker_name(broker: Option<i32>) -> str fails { Error } {
+    let .Some(id) = broker else { return "" }
+    if id < 0 { fail .InvalidInput }
+    "${id}"
+}
+
+priv fn setting_source(code: u8) -> SettingSource {
+    match code { 2 => .Broker, 3 => .AllBrokers, 4 => .File, 5 => .Default, _ => .Other(code) }
+}
+
+/// Request body of DescribeCluster.
+fn write_describe_cluster(mut w: std.bytes.Bytes, version: i16) {
+    w.push_byte(0) // not what this user may do
+    if version >= 1 { w.push_byte(1) } // brokers, not controllers
+    if version >= 2 { w.push_byte(1) } // also the fenced brokers
+    write_no_tags(mut w)
+}
+
+fn decode_cluster_info(version: i16, frame: [u8]) -> ClusterInfo fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let code = read_i16(mut r)?
+    skip_nullable(mut r)? // message
+    if code != 0 { fail .Broker(code) }
+    if version >= 1 { let _brokers_or_controllers = read_u8(mut r)? }
+    let id = read_string(frame, mut r)?
+    // With KRaft, this is any broker.
+    let _controller = read_i32(mut r)?
+    let brokers: Vec<BrokerInfo> = []
+    for _ in 0..read_len(mut r)? {
+        let node_id = read_i32(mut r)?
+        let host = read_string(frame, mut r)?
+        let port = read_i32(mut r)?
+        let rack = read_nullable_string(frame, mut r)?
+        let is_fenced = version >= 2 && read_u8(mut r)? != 0
+        skip_tags(mut r)?
+        brokers.push(BrokerInfo { node_id, host: move host, port, rack: move rack, is_fenced })
+    }
+    let _operations = read_i32(mut r)?
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    brokers.sort_by { x, y => x.node_id.cmp(y.node_id) }
+    ClusterInfo { id: move id, brokers: move brokers }
+}
+
+/// The answer to DescribeConfigs, v4, for one broker.
+priv fn decode_broker_settings(name: str, frame: [u8]) -> Vec<BrokerSetting> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    if read_broker_result(name, frame, mut r)? is .Some(e) { fail .Broker(e.code) }
+    let settings: Vec<BrokerSetting> = []
+    for _ in 0..read_len(mut r)? {
+        let SettingEntry { name: setting, value, read_only, source, is_secret } = read_setting(frame, mut r)?
+        settings.push(BrokerSetting {
+            name: move setting,
+            value: move value,
+            source: setting_source(source),
+            can_change: !read_only,
+            is_secret,
+        })
+    }
+    skip_tags(mut r)?
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    settings
+}
+
+/// The answer to IncrementalAlterConfigs, v1, for one broker.
+priv fn decode_broker_change(name: str, frame: [u8]) -> Option<AdminError> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    let error = read_broker_result(name, frame, mut r)?
+    skip_tags(mut r)?
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    error
+}
+
+/// The start of an answer with one result.
+priv fn read_broker_result(name: str, frame: [u8], mut r: std.bytes.Reader) -> Option<AdminError> fails { Error } {
+    skip_header(mut r)?
+    if read_len(mut r)? != 1 { fail .Malformed }
+    let TopicResult { topic, error } = read_resource(BROKER_RESOURCE, frame, mut r)?
+    if topic != name { fail .Malformed }
+    error
+}
