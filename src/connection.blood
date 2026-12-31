@@ -342,13 +342,13 @@ fn Connection.offset_commit(
     decode_offset_commit(version, c.round_trip(move w, 0)?)?
 }
 
-/// Creates or deletes topics, or adds partitions. `topics` is the first part of the body. This broker must be the
+/// Creates or deletes topics, adds partitions, or changes settings. `topics` is the first part of the body. This broker must be the
 /// controller.
 fn Connection.change_topics(mut c: Connection, api_key: i16, topics: [u8], mode: Option<AdminMode>) -> Vec<TopicResult>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let version: i16 = match api_key { CREATE_TOPICS => 7, DELETE_TOPICS => 6, _ => 3 }
+    let version: i16 = match api_key { CREATE_TOPICS => 7, DELETE_TOPICS => 6, INCREMENTAL_ALTER_CONFIGS => 1, _ => 3 }
     let _ = common_version(c.apis, api_key, version, version)?
     let w = c.request(api_key, version)
     w.push_bytes(topics)
@@ -357,10 +357,21 @@ fn Connection.change_topics(mut c: Connection, api_key: i16, topics: [u8], mode:
     let work_ms = ((std.num.max(c.deadline(0), now) - now) / 2_000_000).to_u32()
     // Better no request than one without a known result.
     if work_ms == 0 { fail .TimedOut }
-    w.push_u32_be(work_ms)
+    if api_key != INCREMENTAL_ALTER_CONFIGS { w.push_u32_be(work_ms) }
     if mode is .Some(m) { w.push_byte(if m == .OnlyCheck { 1 } else { 0 }) }
     write_no_tags(mut w)
     decode_topic_results(api_key, c.round_trip(move w, 0)?)?
+}
+
+/// Gets all settings of these topics.
+fn Connection.topic_settings(mut c: Connection, names: [str]) -> Vec<TopicSettings>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, DESCRIBE_CONFIGS, 4, 4)?
+    let w = c.request(DESCRIBE_CONFIGS, version)
+    write_describe_topics(mut w, names)
+    decode_topic_settings(names, c.round_trip(move w, 0)?)?
 }
 
 /// Takes a connected socket and closes it if this fails.

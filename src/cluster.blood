@@ -86,26 +86,29 @@ fn end_of_try(until: u64) -> u64 needs { std.sys.Clock } {
     if deadline_after(2 * TRY_AGAIN_MS) >= until { until } else { share(until, 2) }
 }
 
-/// The error to report after two brokers failed. An error code, for example for a wrong password, says more than
-/// a broker that does not answer, and a new try does not help.
-priv fn clearer(first: Error, second: Error) -> Error {
-    if first is .Broker(_) && !(second is .Broker(_)) { first } else { second }
+/// The error to report after two brokers failed. For example, a wrong password or a wrong certificate says more
+/// than a broker that does not answer, and a new try does not help.
+priv fn clearer(first: Option<Error>, second: Error) -> Error {
+    if first is .Some(e) && is_clear(e) && !is_clear(second) { e } else { second }
 }
+
+/// Not `TlsAlert` or `Malformed`, because a broker that stops could cause them.
+priv fn is_clear(e: Error) -> bool { e is .Broker(_) | .Certificate(_) | .UnsupportedVersion | .UnverifiedBroker }
 
 /// Connects to any broker.
 fn Cluster.connect(mut c: Cluster, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let last: Error = .InvalidInput // no hosts
+    let last: Option<Error> = .None
     let all = c.addresses()
     for n in 0..all.len() {
         try {
             let _ = c.peer(all[n], share(until, all.len() - n))?
             return
-        } catch { e => last = clearer(last, e) }
+        } catch { e => last = .Some(clearer(last, e)) }
     }
-    fail last
+    fail last ?? .InvalidInput // no hosts
 }
 
 /// The index of a connection to the broker that changes topics. With KRaft, this is any broker, and it asks the
@@ -127,7 +130,7 @@ fn Cluster.metadata(mut c: Cluster, names: [str], until: u64, only_brokers: bool
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let last: Error = .InvalidInput // no hosts
+    let last: Option<Error> = .None
     let all = c.addresses()
     for n in 0..all.len() {
         try {
@@ -137,9 +140,9 @@ fn Cluster.metadata(mut c: Cluster, names: [str], until: u64, only_brokers: bool
             for b in m.brokers { nodes.push(Node { id: b.node_id, address: address(b.host.clone(), b.port)? }) }
             c.nodes = move nodes
             return m
-        } catch { e => last = clearer(last, e) }
+        } catch { e => last = .Some(clearer(last, e)) }
     }
-    fail last
+    fail last ?? .InvalidInput // no hosts
 }
 
 /// Gets a new producer ID from any broker.

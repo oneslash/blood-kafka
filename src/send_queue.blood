@@ -640,7 +640,7 @@ priv fn Sending.start_batch(
         }
         return
     }
-    let to = p.topics[i].metadata.partitions[n]
+    let to = p.topics[i].metadata.partitions[n].place()
     let request: u64 = 0
     for b in s.batches { if b.leader == to.leader { request += b.data.len() } }
     if request >= MAX_REQUEST_BYTES { return }

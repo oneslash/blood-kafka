@@ -17,7 +17,7 @@ without C libraries. It has a producer, a consumer and an admin client for topic
   transaction.
 - **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. Kafka can share the
   partitions between the consumers of a group (Kafka 4.0 or newer), or you choose them.
-- **Topics**: an admin client creates and deletes topics, and adds partitions.
+- **Topics**: an admin client creates and deletes topics, adds partitions, and reads and changes settings.
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
@@ -372,9 +372,14 @@ pub fn main()
 - `delete_topics(["orders"])` deletes topics with all their records.
 - `add_partitions([kafka.MorePartitions { topic: "orders", total: 12 }])` adds partitions. After this, new records
   with the same key can go to another partition than the old ones.
-- `create_topics(topics, .OnlyCheck)` and `add_partitions(topics, .OnlyCheck)` change nothing. Kafka only says what
-  would happen.
-- `metadata(["orders"])` returns the partitions of a topic, and `metadata([])` returns all topics.
+- With `.OnlyCheck`, as in `create_topics(topics, .OnlyCheck)`, Kafka changes nothing and only says what would
+  happen. `add_partitions` and `change_settings` have this too.
+- `metadata(["orders"])` returns the partitions of a topic, with their leader and the brokers that have a copy.
+  `metadata([])` returns all topics.
+- `topic_settings(["orders"])` returns all settings of a topic. `is_own` is true if the topic has its own value and
+  not the default of the brokers.
+- `change_settings([kafka.TopicChange { topic: "orders", set: [("retention.ms", "3600000")], reset: ["cleanup.policy"] }])`
+  changes only these settings. The ones in `reset` get the default of the brokers again.
 - Each call ends after at most `connection.timeout_ms`, by default 30 seconds. Only a DNS lookup can take longer.
 - If a call fails with an error like `TimedOut` or `Closed`, Kafka can have done the work. Then the same call again
   can say that a topic exists (36), or that it does not exist (3) after `delete_topics`.

@@ -1,10 +1,17 @@
-/// Creates, changes and deletes topics.
+/// Creates, changes and deletes topics, and reads their settings.
 namespace kafka
 
 priv const CREATE_TOPICS: i16 = 19
 priv const DELETE_TOPICS: i16 = 20
 priv const CREATE_PARTITIONS: i16 = 37
+priv const DESCRIBE_CONFIGS: i16 = 32
+priv const INCREMENTAL_ALTER_CONFIGS: i16 = 44
 priv const NOT_CONTROLLER: i16 = 41
+
+/// In the requests for settings. Brokers have settings too.
+priv const TOPIC_RESOURCE: u8 = 2
+/// The topic has its own value for the setting.
+priv const TOPIC_SOURCE: u8 = 1
 
 pub struct AdminConfig {
     /// Some brokers of the cluster, for example "localhost:9092" or "[::1]:9092".
@@ -35,6 +42,39 @@ pub struct MorePartitions {
     pub total: i32,
     /// Selects the brokers of each new partition, as in `NewTopic`. If it is empty, Kafka selects them.
     pub brokers: Vec<Vec<i32>> = [],
+}
+
+/// For `Admin.change_settings`. The settings that are not here stay as they are.
+pub struct TopicChange {
+    pub topic: str,
+    /// The name and the new value of each setting, for example `("retention.ms", "86400000")`.
+    pub set: Vec<(str, str)> = [],
+    /// The names of the settings that get the default of the brokers again.
+    pub reset: Vec<str> = [],
+}
+
+/// A setting of a topic.
+@derive(Eq, Show)
+pub struct Setting {
+    pub name: str,
+    /// `.None` if the setting has no value, or if Kafka does not show it because it is secret.
+    pub value: Option<str>,
+    /// The topic has its own value. If not, this is the default of the brokers.
+    pub is_own: bool,
+}
+
+@derive(Eq, Show)
+pub struct TopicSettings {
+    pub topic: str,
+    /// Empty if there is an error.
+    pub settings: Vec<Setting>,
+    pub error: Option<TopicError>,
+}
+
+/// The value of the setting with this name.
+pub fn TopicSettings.value(t: TopicSettings, name: str) -> Option<str> {
+    let .Some(i) = t.settings.find_index { s => s.name == name } else { return .None }
+    t.settings[i].value.clone()
 }
 
 /// If Kafka makes the change.
@@ -153,6 +193,35 @@ pub fn Admin.add_partitions(mut a: Admin, topics: [MorePartitions], mode: AdminM
     a.change(CREATE_PARTITIONS, names, w.view_of(), .Some(mode))?
 }
 
+/// Gets all settings of these topics, also those with the default of the brokers. The order is the same as in
+/// `names`.
+pub fn Admin.topic_settings(mut a: Admin, names: [str]) -> Vec<TopicSettings>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if names.is_empty() { return [] }
+    let until = a.until()
+    loop {
+        try {
+            // Each broker knows the settings.
+            let i = a.cluster.controller(end_of_try(until))?
+            return a.cluster.peers[i].conn.topic_settings(names)?
+        } catch { e => wait_after(e, until)? }
+    }
+}
+
+/// Changes some settings of topics.
+pub fn Admin.change_settings(mut a: Admin, topics: [TopicChange], mode: AdminMode = .Apply) -> Vec<TopicResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let names: Vec<str> = []
+    for t in topics { names.push(t.topic.clone()) }
+    let w = std.bytes.Bytes.new()
+    write_topic_changes(mut w, topics)
+    a.change(INCREMENTAL_ALTER_CONFIGS, names, w.view_of(), .Some(mode))?
+}
+
 priv fn Admin.until(a: Admin) -> u64 needs { std.sys.Clock } {
     deadline_after(a.cluster.config.timeout_ms.to_u64())
 }
@@ -260,12 +329,104 @@ priv fn write_more_partitions(mut w: std.bytes.Bytes, topics: [MorePartitions]) 
     }
 }
 
-/// The answer to CreateTopics v7, DeleteTopics v6 and CreatePartitions v3.
+/// The topics of IncrementalAlterConfigs, v1.
+priv fn write_topic_changes(mut w: std.bytes.Bytes, topics: [TopicChange]) {
+    write_len(mut w, topics.len())
+    for t in topics {
+        w.push_byte(TOPIC_RESOURCE)
+        write_bytes(mut w, t.topic)
+        write_len(mut w, t.set.len() + t.reset.len())
+        for (name, value) in t.set {
+            write_bytes(mut w, name)
+            w.push_byte(0) // set
+            write_bytes(mut w, value)
+            write_no_tags(mut w)
+        }
+        for name in t.reset {
+            write_bytes(mut w, name)
+            w.push_byte(1) // delete
+            write_null(mut w)
+            write_no_tags(mut w)
+        }
+        write_no_tags(mut w)
+    }
+}
+
+/// Request body of DescribeConfigs, v4.
+priv fn write_describe_topics(mut w: std.bytes.Bytes, names: [str]) {
+    write_len(mut w, names.len())
+    for name in names {
+        w.push_byte(TOPIC_RESOURCE)
+        write_bytes(mut w, name)
+        write_null(mut w) // all settings
+        write_no_tags(mut w)
+    }
+    w.push_byte(0) // not where else the setting has a value
+    w.push_byte(0) // no documentation
+    write_no_tags(mut w)
+}
+
+/// The start of a result in the answers to DescribeConfigs and IncrementalAlterConfigs.
+priv fn read_resource(frame: [u8], mut r: std.bytes.Reader) -> TopicResult fails { Error } {
+    let code = read_i16(mut r)?
+    let message = read_nullable_string(frame, mut r)? ?? ""
+    if read_u8(mut r)? != TOPIC_RESOURCE { fail .Malformed }
+    TopicResult { topic: read_string(frame, mut r)?, error: topic_error(code, move message) }
+}
+
+priv fn topic_error(code: i16, move message: str) -> Option<TopicError> {
+    if code == 0 { .None } else { .Some(TopicError { code, message: move message }) }
+}
+
+/// The answer to DescribeConfigs, v4, in the order of `names`.
+priv fn decode_topic_settings(names: [str], frame: [u8]) -> Vec<TopicSettings> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let all: Vec<TopicSettings> = []
+    for _ in 0..read_len(mut r)? {
+        let TopicResult { topic, error } = read_resource(frame, mut r)?
+        let settings: Vec<Setting> = []
+        for _ in 0..read_len(mut r)? {
+            let name = read_string(frame, mut r)?
+            let value = read_nullable_string(frame, mut r)?
+            let _read_only = read_u8(mut r)?
+            let source = read_u8(mut r)?
+            let _is_sensitive = read_u8(mut r)?
+            for _ in 0..read_len(mut r)? {
+                skip_nullable(mut r)? // name
+                skip_nullable(mut r)? // value
+                let _source = read_u8(mut r)?
+                skip_tags(mut r)?
+            }
+            let _type = read_u8(mut r)?
+            skip_nullable(mut r)? // documentation
+            skip_tags(mut r)?
+            settings.push(Setting { name: move name, value: move value, is_own: source == TOPIC_SOURCE })
+        }
+        skip_tags(mut r)?
+        all.push(TopicSettings { topic: move topic, settings: move settings, error: move error })
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    let results: Vec<TopicSettings> = []
+    for name in names {
+        let .Some(i) = all.find_index { t => t.topic == name } else { fail .Malformed }
+        results.push(all[i].clone())
+    }
+    results
+}
+
+/// The answer to CreateTopics v7, DeleteTopics v6, CreatePartitions v3 and IncrementalAlterConfigs v1.
 priv fn decode_topic_results(api_key: i16, frame: [u8]) -> Vec<TopicResult> fails { Error } {
     let r = std.bytes.Reader.new(frame)
     skip_header(mut r)?
     let results: Vec<TopicResult> = []
     for _ in 0..read_len(mut r)? {
+        if api_key == INCREMENTAL_ALTER_CONFIGS {
+            results.push(read_resource(frame, mut r)?)
+            skip_tags(mut r)?
+            continue
+        }
         let topic = read_string(frame, mut r)?
         if api_key != CREATE_PARTITIONS { let _ = read_topic_id(mut r)? }
         let code = read_i16(mut r)?
@@ -281,8 +442,7 @@ priv fn decode_topic_results(api_key: i16, frame: [u8]) -> Vec<TopicResult> fail
             }
         }
         skip_tags(mut r)?
-        let error: Option<TopicError> = if code == 0 { .None } else { .Some(TopicError { code, message: move message }) }
-        results.push(TopicResult { topic: move topic, error: move error })
+        results.push(TopicResult { topic: move topic, error: topic_error(code, move message) })
     }
     skip_tags(mut r)?
     if !r.is_empty() { fail .Malformed }

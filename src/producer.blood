@@ -391,13 +391,13 @@ priv fn Producer.batches(mut p: Producer, records: [ProducerRecord]) -> Vec<Batc
 }
 
 /// The index of the topic, and the partition.
-fn Producer.partition_of(mut p: Producer, r: ProducerRecord) -> (u64, PartitionMetadata) fails { Error } {
+fn Producer.partition_of(mut p: Producer, r: ProducerRecord) -> (u64, PartitionLeader) fails { Error } {
     let .Some(t) = p.topic_index(r.topic) else { fail .Malformed }
     (t, p.topics[t].partition_for(r)?)
 }
 
 /// `t` is an index in `topics`.
-fn Producer.new_batch(p: Producer, t: u64, to: PartitionMetadata) -> Batch {
+fn Producer.new_batch(p: Producer, t: u64, to: PartitionLeader) -> Batch {
     let sequence = p.first_sequence ?? NO_SEQUENCE
     for (partition, s) in p.topics[t].sequences { if partition == to.partition { sequence = s } }
     Batch {
@@ -413,24 +413,24 @@ fn Producer.new_batch(p: Producer, t: u64, to: PartitionMetadata) -> Batch {
     }
 }
 
-priv fn ProducerTopic.partition_for(mut t: ProducerTopic, r: ProducerRecord) -> PartitionMetadata fails { Error } {
+priv fn ProducerTopic.partition_for(mut t: ProducerTopic, r: ProducerRecord) -> PartitionLeader fails { Error } {
     let all = t.metadata.partitions
     if all.is_empty() { fail .Malformed }
     if r.partition is .Some(partition) {
         let .Some(i) = all.find_index { p => p.partition == partition } else { fail .Broker(UNKNOWN_TOPIC_OR_PARTITION) }
-        return all[i]
+        return all[i].place()
     }
     if r.key is .Some(k) {
         let partition = partition_for_key(k, all.len())
         let .Some(i) = all.find_index { p => p.partition == partition } else { fail .Malformed }
-        return all[i]
+        return all[i].place()
     }
     for _ in 0..all.len() {
         t.turn += 1
         // A record without a key does not have to wait for a partition that has no leader.
         if all[t.turn % all.len()].leader >= 0 { break }
     }
-    all[t.turn % all.len()]
+    all[t.turn % all.len()].place()
 }
 
 /// The same partition as the default partitioner of the Java client.

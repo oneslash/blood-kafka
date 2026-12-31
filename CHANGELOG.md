@@ -12,9 +12,10 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 - **Send in the background:** `SendQueue` takes single records from many tasks, and sends them together. `push` does not wait for Kafka, `send` returns the partition and the offset, and `flush` waits for all records before it. See "Send in the background" in the README.
 - **Transactions:** with `ProducerConfig.transactional_id`, consumers get all records between two calls of `Producer.commit`, or none of them. `Producer.abort` drops them. See "Send in a transaction" in the README.
 - **Exactly once:** `Producer.commit_with_offsets` saves the position of a consumer in the transaction with the results. See "Read, process and write exactly once" in the README.
-- **Topics:** `Admin` creates and deletes topics, and adds partitions. `Admin.stats` counts its connections, requests and bytes. See "Create and delete topics" in the README.
+- **Topics:** `Admin` creates and deletes topics, adds partitions, and reads and changes the settings of topics. `Admin.stats` counts its connections, requests and bytes. See "Create and delete topics" in the README.
 - **Monitoring:** `Producer.stats`, `SendQueue.stats` and `Consumer.stats` return counters for records, bytes, new tries, problems and connections. See "Monitoring" in the README.
 - `Consumer.seek_to_last_commit` goes back to the last commit, to read the same records again.
+- `PartitionMetadata.replicas` and `PartitionMetadata.in_sync` are the brokers with a copy of a partition.
 - You can read the `topic`, `key` and `value` of a `ProducerRecord`.
 - **Start from a time:** `Start.Time` starts at the first record with this time or a later one. `Consumer.seek_all` moves all partitions to the start, to the end or to a time, also if the group has saved offsets.
 - `Consumer.partitions` returns the partitions of a consumer with their position, their end and the lag.
@@ -25,6 +26,8 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 ### Changed
 
 - With `isolation: .ReadCommitted`, which is the default, a consumer waits for the saved offsets that are in an open transaction. Before, it started at the older offset.
+- `PartitionMetadata` is not `Copy` any more, because it has lists now. Use `.clone()`.
+- If one broker refuses the login or has a wrong certificate, and another one is down, you get the error of the first one. Before, it was often `TimedOut`.
 - `Start` has a new case, `Time`. If your code has a `match` for it, add this case.
 - `Consumer.close` needs `std.sys.Dns`, `std.sys.Clock` and `std.sys.Random` too, because it can leave a group. `Producer.close` needs them too, because it can abort a transaction.
 
