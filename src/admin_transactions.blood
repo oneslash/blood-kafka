@@ -223,7 +223,9 @@ priv fn Admin.leader_with(mut a: Admin, t: OpenTransaction, end: u64) -> Option<
         topic: Topic { name: t.topic.clone(), id: NO_TOPIC_ID }, partition: t.partition, offset: NO_OFFSET,
     }
     let open = a.cluster.peers[i].conn.open_transactions([wanted])?
-    if open.find_index({ o => is_same_transaction(o, t) }) is .Some(n) { .Some((i, open[n].clone())) } else { .None }
+    let .Some(n) = open.find_index({ o => is_same_transaction(o, t) }) else { return .None }
+    // The answer can take long. An error after the abort would not say if Kafka did the work.
+    .Some((a.cluster.leader(leader, end)?, open[n].clone()))
 }
 
 /// The other values can change while it is open.

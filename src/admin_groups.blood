@@ -182,6 +182,7 @@ priv fn Admin.try_delete_groups(mut a: Admin, names: [str], until: u64, mut done
         try {
             let i = connected[n]?
             a.cluster.peers[i].conn.until = until
+            a.cluster.peers[i].conn.check()
             // Without the full request, Kafka does nothing.
             waiting.push((n, i, a.cluster.peers[i].conn.send_delete_groups(groups[n])?))
         } catch { e => for name in groups[n] { problems.push((name.clone(), e)) } }

@@ -1710,23 +1710,77 @@ test "a wrong answer to the question for the end" {
 
 test "the consumer does not use a connection that was idle for too long" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        let c = consumer(.Fail, .Some("g"))
-        defer c.close()
-        c.coordinator = .Some(address_of(1))
-        c.cluster.config.max_idle_ms = 5000
-        let one = fake_broker(mut c.cluster, 1)?
+        for polls in [false, true] {
+            let c = consumer(.Fail, .Some("g"))
+            defer c.close()
+            c.coordinator = .Some(address_of(1))
+            c.positions[1].leader = 1
+            c.cluster.config.max_idle_ms = 5000
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 0, 0)]))
+            c.positions[0].offset = 11
+            c.positions[1].offset = 21
+            assert commit_error(mut c) is .None && one.requests()?.len() == 2
+            std.sim.Env.advance(std.time.millis(5000))
+            c.positions[0].offset = 12
+            // The names of the brokers have no address here.
+            if polls {
+                assert poll_error(mut c) is .Some(_)
+            } else {
+                assert commit_error(mut c) == .Some(.HostNotFound)
+            }
+            assert one.requests()?.is_empty()
+        }
+    }
+}
+
+/// Each lookup takes 50 ms. `asked` says that there was one for a broker other than 3.
+priv layer LateDns(asked: std.sync.Atomic<bool>): std.sys.Dns needs { std.sys.Dns, std.sys.Clock } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        if host != "broker-3" { asked.store(true, .SeqCst) }
+        std.sys.Clock.sleep(std.time.millis(50))
+        std.sys.Dns.resolve(host)?
+    }
+}
+
+priv fn connect_slowly(mut c: Cluster, asked: std.sync.Atomic<bool>) -> Vec<Result<u64, Error>>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    provide { LateDns(asked) } {
+        c.connect_all([address_of(1), address_of(2), address_of(3)], deadline_after(5000))
+    }
+}
+
+test "a task that is cancelled in connect_all gets no connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = two_brokers()
+        let one = fake_broker(mut c, 1) catch { e => { c.close(); fail e } }
         defer one.close()
-        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 0, 0)]))
-        c.positions[0].offset = 11
-        c.positions[1].offset = 21
-        one.answer(metadata_with(TOPIC_ID, [1, 1]))
-        let _ = commit_error(mut c)
-        assert !one.requests()?.is_empty()
-        std.sim.Env.advance(std.time.millis(5000))
-        c.positions[0].offset = 12
-        // The names of the brokers have no address here.
-        assert commit_error(mut c) == .Some(.HostNotFound) && poll_error(mut c) is .Some(_)
-        assert one.requests()?.is_empty()
+        let two = fake_broker(mut c, 2) catch { e => { c.close(); fail e } }
+        defer two.close()
+        let asked = std.sync.Atomic.new(false)
+        let connected: Vec<Result<u64, Error>> = []
+        provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+            // Broker 3 is slow, so broker 2 needs a new connection. The cancel comes after the check of broker 1.
+            c.peers[1].conn.idle_until = deadline_after(20)
+            let end = deadline_after(5000)
+            scope {
+                let token = std.tasks.scope_token()
+                scope {
+                    let waiting = fork {
+                        while !asked.load(.SeqCst) && std.sys.Clock.now() < end {}
+                        token.cancel()
+                    }
+                    connected = connect_slowly(mut c, asked)
+                    waiting.join_ok()
+                }
+            }
+        }
+        assert asked.load(.SeqCst)
+        assert connected[0] == .Err(.Closed) && connected[1] is .Err(_) && connected[2] is .Err(_)
+        c.close()
     }
 }
 

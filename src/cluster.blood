@@ -350,6 +350,9 @@ fn Cluster.leaders(mut c: Cluster, ids: [i32], until: u64) -> (Vec<(i32, u64)>, 
 }
 
 /// The index of the connection to each address, or the problem. Time is left for the requests to the others.
+///
+/// Before a request that must not get lost, call `check` on the connection: the last steps here and the requests to the
+/// other brokers can take long. Then the request fails before it is sent.
 fn Cluster.connect_all(mut c: Cluster, all: [Address], until: u64) -> Vec<Result<u64, Error>>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
@@ -370,6 +373,8 @@ fn Cluster.connect_all(mut c: Cluster, all: [Address], until: u64) -> Vec<Result
     for n in 0..all.len() {
         if problems[n] is .Some(e) {
             connected.push(.Err(e))
+        } else if std.tasks.scope_cancelled() {
+            connected.push(.Err(.Closed))
         } else if c.peers.find_index({ p => p.address == all[n] }) is .Some(i) {
             c.peers[i].conn.until = until
             connected.push(.Ok(i))

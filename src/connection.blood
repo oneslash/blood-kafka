@@ -22,7 +22,7 @@ pub struct Config {
     /// A `Producer`, a `Consumer` and an `Admin` do not use a connection again if it had no request for this time. They
     /// open a new one. This must be less than `connections.max.idle.ms` of the brokers (10 minutes by default) and less
     /// than the limit of all firewalls and load balancers on the way (often 4 minutes). If a broker closes a connection
-    /// at the moment of a change, nobody knows if Kafka made the change.
+    /// at the moment of a change, nobody knows if Kafka made the change. Less than 1000 is `InvalidInput`.
     pub max_idle_ms: u32 = 180_000,
 }
 
@@ -564,7 +564,8 @@ priv fn Connection.handshake(mut c: Connection, host: str, config: Config)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    if config.client_id.len() > 32_767 { fail .InvalidInput }
+    // With a very short time, a new connection could be too old before its first request.
+    if config.client_id.len() > 32_767 || config.max_idle_ms < 1000 { fail .InvalidInput }
     try {
         std.sys.Net.set_nonblocking(c.fd, true)?
         std.sys.Poll.register_fd(mut c.poll, c.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable))?
