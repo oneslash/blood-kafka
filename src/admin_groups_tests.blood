@@ -127,7 +127,12 @@ priv fn refused_group(group: str, code: i16, message: str) -> GroupDescription {
     failed_group(group.clone(), .Some(AdminError { code, message: message.clone() }))
 }
 
-priv fn deletion(group: str, code: i16) -> GroupResult { GroupResult { group: group.clone(), error: admin_error(code, "") } }
+priv fn deletion(group: str, code: i16) -> GroupResult {
+    GroupResult { group: group.clone(), error: if code == 0 { .None } else { .Some(.Broker(code)) } }
+}
+
+/// Kafka can have deleted the group, or the broker was never there.
+priv fn no_deletion(group: str, e: Error) -> GroupResult { GroupResult { group: group.clone(), error: .Some(e) } }
 
 priv fn names_body(names: [str], describe: bool) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
@@ -153,22 +158,16 @@ priv fn describe_error(mut a: Admin, names: [str]) -> Option<Error>
     } catch { e => .Some(e) }
 }
 
-priv fn delete_error(mut a: Admin, names: [str]) -> Option<Error>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
-{
-    try {
-        let _ = a.delete_groups(names)?
-        .None
-    } catch { e => .Some(e) }
-}
-
 /// `api_key` selects the decoder. The version is only for ConsumerGroupDescribe.
 priv fn groups_in(api_key: i16, version: i16, frame: [u8]) -> Result<Vec<GroupDescription>, Error> {
     try {
         .Ok(match api_key {
             CONSUMER_GROUP_DESCRIBE => decode_consumer_groups(version, frame)?,
             DESCRIBE_GROUPS => decode_classic_groups(frame)?,
-            DELETE_GROUPS => decode_delete_groups(frame)?,
+            DELETE_GROUPS => {
+                let _ = decode_delete_groups(frame)?
+                []
+            }
             _ => {
                 let _ = decode_list_groups(frame)?
                 []
@@ -210,7 +209,7 @@ test "the answers about groups" {
     }
 
     let frame = frame_of(DELETE_GROUPS, 2, deleted([("a", 0), ("b", NON_EMPTY_GROUP)]))
-    assert decode_delete_groups(frame)? == [failed_group("a", .None), refused_group("b", NON_EMPTY_GROUP, "")]
+    assert decode_delete_groups(frame)? == [deletion("a", 0), deletion("b", NON_EMPTY_GROUP)]
 }
 
 test "Kafka 4.0 has a group two times in its answer" {
@@ -330,7 +329,7 @@ test "describe groups of two brokers" {
         defer one.close()
         let two = fake_broker(mut a.cluster, 2)?
         defer two.close()
-        assert a.describe_groups([])?.is_empty() && a.delete_groups([])?.is_empty()
+        assert a.describe_groups([])?.is_empty() && a.delete_groups([]).is_empty()
 
         // "c" is a classic group, "d" does not exist, and "e" is forbidden.
         one.answer(coordinators([("a", 1, 0), ("b", 2, 0), ("c", 1, 0), ("d", 1, 0), ("e", 0, 30)]))
@@ -378,7 +377,7 @@ test "a group moves to another broker" {
         two.answer(deleted([("a", COORDINATOR_LOAD_IN_PROGRESS), ("c", NON_EMPTY_GROUP)]))
         one.answer(coordinators([("a", 2, 0)]))
         two.answer(deleted([("a", 0)]))
-        assert a.delete_groups(["a", "b", "c"])? == [deletion("a", 0), deletion("b", 0), deletion("c", NON_EMPTY_GROUP)]
+        assert a.delete_groups(["a", "b", "c"]) == [deletion("a", 0), deletion("b", 0), deletion("c", NON_EMPTY_GROUP)]
         let sent = two.requests_with_version()?
         assert sent == [(DELETE_GROUPS, 2, names_body(["a", "c"], false)), (DELETE_GROUPS, 2, names_body(["a"], false))]
         assert one.requests()?.len() == 4
@@ -409,7 +408,7 @@ test "a broker does not answer a question about groups" {
             } else {
                 // Kafka could have deleted the group. It had all the time for it.
                 let before = std.sys.Clock.now()
-                assert delete_error(mut a, ["a"]) == .Some(.TimedOut)
+                assert a.delete_groups(["a"]) == [no_deletion("a", .TimedOut)]
                 assert (std.sys.Clock.now() - before) / 1_000_000 == 1000
                 assert one.requests()?.len() == 1
             }
@@ -427,7 +426,7 @@ test "a broker does not answer a question about groups" {
         one.answer(coordinators([("a", 2, 0)]))
         one.answer(coordinators([("a", 1, 0)]))
         one.answer(deleted([("a", 0)]))
-        assert a.delete_groups(["a"])? == [deletion("a", 0)]
+        assert a.delete_groups(["a"]) == [deletion("a", 0)]
         assert two.requests()?.is_empty() && one.requests()?.len() == 3
     }
 }
@@ -445,7 +444,7 @@ test "a broker does not say where the groups are" {
             two.answer(coordinators([("a", 2, 0)]))
             two.answer(deleted([("a", 0)]))
             let before = std.sys.Clock.now()
-            assert a.delete_groups(["a"])? == [deletion("a", 0)]
+            assert a.delete_groups(["a"]) == [deletion("a", 0)]
             // The first try gets half of the time, and the next one starts 100 ms later. If the broker closed
             // the connection, it gets no request.
             assert (std.sys.Clock.now() - before) / 1_000_000 == if silent { 600u64 } else { 0u64 }
@@ -465,14 +464,14 @@ test "an answer without a group, or with a group two times" {
             coordinators([("a", 1, 0), ("b", 1, 0), ("a", 1, 0)]),
         ] {
             one.answer(wrong)
-            assert delete_error(mut a, ["a", "b"]) == .Some(.Malformed)
+            assert a.delete_groups(["a", "b"]) == [no_deletion("a", .Malformed), no_deletion("b", .Malformed)]
             assert one.requests()?.len() == 1
         }
         // Kafka could have deleted both, so there is no second delete.
         for wrong in [deleted([("a", 0)]), deleted([("a", 0), ("a", 0)]), deleted([("a", 0), ("c", 0)])] {
             one.answer(coordinators([("a", 1, 0), ("b", 1, 0)]))
             one.answer(wrong)
-            assert delete_error(mut a, ["a", "b"]) == .Some(.Malformed)
+            assert a.delete_groups(["a", "b"]) == [no_deletion("a", .Malformed), no_deletion("b", .Malformed)]
             assert one.requests()?.len() == 2
         }
         one.answer(coordinators([("a", 1, 0), ("b", 1, 0)]))
@@ -482,33 +481,100 @@ test "an answer without a group, or with a group two times" {
     }
 }
 
-test "a slow delete, and then another broker" {
+test "delete groups of two brokers, and one has a problem" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        for (slow_ms, login_ends) in [(910u64, false), (100, true)] {
+        // Broker 1 does not answer, does not know the request, or its login ends before the request.
+        for (problem, want) in [(0i32, Error.TimedOut), (1, .UnsupportedVersion), (2, .HostNotFound)] {
             let a = admin()
             defer a.close()
             let one = fake_broker(mut a.cluster, 1)?
             defer one.close()
             let two = fake_broker(mut a.cluster, 2)?
             defer two.close()
-            if login_ends {
-                // The login of broker 2 is over before the delete on broker 1 ends.
-                a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 50_000_000
-            } else {
-                a.cluster.peers[1].conn.usable = false
-            }
-            one.answer(coordinators([("a", 1, 0), ("b", 2, 0)]))
-            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: slow_ms * 1_000_000 })
-            one.answer(deleted([("a", 0)]))
+            // Broker 2 gets the question for the coordinators.
+            a.cluster.peers.swap(0, 1)
+            if problem == 1 { a.cluster.peers[1].conn.apis = [] }
+            if problem == 2 { a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 10_000_000 }
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
+            two.answer(coordinators([("a", 1, 0), ("b", 2, 0), ("c", 0, 30)]))
             std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
-            for _ in 0..20 { one.answer(coordinators([("b", 2, 0)])) }
             two.answer(deleted([("b", 0)]))
-            // It has time to connect again, which is not possible here. It does not use the old connection.
-            assert delete_error(mut a, ["a", "b"]) == .Some(.HostNotFound)
-            assert two.requests()?.is_empty()
-            let deletes: u64 = 0
-            for (api_key, _) in one.requests()? { if api_key == DELETE_GROUPS { deletes += 1 } }
-            assert deletes == 1
+            for _ in 0..20 { two.answer(coordinators([("a", 1, 0)])) }
+            // The result of broker 2 is not lost, and it does not wait for broker 1.
+            assert a.delete_groups(["c", "a", "b", "a"]) == [
+                deletion("c", 30), no_deletion("a", want), deletion("b", 0), no_deletion("a", want),
+            ]
+            assert one.requests()?.len() == if problem == 0 { 1u64 } else { 0u64 }
+            let deletes: Vec<Vec<u8>> = []
+            for (api_key, body) in two.requests()? { if api_key == DELETE_GROUPS { deletes.push(body.clone()) } }
+            assert deletes == [names_body(["b"], false)]
         }
+    }
+}
+
+test "the last error says why a group is not deleted" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // A temporary error, and then a final one.
+        one.answer(coordinators([("a", 0, COORDINATOR_NOT_AVAILABLE)]))
+        one.answer(coordinators([("a", 0, 30)]))
+        assert a.delete_groups(["a"]) == [deletion("a", 30)] && one.requests()?.len() == 2
+        // The group moves, and the next answer is lost.
+        one.answer(coordinators([("a", 1, 0)]))
+        one.answer(deleted([("a", NOT_COORDINATOR)]))
+        one.answer(coordinators([("a", 1, 0)]))
+        assert a.delete_groups(["a"]) == [no_deletion("a", .TimedOut)] && one.requests()?.len() == 4
+        // Now no broker answers.
+        assert a.delete_groups(["a", "b"]) == [no_deletion("a", .HostNotFound), no_deletion("b", .HostNotFound)]
+
+        // The group moves, and later no broker answers. The error code says why.
+        let again = fake_broker(mut a.cluster, 1)?
+        defer again.close()
+        again.answer(coordinators([("a", 1, 0)]))
+        again.answer(deleted([("a", NOT_COORDINATOR)]))
+        assert a.delete_groups(["a"]) == [deletion("a", NOT_COORDINATOR)]
+    }
+}
+
+test "the login of a broker ends before it gets a question about groups" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for describe in [true, false] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            // There is no time for a second try.
+            a.cluster.config.timeout_ms = 110
+            a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 10_000_000
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
+            one.answer(coordinators([("a", 2, 0)]))
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            // It connects again in the same try, which is not possible here.
+            if describe {
+                assert describe_error(mut a, ["a"]) == .Some(.HostNotFound)
+            } else {
+                assert a.delete_groups(["a"]) == [no_deletion("a", .HostNotFound)]
+            }
+            assert one.requests()?.len() == 1 && two.requests()?.is_empty()
+        }
+    }
+}
+
+test "describe fails if no broker says where the groups are" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(coordinators([("b", 1, 0)]))
+        let before = std.sys.Clock.now()
+        assert describe_error(mut a, ["a"]) == .Some(.Malformed)
+        assert std.sys.Clock.now() == before && one.requests()?.len() == 1
+        assert describe_error(mut a, ["a"]) == .Some(.HostNotFound)
     }
 }

@@ -330,15 +330,22 @@ fn Connection.describe_groups(mut c: Connection, names: [str]) -> Vec<GroupDescr
     done
 }
 
-/// Deletes groups. This broker must be their coordinator. The answers have only the name and the error.
-fn Connection.delete_groups(mut c: Connection, names: [str]) -> Vec<GroupDescription>
+/// Deletes groups. This broker must be their coordinator. Call `receive_delete_groups` before any other request.
+fn Connection.send_delete_groups(mut c: Connection, names: [str]) -> Sent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
     let version = common_version(c.apis, DELETE_GROUPS, 2, 2)?
     let w = c.request(DELETE_GROUPS, version)
     write_delete_groups(mut w, names)
-    decode_delete_groups(c.round_trip(move w, 0)?)?
+    c.send_request(move w, 0)?
+}
+
+fn Connection.receive_delete_groups(mut c: Connection, sent: Sent) -> Vec<GroupResult>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    decode_delete_groups(c.receive_response(sent)?)?
 }
 
 /// Joins the group, or tells Kafka that the member still reads its partitions. This broker must be the

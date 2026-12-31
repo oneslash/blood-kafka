@@ -88,7 +88,7 @@ pub enum AdminMode {
     OnlyCheck,
 }
 
-/// Why Kafka did not change a topic or a group, or why it does not show it.
+/// Why Kafka did not change a topic, or why it does not show a topic or a group.
 @derive(Eq, Show)
 pub struct AdminError {
     /// The error code of Kafka, for example 36 if a topic exists, or 3 if it does not exist.
@@ -109,10 +109,10 @@ pub struct TopicResult {
 /// Each function that changes topics or groups returns one result for each of them, in the order of the call. Some
 /// can fail while Kafka changes the others.
 ///
-/// If such a function fails with an error, for example `TimedOut` or `Closed`, you cannot know if Kafka did the
-/// work, because it sends the request only one time. If you call it again, a topic or a group of the first call can fail with
-/// "exists" (36), with "unknown topic" (3) after `delete_topics`, or with "unknown group" (69) after
-/// `delete_groups`. The same is true for a topic that fails with 7 (Kafka needed too much time).
+/// If a function that changes topics fails with an error, for example `TimedOut` or `Closed`, you cannot know if Kafka
+/// did the work, because it sends the request only one time. If you call it again, a topic of the first call can fail
+/// with "exists" (36), or with "unknown topic" (3) after `delete_topics`. The same is true for a topic that fails
+/// with 7 (Kafka needed too much time). `delete_groups` and `delete_records` have such errors in their results.
 ///
 /// After a change, it can take a moment until all brokers know it.
 ///
@@ -273,6 +273,13 @@ priv fn can_help(e: Error) -> bool {
         .Broker(_) => false,
         _ => can_retry(e),
     }
+}
+
+/// The error of a delete after one more try, if Kafka did nothing in this try. An error code of Kafka says more than a
+/// later broken connection, but an error that ends the tries is always the result.
+priv fn error_after(earlier: Option<Error>, e: Error) -> Option<Error> {
+    let is_broken = !(e is .Broker(_)) && can_help(e)
+    if is_broken && earlier is .Some(.Broker(_)) { earlier } else { .Some(e) }
 }
 
 /// Kafka can send the results in another order.

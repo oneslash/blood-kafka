@@ -407,14 +407,17 @@ for d in admin.describe_groups(["billing"])? {
     }
 }
 
-let results = admin.delete_groups(["old-billing"])?
+for r in admin.delete_groups(["old-billing"]) {
+    if r.error is .Some(e) { std.sys.Stdio.eprintln("${r.group}: ${e}") }
+}
 ```
 
 - `groups()` asks all brokers, and fails if one of them does not answer. If not, some groups would be missing.
 - `describe_groups` works for our consumers, for Java consumers, and for groups that only save offsets. Such a group
   has no members, also while a consumer without `share_partitions` uses it.
-- `delete_groups` also deletes the saved offsets, and this cannot be undone. Kafka refuses it with the error code 68
-  if the group has members, and with 69 if the group does not exist.
+- `delete_groups` also deletes the saved offsets, and this cannot be undone. The error is `Broker(68)` if the group has
+  members, and `Broker(69)` if it does not exist. Each group has its own result, also if a broker does not answer. After
+  an error like `TimedOut` or `Closed`, Kafka can have deleted the group.
 
 ## Monitoring
 

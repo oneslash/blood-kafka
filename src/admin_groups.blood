@@ -61,15 +61,10 @@ pub struct MemberTopic {
 @derive(Eq, Show)
 pub struct GroupResult {
     pub group: str,
-    /// `.None` if it worked.
-    pub error: Option<AdminError>,
-}
-
-/// What to ask the coordinator of a group.
-@derive(Copy, Eq)
-priv enum GroupQuestion {
-    Describe,
-    Delete,
+    /// `.None` if it worked. For example `Broker(68)` if the group has members, or `Broker(69)` if it does not exist.
+    ///
+    /// After an error that is not `Broker`, for example `TimedOut` or `Closed`, Kafka can have deleted the group.
+    pub error: Option<Error>,
 }
 
 /// All groups of the cluster, sorted by name. Each broker knows only its own groups, so this asks all of them. It
@@ -91,36 +86,12 @@ pub fn Admin.describe_groups(mut a: Admin, names: [str]) -> Vec<GroupDescription
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    a.ask_groups(names, .Describe)?
-}
-
-/// Deletes groups with all their saved offsets. This cannot be undone. Kafka does not delete a group with members:
-/// its result has the error code 68.
-pub fn Admin.delete_groups(mut a: Admin, names: [str]) -> Vec<GroupResult>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { Error }
-{
-    let results: Vec<GroupResult> = []
-    for d in move a.ask_groups(names, .Delete)? {
-        let GroupDescription { group, error, state: _, members: _ } = move d
-        results.push(GroupResult { group: move group, error: move error })
-    }
-    results
-}
-
-/// Asks the coordinators of the groups, and tries again while a group moves to another broker.
-priv fn Admin.ask_groups(mut a: Admin, names: [str], question: GroupQuestion) -> Vec<GroupDescription>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { Error }
-{
     let done: Vec<GroupDescription> = []
-    let left: Vec<str> = []
-    for name in names { if !left.contains(name) { left.push(name.clone()) } }
+    let left = without_copies(names)
     let until = a.until()
     while !left.is_empty() {
-        let end = end_of_try(until)
-        // Kafka did nothing for the groups in `moving`, and a later try can help.
-        let (answers, problem) = a.ask_coordinators(left, question, end, until)?
+        let (answers, problem) = a.ask_coordinators(left, end_of_try(until))
+        // A group moves to another broker, and a later try can help.
         let moving: Vec<GroupDescription> = []
         for d in move answers { if is_moving(d) { moving.push(move d) } else { done.push(move d) } }
         left.retain { name => done.find_index({ d => d.group == name }) is .None }
@@ -143,70 +114,150 @@ priv fn Admin.ask_groups(mut a: Admin, names: [str], question: GroupQuestion) ->
     results
 }
 
-/// One try. Returns the answers, and the problem if some groups have no answer.
-priv fn Admin.ask_coordinators(mut a: Admin, names: [str], question: GroupQuestion, end: u64, until: u64)
-    -> (Vec<GroupDescription>, Option<Error>)
+/// Deletes groups with all their saved offsets. This cannot be undone. Kafka does not delete a group with members.
+///
+/// Returns one result for each group, in the order of `names`, also if some or all brokers do not answer. So this
+/// function never fails, and you must look at the results.
+///
+/// If you do not know if Kafka deleted a group, you can call it again. Then `Broker(69)` means that the group is gone.
+pub fn Admin.delete_groups(mut a: Admin, names: [str]) -> Vec<GroupResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let done: Vec<GroupResult> = []
+    // The groups without a final result.
+    let left = without_copies(names)
+    for name in left { done.push(GroupResult { group: name.clone(), error: .None }) }
+    let until = a.until()
+    while !left.is_empty() {
+        let next = a.try_delete_groups(left, until, mut done)
+        // Without a new try, the results have the errors of the last ones.
+        if next.is_empty() || !can_wait(until) { break }
+        sleep_until(deadline_after(TRY_AGAIN_MS))
+        left = move next
+    }
+    let results: Vec<GroupResult> = []
+    for name in names {
+        for r in done { if r.group == name { results.push(r.clone()) } }
+    }
+    results
+}
+
+/// Sends one request to each coordinator at the same time. Returns the groups that need a new try. If an answer is
+/// lost, there is none, because Kafka could have deleted the group, and another program could have created it again.
+priv fn Admin.try_delete_groups(mut a: Admin, names: [str], until: u64, mut done: Vec<GroupResult>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let end = end_of_try(until)
+    // Kafka did nothing for these groups.
+    let problems: Vec<(str, Error)> = []
+    let addresses: Vec<Address> = []
+    let groups: Vec<Vec<str>> = []
+    try {
+        let (brokers, refused) = a.coordinators_of(names, end)?
+        for (address, mine) in move brokers {
+            addresses.push(move address)
+            groups.push(move mine)
+        }
+        for d in refused { if d.error is .Some(e) { problems.push((d.group.clone(), .Broker(e.code))) } }
+    } catch { e => for name in names { problems.push((name.clone(), e)) } }
+
+    // Each step can take long. An error after the request would not say if Kafka did the work.
+    a.cluster.check_peers()
+    let connected = a.cluster.connect_all(addresses, end)
+    a.cluster.check_peers()
+    let waiting: Vec<(u64, u64, Sent)> = []
+    for n in 0..groups.len() {
+        try {
+            let i = connected[n]?
+            a.cluster.peers[i].conn.until = until
+            // Without the full request, Kafka does nothing.
+            waiting.push((n, i, a.cluster.peers[i].conn.send_delete_groups(groups[n])?))
+        } catch { e => for name in groups[n] { problems.push((name.clone(), e)) } }
+    }
+    for (n, i, sent) in waiting {
+        try {
+            let answers = a.cluster.peers[i].conn.receive_delete_groups(sent)?
+            let answered: Vec<str> = []
+            for r in answers { answered.push(r.group.clone()) }
+            check_names(groups[n], answered)?
+            for r in answers {
+                match r.error {
+                    .Some(e) => problems.push((r.group.clone(), e)),
+                    .None => set_error(mut done, r.group, .None),
+                }
+            }
+        } catch { e => for name in groups[n] { set_error(mut done, name, .Some(e)) } }
+    }
+
+    let next: Vec<str> = []
+    for (name, e) in problems {
+        for r in mut done { if r.group == name { r.error = error_after(r.error, e) } }
+        if can_help(e) { next.push(name.clone()) }
+    }
+    next
+}
+
+priv fn set_error(mut all: Vec<GroupResult>, group: str, error: Option<Error>) {
+    for r in mut all { if r.group == group { r.error = error } }
+}
+
+priv fn without_copies(names: [str]) -> Vec<str> {
+    let all: Vec<str> = []
+    for name in names { if !all.contains(name) { all.push(name.clone()) } }
+    all
+}
+
+/// The coordinators with their groups, and the groups for which Kafka does not say the coordinator.
+priv fn Admin.coordinators_of(mut a: Admin, names: [str], end: u64) -> (Vec<(Address, Vec<str>)>, Vec<GroupDescription>)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let answers: Vec<GroupDescription> = []
-    let problem: Option<Error> = .None
     let brokers: Vec<(Address, Vec<str>)> = []
+    let refused: Vec<GroupDescription> = []
     a.cluster.check_peers()
-    try {
-        let i = a.cluster.any(end)?
-        a.cluster.peers[i].conn.until = end
-        let found = a.cluster.peers[i].conn.find_coordinators(.Group, names)?
-        let keys: Vec<str> = []
-        for c in found { keys.push(c.key.clone()) }
-        check_names(names, keys)?
-        for c in move found {
-            let Coordinator { key, address, error } = move c
-            if move address is .Some(at) {
-                match brokers.find_index({ b => b.0 == at }) {
-                    .Some(b) => brokers[b].1.push(move key),
-                    .None => brokers.push((move at, [move key])),
-                }
-            } else {
-                answers.push(failed_group(move key, move error))
+    let i = a.cluster.any(end)?
+    a.cluster.peers[i].conn.until = end
+    let found = a.cluster.peers[i].conn.find_coordinators(.Group, names)?
+    let keys: Vec<str> = []
+    for c in found { keys.push(c.key.clone()) }
+    check_names(names, keys)?
+    for c in move found {
+        let Coordinator { key, address, error } = move c
+        if move address is .Some(at) {
+            match brokers.find_index({ b => b.0 == at }) {
+                .Some(b) => brokers[b].1.push(move key),
+                .None => brokers.push((move at, [move key])),
             }
+        } else {
+            refused.push(failed_group(move key, move error))
         }
-    } catch { e => problem = .Some(e) }
-
-    for n in 0..brokers.len() {
-        // A delete can need more time than one try, and the others still get the rest.
-        let part = share(if question == .Delete { end_of_try(until) } else { end }, brokers.len() - n)
-        // This can be long after the last check. An error after the request would not say if Kafka did the work.
-        a.cluster.check_peers()
-        let connected: Result<u64, Error> = try { .Ok(a.cluster.peer(brokers[n].0, part)?) } catch { e => .Err(e) }
-        let i = match connected {
-            .Ok(i) => i,
-            .Err(e) => {
-                problem = .Some(clearer(problem, e))
-                continue
-            }
-        }
-        if question == .Delete {
-            a.cluster.peers[i].conn.until = until
-            let deleted = a.cluster.peers[i].conn.delete_groups(brokers[n].1)?
-            check_answers(brokers[n].1, deleted)?
-            for d in move deleted { answers.push(move d) }
-            continue
-        }
-        try {
-            let all = a.cluster.peers[i].conn.describe_groups(brokers[n].1)?
-            check_answers(brokers[n].1, all)?
-            for d in move all { answers.push(move d) }
-        } catch { e => problem = .Some(clearer(problem, e)) }
     }
-    (move answers, problem)
+    (move brokers, move refused)
 }
 
-/// Without this, a group that is not in the answer would be asked again, also for a delete.
-priv fn check_answers(names: [str], all: Vec<GroupDescription>) fails { Error } {
-    let answered: Vec<str> = []
-    for d in all { answered.push(d.group.clone()) }
-    check_names(names, answered)?
+/// One try to describe the groups. Returns the answers, and the problem if some groups have no answer.
+priv fn Admin.ask_coordinators(mut a: Admin, names: [str], end: u64) -> (Vec<GroupDescription>, Option<Error>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let answers: Vec<GroupDescription> = []
+    let problem: Option<Error> = .None
+    try {
+        let (brokers, refused) = a.coordinators_of(names, end)?
+        answers = move refused
+        for n in 0..brokers.len() {
+            // This can be long after the last check.
+            a.cluster.check_peers()
+            try {
+                let i = a.cluster.peer(brokers[n].0, share(end, brokers.len() - n))?
+                let all = a.cluster.peers[i].conn.describe_groups(brokers[n].1)?
+                let answered: Vec<str> = []
+                for d in all { answered.push(d.group.clone()) }
+                check_names(brokers[n].1, answered)?
+                for d in move all { answers.push(move d) }
+            } catch { e => problem = .Some(clearer(problem, e)) }
+        }
+    } catch { e => problem = .Some(e) }
+    (move answers, problem)
 }
 
 /// Each name must be in the answer one time. `names` has no name two times.
@@ -216,10 +267,7 @@ priv fn check_names(names: [str], answered: Vec<str>) fails { Error } {
 }
 
 /// Another broker or a later try can help.
-priv fn is_moving(d: GroupDescription) -> bool {
-    d.error is .Some(e)
-        && (e.code == COORDINATOR_LOAD_IN_PROGRESS || e.code == COORDINATOR_NOT_AVAILABLE || e.code == NOT_COORDINATOR)
-}
+priv fn is_moving(d: GroupDescription) -> bool { d.error is .Some(e) && can_help(.Broker(e.code)) }
 
 priv fn failed_group(move group: str, move error: Option<AdminError>) -> GroupDescription {
     GroupDescription { group: move group, state: "", members: [], error: move error }
@@ -431,15 +479,15 @@ priv fn write_delete_groups(mut w: std.bytes.Bytes, names: [str]) {
     write_no_tags(mut w)
 }
 
-priv fn decode_delete_groups(frame: [u8]) -> Vec<GroupDescription> fails { Error } {
+priv fn decode_delete_groups(frame: [u8]) -> Vec<GroupResult> fails { Error } {
     let r = std.bytes.Reader.new(frame)
     skip_header(mut r)?
-    let all: Vec<GroupDescription> = []
+    let all: Vec<GroupResult> = []
     for _ in 0..read_len(mut r)? {
         let group = read_string(frame, mut r)?
         let code = read_i16(mut r)?
         skip_tags(mut r)?
-        all.push(failed_group(move group, admin_error(code, "")))
+        all.push(GroupResult { group: move group, error: if code == 0 { .None } else { .Some(.Broker(code)) } })
     }
     skip_tags(mut r)?
     if !r.is_empty() { fail .Malformed }
