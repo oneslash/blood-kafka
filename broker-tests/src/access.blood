@@ -137,6 +137,15 @@ priv fn test_access(trusted: kafka.Tls)
     assert bob.set_scram_passwords([eve])?[0].error is .Some(e) && e.code == CLUSTER_NOT_ALLOWED
     let own = kafka.OldScramPassword { user: "bob", mechanism: .Sha512 }
     assert bob.delete_scram_passwords([own])?[0].error is .Some(e) && e.code == CLUSTER_NOT_ALLOWED
+    let no_moves: Option<kafka.Error> = try {
+        let _ = bob.running_moves()?
+        .None
+    } catch { e => .Some(e) }
+    assert no_moves == .Some(.Broker(CLUSTER_NOT_ALLOWED))
+    let away = kafka.PartitionMove { topic: "access-a", partition: 0, brokers: .Some([1]) }
+    for r in [bob.move_partitions([away])?, bob.elect_leaders([("access-a", 0)])?] {
+        assert r.len() == 1 && r[0].topic == "access-a" && r[0].error is .Some(e) && e.code == CLUSTER_NOT_ALLOWED
+    }
     let refused = bob.delete_access_rules([alice.clone()])?
     assert refused[0].error is .Some(e) && e.code == CLUSTER_NOT_ALLOWED && !refused[0].existed
 

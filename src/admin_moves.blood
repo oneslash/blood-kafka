@@ -1,0 +1,229 @@
+/// Moves partitions to other brokers, and elects leaders. AlterPartitionReassignments v0, ListPartitionReassignments v0
+/// and ElectLeaders v2.
+namespace kafka
+
+priv const ELECT_LEADERS: i16 = 43
+priv const MOVE_PARTITIONS: i16 = 45
+priv const LIST_MOVES: i16 = 46
+
+/// For `Admin.move_partitions`.
+@derive(Eq, Show)
+pub struct PartitionMove {
+    pub topic: str,
+    pub partition: i32,
+    /// The `node_id` of each broker that must have a copy after the move. The first one is the preferred leader. The
+    /// number of brokers can be another one than now.
+    ///
+    /// `.None` stops a running move, and the partition goes back to its old brokers.
+    pub brokers: Option<Vec<i32>>,
+}
+
+/// A move that is not ready yet.
+@derive(Eq, Show)
+pub struct RunningMove {
+    pub topic: str,
+    pub partition: i32,
+    /// All brokers that have a copy now or get one, also those of `removing`.
+    pub brokers: Vec<i32>,
+    /// The brokers that get a copy.
+    pub adding: Vec<i32>,
+    /// The brokers that lose their copy at the end.
+    pub removing: Vec<i32>,
+}
+
+/// The result for one partition.
+@derive(Eq, Show)
+pub struct PartitionResult {
+    pub topic: str,
+    pub partition: i32,
+    /// `.None` if it worked.
+    pub error: Option<AdminError>,
+}
+
+/// Which broker can become the leader.
+@derive(Copy, Eq, Show)
+pub enum LeaderElection {
+    /// The first broker of the partition, if it has all records. This is safe.
+    Preferred,
+    /// Any broker with a copy, and only if the partition has no leader. **This can lose records:** those that the
+    /// new leader does not have are gone. Use it only if the brokers with all records do not come back.
+    Unclean,
+}
+
+/// Moves partitions to other brokers, for example to a new broker, or away from a broker that you want to remove. It
+/// can also change the number of copies.
+///
+/// This only starts the moves. Kafka copies the records in the background, and this can take long. A move is ready when
+/// `Admin.running_moves` does not list it any more. The producers and consumers can work during a move. A new move for
+/// the same partition replaces the running one.
+///
+/// Each partition can be in `moves` only one time, else it fails with `InvalidInput` and starts nothing.
+///
+/// Returns one result for each partition, in the order of `moves`, for example with the code 3 if the partition does
+/// not exist, 39 if a broker does not exist or is there two times, 85 if there is no move to stop, and 31 if you may
+/// not do this. After the codes 7 (Kafka needed too much time) and -1, Kafka can have started or stopped the move.
+///
+/// If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have done the work, and this function
+/// does not try again. You can make the same call again.
+pub fn Admin.move_partitions(mut a: Admin, moves: [PartitionMove]) -> Vec<PartitionResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let partitions: Vec<(str, i32)> = []
+    for m in moves { partitions.push((m.topic.clone(), m.partition)) }
+    let topics = partitions_by_topic(partitions)?
+    if topics.is_empty() { return [] }
+    let w = std.bytes.Bytes.new()
+    write_i32(mut w, a.work_ms())
+    write_len(mut w, topics.len())
+    for t in topics {
+        write_bytes(mut w, moves[t[0]].topic)
+        write_len(mut w, t.len())
+        for i in t {
+            write_i32(mut w, moves[i].partition)
+            match moves[i].brokers {
+                .Some(brokers) => write_brokers(mut w, brokers),
+                .None => write_null(mut w),
+            }
+            write_no_tags(mut w)
+        }
+        write_no_tags(mut w)
+    }
+    write_no_tags(mut w)
+    decode_partition_results(partitions, true, a.ask_once(MOVE_PARTITIONS, 0, 0, w.view_of())?)?
+}
+
+/// Lists all moves that are not ready yet, in no fixed order. It fails with `Broker(31)` if you may not see them.
+pub fn Admin.running_moves(mut a: Admin) -> Vec<RunningMove>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let w = std.bytes.Bytes.new()
+    write_i32(mut w, a.work_ms())
+    write_null(mut w) // all topics
+    write_no_tags(mut w)
+    let until = a.until()
+    loop {
+        try {
+            let i = a.open_peer(until)?
+            return decode_running_moves(a.cluster.peers[i].conn.ask(LIST_MOVES, 0, 0, w.view_of())?)?
+        } catch { e => wait_after(e, until)? }
+    }
+}
+
+/// Elects a new leader for each of these partitions, for example `[("orders", 0), ("orders", 1)]`.
+///
+/// After a broker was down, other brokers are the leaders of its partitions. With `.Preferred`, it gets them back. By
+/// default, Kafka also does this itself after some minutes (`auto.leader.rebalance.enable`).
+///
+/// Each partition can be in `partitions` only one time, else it fails with `InvalidInput` and changes nothing.
+///
+/// Returns one result for each partition, in the order of `partitions`, for example with the code 84 if there is
+/// nothing to do, because the right broker is the leader (`.Preferred`) or there is a leader (`.Unclean`). Other
+/// examples are 80 if the preferred broker is down or does not have all records, 83 if no broker with a copy is there
+/// (`.Unclean`), 3 if the partition does not exist, and 31 if you may not do this. After the codes 7 (Kafka needed too
+/// much time) and -1, Kafka can have elected the leader.
+///
+/// If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have done the work, and this function
+/// does not try again. You can make the same call again.
+pub fn Admin.elect_leaders(mut a: Admin, partitions: [(str, i32)], election: LeaderElection = .Preferred)
+    -> Vec<PartitionResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let topics = partitions_by_topic(partitions)?
+    if topics.is_empty() { return [] }
+    let w = std.bytes.Bytes.new()
+    w.push_byte(match election { .Preferred => 0, .Unclean => 1 })
+    write_len(mut w, topics.len())
+    for t in topics {
+        write_bytes(mut w, partitions[t[0]].0)
+        write_len(mut w, t.len())
+        for i in t { write_i32(mut w, partitions[i].1) }
+        write_no_tags(mut w)
+    }
+    write_i32(mut w, a.work_ms())
+    write_no_tags(mut w)
+    decode_partition_results(partitions, false, a.ask_once(ELECT_LEADERS, 2, 2, w.view_of())?)?
+}
+
+/// The time for Kafka to do the work. The other half is for the connection and the answer.
+priv fn Admin.work_ms(a: Admin) -> i32 { std.num.max(a.cluster.config.timeout_ms / 2, 1).to_i32() }
+
+/// The indexes of the partitions of each topic. Kafka does not check if a partition is there two times.
+priv fn partitions_by_topic(partitions: [(str, i32)]) -> Vec<Vec<u64>> fails { Error } {
+    let topics: Vec<Vec<u64>> = []
+    for i in 0..partitions.len() {
+        match topics.find_index({ t => partitions[t[0]].0 == partitions[i].0 }) {
+            .Some(t) => {
+                for other in topics[t] { if partitions[other].1 == partitions[i].1 { fail .InvalidInput } }
+                topics[t].push(i)
+            }
+            .None => topics.push([i]),
+        }
+    }
+    topics
+}
+
+/// The answer to AlterPartitionReassignments, v0, or to ElectLeaders, v2, which has no text for its first error code.
+/// The results have the order of `partitions`.
+priv fn decode_partition_results(partitions: [(str, i32)], has_text: bool, frame: [u8]) -> Vec<PartitionResult>
+    fails { Error }
+{
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    // An error for the whole request.
+    let code = read_i16(mut r)?
+    let message = if has_text { read_nullable_string(frame, mut r)? ?? "" } else { "" }
+    let all: Vec<PartitionResult> = []
+    for _ in 0..read_len(mut r)? {
+        let topic = read_string(frame, mut r)?
+        for _ in 0..read_len(mut r)? {
+            let partition = read_i32(mut r)?
+            let error_code = read_i16(mut r)?
+            let text = read_nullable_string(frame, mut r)? ?? ""
+            skip_tags(mut r)?
+            all.push(PartitionResult { topic: topic.clone(), partition, error: admin_error(error_code, move text) })
+        }
+        skip_tags(mut r)?
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    // All partitions are different, so there is exactly one result for each.
+    if code == 0 && all.len() != partitions.len() { fail .Malformed }
+    let results: Vec<PartitionResult> = []
+    for (topic, partition) in partitions {
+        let error = admin_error(code, message.clone())
+        match all.find_index({ x => x.partition == partition && x.topic == topic }) {
+            .Some(i) => if all[i].error is .Some(e) { error = .Some(e.clone()) },
+            .None => if code == 0 { fail .Malformed },
+        }
+        results.push(PartitionResult { topic: topic.clone(), partition, error: move error })
+    }
+    results
+}
+
+/// The answer to ListPartitionReassignments, v0.
+priv fn decode_running_moves(frame: [u8]) -> Vec<RunningMove> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let code = read_i16(mut r)?
+    skip_nullable(mut r)? // message
+    if code != 0 { fail .Broker(code) }
+    let moves: Vec<RunningMove> = []
+    for _ in 0..read_len(mut r)? {
+        let topic = read_string(frame, mut r)?
+        for _ in 0..read_len(mut r)? {
+            let partition = read_i32(mut r)?
+            let brokers = read_brokers(mut r)?
+            let adding = read_brokers(mut r)?
+            let removing = read_brokers(mut r)?
+            skip_tags(mut r)?
+            moves.push(RunningMove { topic: topic.clone(), partition, brokers, adding, removing })
+        }
+        skip_tags(mut r)?
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    moves
+}
