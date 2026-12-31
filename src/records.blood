@@ -40,6 +40,8 @@ pub struct RecordSet {
     priv headers: Vec<HeaderPos>,
     /// The offset for the next fetch.
     pub next_offset: i64,
+    /// The size of the batches with these records in `set`, for `ConsumerStats`.
+    bytes: u64 = 0,
 }
 
 /// One record. `.None` is a Kafka null, which is different from an empty value.
@@ -89,7 +91,7 @@ fn RecordSet.decode_committed(set: [u8], requested: i64, max_bytes: u64, aborted
     let out = RecordSet { data: [], records: [], headers: [], next_offset: requested }
     let r = std.bytes.Reader.new(set)
     while r.remaining() >= BATCH_PREFIX {
-        let (data, records, headers) = (out.data.len(), out.records.len(), out.headers.len())
+        let (start, data, records, headers) = (r.pos(), out.data.len(), out.records.len(), out.headers.len())
         let complete = try {
             let base_offset = read_i64(mut r)?
             let length = read_i32(mut r)?
@@ -104,6 +106,8 @@ fn RecordSet.decode_committed(set: [u8], requested: i64, max_bytes: u64, aborted
             out.data.truncate(data)
             out.records.truncate(records)
             out.headers.truncate(headers)
+        } else {
+            out.bytes += r.pos() - start
         }
         if !complete { break }
     }

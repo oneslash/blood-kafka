@@ -39,6 +39,10 @@ pub linear struct Connection {
     priv login_until: u64 = std.u64.MAX,
     /// All requests end at this time, also if `timeout_ms` is longer.
     priv until: u64 = NO_LIMIT,
+    /// For `NetworkStats`.
+    priv requests: u64 = 0,
+    priv sent_bytes: u64 = 0,
+    priv received_bytes: u64 = 0,
 }
 
 /// A request that has no answer yet.
@@ -68,6 +72,7 @@ fn Connection.connect_until(host: str, port: u16, config: Config, until: u64) ->
 pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
     let Connection {
         fd, poll, client_id: _, timeout_ms: _, next_id: _, usable, apis: _, secure, login_until: _, until: _,
+        requests: _, sent_bytes: _, received_bytes: _,
     } = move c
     if move secure is .Some(s) {
         let bye = s.close()
@@ -441,6 +446,7 @@ priv fn Connection.send_request(mut c: Connection, move request: std.bytes.Bytes
     let id = c.next_id
     c.next_id = if id == std.i32.MAX { 0 } else { id + 1 }
     c.usable = false
+    c.requests += 1
     c.send(request, deadline)?
     Sent { id, deadline }
 }
@@ -486,6 +492,7 @@ fn Connection.send_raw(mut c: Connection, data: std.bytes.Bytes, deadline: u64)
         let n = try { std.sys.Net.send_from(c.fd, data, sent)? } catch { e => not_ready(e)? }
         if n == 0 { c.wait(.Writable, deadline)? }
         sent += n
+        c.sent_bytes += n
     }
 }
 
@@ -555,7 +562,10 @@ fn Connection.receive_some(mut c: Connection, mut buf: std.bytes.Bytes, max: u64
         } }
         match got {
             .Some(0) => fail .Closed,
-            .Some(_) => return,
+            .Some(n) => {
+                c.received_bytes += n
+                return
+            }
             .None => c.wait(.Readable, deadline)?,
         }
     }

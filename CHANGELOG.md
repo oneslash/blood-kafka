@@ -12,6 +12,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 - **Send in the background:** `SendQueue` takes single records from many tasks, and sends them together. `push` does not wait for Kafka, `send` returns the partition and the offset, and `flush` waits for all records before it. See "Send in the background" in the README.
 - **Transactions:** with `ProducerConfig.transactional_id`, consumers get all records between two calls of `Producer.commit`, or none of them. `Producer.abort` drops them. See "Send in a transaction" in the README.
 - **Exactly once:** `Producer.commit_with_offsets` saves the position of a consumer in the transaction with the results. See "Read, process and write exactly once" in the README.
+- **Monitoring:** `Producer.stats`, `SendQueue.stats` and `Consumer.stats` return counters for records, bytes, new tries, problems and connections. See "Monitoring" in the README.
 - `Consumer.seek_to_last_commit` goes back to the last commit, to read the same records again.
 - You can read the `topic`, `key` and `value` of a `ProducerRecord`.
 - **Start from a time:** `Start.Time` starts at the first record with this time or a later one. `Consumer.seek_all` moves all partitions to the start, to the end or to a time, also if the group has saved offsets.

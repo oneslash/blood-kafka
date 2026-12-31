@@ -21,6 +21,13 @@ priv fn many_tasks()
         running.join_ok()
     }
     assert errors.load(.SeqCst) == 0
+    let stats = q.stats()
+    assert stats.used_bytes == 0 && stats.producer.records == TASKS * PER_TASK && stats.producer.failed_records == 0
+    // Many records go together.
+    assert stats.producer.batches > 0 && stats.producer.batches < stats.producer.records
+    let n = stats.producer.network
+    assert n.connections > 0 && n.failed_connections == 0 && n.requests > 0
+    assert n.sent_bytes > stats.producer.bytes && n.received_bytes > 0
 
     let c = open("queue", "queue", .Earliest, kafka.FetchLimits {})?
     defer c.close()
@@ -44,6 +51,8 @@ priv fn many_tasks()
         }
     }
     for _ in 0..2 { assert c.poll()?.is_empty() }
+    let read = c.stats()
+    assert read.records == count && read.bytes > 0 && read.network.received_bytes > read.bytes
     for part in parts {
         let .Ok(part) = part else { fail kafka.Error.Closed }
         assert part.len() == PER_TASK / 10

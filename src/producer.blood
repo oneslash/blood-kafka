@@ -97,6 +97,8 @@ priv struct Batch {
     unknown: bool,
     /// The result is final.
     done: bool,
+    /// The next try is a new try.
+    tried: bool = false,
 }
 
 /// An open producer. Close it with `close`.
@@ -108,6 +110,8 @@ pub linear struct Producer {
     /// For the first batch of a partition. `.None` if we need a producer ID, and always with `.Leader`.
     priv first_sequence: Option<Sequence>,
     priv transaction: Transaction = Transaction {},
+    /// Without `network`.
+    priv stats: ProducerStats = ProducerStats {},
 }
 
 /// Connects to one of the hosts, in at most `connection.timeout_ms`. With a `transactional_id`, it also waits
@@ -157,7 +161,7 @@ pub fn Producer.close(move p: Producer)
         // In a `defer`, a cancelled task can still send this request.
         defer { p.leave_transaction(deadline_after(p.cluster.config.timeout_ms.to_u64())) ?? () }
     }
-    let Producer { cluster, acks: _, compression: _, topics: _, first_sequence: _, transaction: _ } = move p
+    let Producer { cluster, acks: _, compression: _, topics: _, first_sequence: _, transaction: _, stats: _ } = move p
     cluster.close()
 }
 
@@ -186,12 +190,22 @@ pub fn Producer.send(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResu
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    p.transaction.check()?
-    if records.is_empty() { return [] }
-    p.send_all(records) catch { e => {
+    try {
+        p.transaction.check()?
+        if records.is_empty() { return [] }
+        p.send_all(records)?
+    } catch { e => {
+        p.stats.failed_records += records.len()
         p.transaction.failed(e)
         fail e
     } }
+}
+
+/// What the producer did since `open`. It does not ask Kafka.
+pub fn Producer.stats(p: Producer) -> ProducerStats {
+    let all = p.stats.clone()
+    all.network = p.cluster.network_stats()
+    all
 }
 
 priv fn Producer.send_all(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResult>
@@ -227,8 +241,14 @@ priv fn Producer.send_all(mut p: Producer, records: [ProducerRecord]) -> Vec<Sen
 
 /// Call this when the result of the batch is final.
 fn Producer.end_batch(mut p: Producer, b: Batch) {
+    if b.result is .Ok(_) {
+        p.stats.records += b.records.len()
+        p.stats.batches += 1
+        p.stats.bytes += b.data.len()
+    }
     // The leader can be wrong, also if we did not try again.
     if b.result is .Err(e) {
+        p.stats.failed_records += b.records.len()
         p.forget(b.topic.name)
         p.transaction.failed(e)
     }
@@ -504,7 +524,12 @@ fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let ids: Vec<i32> = []
-    for b in batches { if !b.done && !ids.contains(b.leader) { ids.push(b.leader) } }
+    for b in mut batches {
+        if b.done { continue }
+        if b.tried { p.stats.retries += 1 }
+        b.tried = true
+        if !ids.contains(b.leader) { ids.push(b.leader) }
+    }
     // A request on a connection that is closed has no clear result.
     p.cluster.check_peers()
     let (peers, failed) = p.cluster.leaders(ids, until)

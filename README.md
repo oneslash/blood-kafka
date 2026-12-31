@@ -17,6 +17,7 @@ without C libraries. It has a producer and a consumer.
   transaction.
 - **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. Kafka can share the
   partitions between the consumers of a group (Kafka 4.0 or newer), or you choose them.
+- **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
 - **Kafka versions**: CI tests it with Kafka 3.8.1, 4.0.0 and 4.4.0.
@@ -334,6 +335,24 @@ pub fn main()
   the transaction ends. A new producer with the same `transactional_id` ends it at once. If there is none,
   Kafka does it after `transaction_timeout_ms`. If this takes longer than `connection.timeout_ms`, `open` or
   `poll` fails with `Broker(88)`, and you can call it again.
+
+## Monitoring
+
+`producer.stats()`, `queue.stats()` and `consumer.stats()` return counters. They start at 0 with `open` and only
+grow, except `used_bytes`, so you can give them to your monitoring from time to time. They do not ask Kafka.
+
+```blood
+let s = producer.stats()
+std.sys.Stdio.eprintln("${s.records} stored, ${s.failed_records} failed, ${s.retries} new tries")
+std.sys.Stdio.eprintln("${s.records / std.num.max(s.batches, 1)} records in each batch")
+```
+
+- For the producer, look at `failed_records` and `retries`. If `records` is not much more than `batches`, give more
+  records to each `send`, or use a `SendQueue`.
+- Any task can call `queue.stats()`. If `used_bytes` is often near `max_bytes`, Kafka is slower than your tasks.
+- For the consumer, look at `problems`, and at `lag()` of each partition in `consumer.partitions()`.
+- `network` has the connections, the requests and the bytes. Many new `connections` mean that brokers or the
+  network have problems. Kafka also closes connections that nobody uses for some time, by default 10 minutes.
 
 ## TLS and login
 

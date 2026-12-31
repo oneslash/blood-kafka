@@ -185,6 +185,8 @@ pub linear struct Consumer {
     priv retry: bool,
     /// When to get new metadata.
     priv valid_until: u64,
+    /// Without `network`.
+    priv stats: ConsumerStats = ConsumerStats {},
 }
 
 /// Connects, and finds the first offset of each partition. It takes at most `connection.timeout_ms`.
@@ -272,7 +274,7 @@ fn Consumer.close_until(move c: Consumer, until: u64)
         save_all_at: _, max_records_bytes: _, isolation: _, share: _, member: _, first_partitions: _, group_fails_at: _,
         group_try_at: _, removed: _, lost_progress: _,
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
-        retry: _, valid_until: _,
+        retry: _, valid_until: _, stats: _,
     } = move c
     cluster.close()
 }
@@ -441,6 +443,7 @@ fn Consumer.commit_in_transaction(mut c: Consumer, id: str, current: Sequence, o
 
 /// The transaction with these offsets is in Kafka.
 fn Consumer.use_committed(mut c: Consumer, offsets: [PartitionOffset]) {
+    if !offsets.is_empty() { c.stats.commits += 1 }
     for o in offsets {
         let .Some(i) = c.positions.find_index { p => p.partition == o.partition && p.topic == o.topic } else { continue }
         c.positions[i].saved = o.offset
@@ -557,6 +560,13 @@ pub fn Consumer.partitions(c: Consumer) -> Vec<ConsumerPartition> {
     all
 }
 
+/// What the consumer did since `open`. It does not ask Kafka. See `partitions` for how far it is behind.
+pub fn Consumer.stats(c: Consumer) -> ConsumerStats {
+    let all = c.stats.clone()
+    all.network = c.cluster.network_stats()
+    all
+}
+
 priv fn known(offset: i64) -> Option<i64> { if offset < 0 { .None } else { .Some(offset) } }
 
 /// The part of `open` that needs the network.
@@ -647,6 +657,7 @@ priv fn position_of(positions: [Position], topic: str, partition: i32) -> Option
 /// Keeps a problem for `poll`. `position` is an index in `positions`, or `.None` if the problem is
 /// not in one partition.
 fn Consumer.report(mut c: Consumer, error: Error, position: Option<u64>) {
+    c.stats.problems += 1
     if can_retry(error) { c.retry = true }
     // There is only one place.
     if c.problem is .Some(old) && importance(error) <= importance(old.error) { return }
@@ -940,6 +951,8 @@ priv fn Consumer.use_response(mut c: Consumer, f: FetchResponse, mut records: Ve
             c.positions[i].offset = rs.next_offset
             if rs.len() > 0 {
                 c.positions[i].used = true
+                c.stats.records += rs.len()
+                c.stats.bytes += rs.bytes
                 let topic = c.positions[i].topic.name.clone()
                 records.push(PartitionRecords { topic, partition: p.partition, records: move rs })
             }
@@ -994,6 +1007,7 @@ priv fn Consumer.commit_once(mut c: Consumer, group: str, until: u64)
         }
     }
     if error is .Some(e) { fail e }
+    c.stats.commits += 1
 }
 
 /// The offsets that `commit` must save.
@@ -1023,6 +1037,7 @@ priv fn Consumer.prepare_next_try(mut c: Consumer, e: Error, until: u64)
     needs { std.sys.Clock }
     fails { Error }
 {
+    c.stats.problems += 1
     if c.lost_place(e) {
         c.removed = .Some(e)
         fail e
@@ -1079,6 +1094,7 @@ priv fn Consumer.update_group(mut c: Consumer, until: u64) -> Option<Error>
         c.group_fails_at = NO_LIMIT
         return .None
     }
+    c.stats.problems += 1
     c.forget_group_state(e)
     c.group_try_at = deadline_after(TRY_AGAIN_MS)
     if c.group_fails_at == NO_LIMIT { c.group_fails_at = deadline_after(c.cluster.config.timeout_ms.to_u64()) }
@@ -1098,6 +1114,7 @@ priv fn Consumer.follow_group(mut c: Consumer, until: u64)
         if done is .Err(e) {
             // Then it joins again.
             if !c.lost_place(e) { fail e }
+            c.stats.problems += 1
         } else if std.sys.Clock.now() < c.member.heartbeat_at {
             return
         }
