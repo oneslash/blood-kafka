@@ -147,28 +147,37 @@ priv fn kafka_slows_down(mut a: kafka.Admin)
     check_results(a.delete_topics(["quotas"])?, [(0, "quotas")])
 }
 
-/// Over the limit for new partitions, Kafka does not let the client wait: it does not create the topic.
+/// Over the limit for new partitions, Kafka does not create the topic, and the client must wait.
 priv fn kafka_refuses_topics(mut a: kafka.Admin)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error }
 {
-    // One new partition in 10 seconds.
-    let slow = kafka.QuotaChange { target: .Client(.Name("slow")), set: [("controller_mutation_rate", 0.1)] }
+    // One new partition for each second, and 11 at once. After 16, Kafka refuses more for 5 seconds.
+    let slow = kafka.QuotaChange { target: .Client(.Name("slow")), set: [("controller_mutation_rate", 1.0)] }
     quotas_work(a.change_quotas([slow.clone()])?, [slow.clone()])
+    let _ = quotas_after(mut a, kafka.QuotaFilter {}, [slow.clone()])?
     let created: Vec<str> = []
     let refused = false
     {
         let b = kafka.Admin.open(kafka.AdminConfig {
             hosts: ["localhost:19092"],
-            connection: kafka.Config { client_id: "slow" },
+            connection: kafka.Config { client_id: "slow", timeout_ms: 60_000 },
         })?
         defer b.close()
+        // Both connections are open before the time is measured.
+        for id in [1i32, 2] { let _ = b.broker_settings(.Some(id))? }
         // The first topics can be before the controller uses the limit.
-        for n in 0..50 {
+        for n in 0..20 {
             let name = "quotas-${n}"
-            let result = b.create_topics([kafka.NewTopic { name: name.clone(), brokers: [[1], [1], [1], [1], [1]] }])?
+            let brokers: Vec<Vec<i32>> = []
+            for _ in 0..16 { brokers.push([1]) }
+            let result = b.create_topics([kafka.NewTopic { name: name.clone(), brokers }])?
             if result[0].error is .Some(e) {
                 assert e.code == QUOTA_EXCEEDED
+                // Only the connection of the refused request waits, and it can be to each of the two brokers.
+                let start = std.sys.Clock.now()
+                for id in [1i32, 2] { let _ = b.broker_settings(.Some(id))? }
+                assert std.sys.Clock.now() - start > 1_000_000_000
                 assert a.metadata([name])?.topics[0].error_code == UNKNOWN_TOPIC
                 refused = true
                 break

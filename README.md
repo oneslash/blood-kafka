@@ -512,10 +512,11 @@ for q in admin.quotas(kafka.QuotaFilter { user: .Some(.Name("billing")) })? {
   for the whole cluster.
 - Each target has its own result. If one of its changes is wrong, Kafka makes none of them, for example with the code 42
   for a wrong name or value. With `.OnlyCheck` after the changes, Kafka changes nothing and only says if it would work.
-- With the first three of these limits, a client over its limit gets no error: Kafka lets it wait before the next
-  request. If this takes longer than `connection.timeout_ms`, calls fail with `TimedOut`, so do not set very small limits.
-- Over the `controller_mutation_rate`, Kafka does not create or delete the topic or the partitions, and the result has
-  the code 89. Try it again later. Over the `connection_creation_rate`, Kafka closes the new connection after some time.
+- A client over its limit gets no error: Kafka lets it wait before the next request. If this takes longer than
+  `connection.timeout_ms`, calls fail with `TimedOut`, so do not set very small limits.
+- Two limits are different. Over the `controller_mutation_rate`, the client waits too, but Kafka also does not create or
+  delete the topic or the partitions, and the result has the code 89. Try it again later. Over the
+  `connection_creation_rate`, Kafka closes the new connection after some time.
 - If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
   it. You can make the same call again.
 

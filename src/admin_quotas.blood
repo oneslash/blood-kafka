@@ -48,7 +48,7 @@ pub struct Quota {
     /// - `producer_byte_rate` and `consumer_byte_rate`: bytes for each second. A client over its limit waits.
     /// - `request_percentage`: the time of the threads of a broker. 100 is one thread. A client over its limit waits.
     /// - `controller_mutation_rate`: partitions for each second that are created or deleted. Over the limit, Kafka
-    ///   refuses the change with the code 89.
+    ///   refuses the change with the code 89, and the client waits too.
     /// - `connection_creation_rate`: new connections for each second. Kafka closes those over the limit.
     pub limits: Vec<(str, f64)>,
 }
