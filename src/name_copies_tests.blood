@@ -123,6 +123,26 @@ test "the copies of a topic name for its changes and its producers have a limit"
     }
 }
 
+test "the copies of topic names in two directories have one limit" {
+    for (count, is_right) in [(MOST_COPIES / 2, true), (MOST_COPIES / 2 + 1, false)] {
+        let w = many_copies(b"\x00\x00")
+        write_len(mut w, 2)
+        for path in ["/a", "/b"] {
+            write_i16(mut w, 0)
+            write_bytes(mut w, path)
+            write_len(mut w, 1)
+            write_bytes(mut w, std.text.repeat("t", MAX_STRING))
+            write_len(mut w, count)
+            for _ in 0..count { write_stored(mut w, 0, 1, 0, false) }
+            write_no_tags(mut w)
+            write_disk(mut w, 4, 1, 1, false)
+        }
+        write_no_tags(mut w)
+        let result = dirs_in(4, w.view_of())
+        assert if is_right { result is .Ok(_) } else { result == .Err(.Malformed) }
+    }
+}
+
 test "a string can have at most 32767 bytes" {
     for (length, is_right) in [(MAX_STRING, true), (MAX_STRING + 1, false)] {
         let w = std.bytes.Bytes.new()
