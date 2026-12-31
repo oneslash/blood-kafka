@@ -1,0 +1,114 @@
+/// Our admin client creates, changes and deletes topics.
+namespace broker_tests
+
+priv const INVALID_TOPIC: i16 = 17
+priv const TOPIC_EXISTS: i16 = 36
+priv const INVALID_PARTITIONS: i16 = 37
+priv const INVALID_REPLICATION_FACTOR: i16 = 38
+priv const INVALID_ASSIGNMENT: i16 = 39
+priv const INVALID_CONFIG: i16 = 40
+
+priv fn test_admin()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    // Broker 2 is not the controller.
+    let a = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:19093"] })?
+    defer a.close()
+
+    let topics = [
+        kafka.NewTopic {
+            name: "admin-a",
+            partitions: .Some(3),
+            replicas: .Some(2),
+            settings: [("retention.ms", "86400000"), ("cleanup.policy", "compact")],
+        },
+        kafka.NewTopic { name: "admin b" },
+        kafka.NewTopic { name: "admin-c", brokers: [[2], [1, 2]] },
+        kafka.NewTopic { name: "admin-d" },
+        kafka.NewTopic { name: "admin-e", replicas: .Some(3) },
+        kafka.NewTopic { name: "admin-f", settings: [("retention.ms", "soon")] },
+        kafka.NewTopic { name: "admin-g", brokers: [[7]] },
+    ]
+    // Partition 0 and partition 1 of a topic must have the same number of brokers.
+    let want = [
+        (0i16, "admin-a"), (INVALID_TOPIC, "admin b"), (INVALID_ASSIGNMENT, "admin-c"), (0, "admin-d"),
+        (INVALID_REPLICATION_FACTOR, "admin-e"), (INVALID_CONFIG, "admin-f"), (INVALID_ASSIGNMENT, "admin-g"),
+    ]
+    check_results(a.create_topics(topics, .OnlyCheck)?, want)
+    // Nothing exists after a check.
+    for name in ["admin-a", "admin-d"] { assert a.metadata([name.clone()])?.topics[0].error_code == UNKNOWN_TOPIC }
+    check_results(a.create_topics(topics)?, want)
+    check_results(a.create_topics([kafka.NewTopic { name: "admin-a" }])?, [(TOPIC_EXISTS, "admin-a")])
+    check_results(a.create_topics([kafka.NewTopic { name: "admin-c", brokers: [[2], [1]] }])?, [(0, "admin-c")])
+    assert leaders_after(mut a, "admin-a", 3)?.len() == 3
+    // The default of the brokers.
+    assert leaders_after(mut a, "admin-d", 1)?.len() == 1
+    assert leaders_after(mut a, "admin-c", 2)? == [2, 1]
+    let settings = in_container("${TOOLS}/kafka-topics.sh ${SERVER} --describe --topic admin-a")?
+    assert settings.contains("retention.ms=86400000") && settings.contains("cleanup.policy=compact")
+    assert settings.contains("ReplicationFactor: 2")
+
+    let more = [
+        kafka.MorePartitions { topic: "admin-c", total: 4, brokers: [[1], [2]] },
+        kafka.MorePartitions { topic: "admin-a", total: 3 },
+        kafka.MorePartitions { topic: "admin-d", total: 2 },
+        kafka.MorePartitions { topic: "admin-x", total: 2 },
+    ]
+    let want = [(0i16, "admin-c"), (INVALID_PARTITIONS, "admin-a"), (0, "admin-d"), (UNKNOWN_TOPIC, "admin-x")]
+    check_results(a.add_partitions(more, .OnlyCheck)?, want)
+    check_results(a.add_partitions(more)?, want)
+    assert leaders_after(mut a, "admin-c", 4)? == [2, 1, 1, 2]
+    assert leaders_after(mut a, "admin-d", 2)?.len() == 2
+
+    let old = a.metadata(["admin-c"])?.topics[0].topic.clone()
+    check_results(
+        a.delete_topics(["admin-x", "admin-c", "admin-a", "admin-d"])?,
+        [(UNKNOWN_TOPIC, "admin-x"), (0, "admin-c"), (0, "admin-a"), (0, "admin-d")],
+    )
+    // The same name is a new topic.
+    check_results(a.create_topics([kafka.NewTopic { name: "admin-c" }])?, [(0, "admin-c")])
+    let _ = leaders_after(mut a, "admin-c", 1)?
+    let now = a.metadata([])?
+    let .Some(i) = now.topics.find_index { t => t.topic.name == "admin-c" } else { fail .NoOffset }
+    assert now.topics[i].topic.id != old.id
+    assert now.topics.find_index({ t => t.topic.name == "admin-a" }) is .None
+    check_results(a.delete_topics(["admin-c"])?, [(0, "admin-c")])
+}
+
+/// Kafka explains each error, but not always an unknown topic.
+priv fn check_results(results: Vec<kafka.TopicResult>, want: [(i16, str)]) needs { std.sys.Stdio } {
+    let same = results.len() == want.len()
+    for i in 0..std.num.min(results.len(), want.len()) {
+        let (code, topic) = want[i]
+        let right = match results[i].error {
+            .Some(e) => e.code == code && (code == UNKNOWN_TOPIC || !e.message.is_empty()),
+            .None => code == 0,
+        }
+        same = same && right && results[i].topic == topic
+    }
+    if !same { for r in results { std.sys.Stdio.eprintln("${r}") } }
+    assert same
+}
+
+/// Waits until a broker knows this number of partitions, all with a leader. Returns the leaders.
+priv fn leaders_after(mut a: kafka.Admin, topic: str, count: u64) -> Vec<i32>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for _ in 0..100 {
+        let m = a.metadata([topic.clone()])?
+        let t = m.topics[0]
+        if t.error_code == 0 && t.partitions.len() == count
+            && t.partitions.find_index({ p => p.leader < 0 }) is .None
+        {
+            let leaders: Vec<i32> = []
+            for id in 0..count.to_i32() {
+                for p in t.partitions { if p.partition == id { leaders.push(p.leader) } }
+            }
+            return leaders
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}

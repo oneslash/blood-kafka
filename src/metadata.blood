@@ -29,6 +29,8 @@ pub struct Metadata {
     /// Always 0 in v12.
     pub error_code: i16,
     pub brokers: Vec<Broker>,
+    /// The `node_id` of the broker that changes topics, or -1.
+    controller: i32,
     pub topics: Vec<TopicMetadata>,
 }
 
@@ -50,7 +52,7 @@ pub fn Metadata.decode(version: i16, frame: [u8]) -> Metadata fails { Error } {
         brokers.push(Broker { node_id, host: move host, port })
     }
     skip_nullable(mut r)? // cluster ID
-    let _controller_id = read_i32(mut r)?
+    let controller = read_i32(mut r)?
 
     let topics: Vec<TopicMetadata> = []
     for _ in 0..read_len(mut r)? {
@@ -59,7 +61,7 @@ pub fn Metadata.decode(version: i16, frame: [u8]) -> Metadata fails { Error } {
     let error_code: i16 = if version >= 13 { read_i16(mut r)? } else { 0 }
     skip_tags(mut r)?
     if !r.is_empty() { fail .Malformed }
-    Metadata { correlation_id, error_code, brokers: move brokers, topics: move topics }
+    Metadata { correlation_id, error_code, brokers: move brokers, controller, topics: move topics }
 }
 
 priv fn read_topic_metadata(frame: [u8], mut r: std.bytes.Reader) -> TopicMetadata fails { Error } {
@@ -85,9 +87,9 @@ priv fn read_topic_metadata(frame: [u8], mut r: std.bytes.Reader) -> TopicMetada
     TopicMetadata { topic: Topic { name: move name, id }, error_code, partitions: move partitions }
 }
 
-/// Request body, v12 and v13. No names means all topics.
-priv fn write_metadata(mut w: std.bytes.Bytes, names: [str]) {
-    if names.len() == 0 {
+/// Request body, v12 and v13. No names means all topics, or no topics with `only_brokers`.
+priv fn write_metadata(mut w: std.bytes.Bytes, names: [str], only_brokers: bool = false) {
+    if names.len() == 0 && !only_brokers {
         write_null(mut w)
     } else {
         write_len(mut w, names.len())

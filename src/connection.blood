@@ -12,7 +12,7 @@ const NO_LIMIT: u64 = std.u64.MAX
 
 pub struct Config {
     pub client_id: str = "blood-kafka",
-    /// For a `Producer` and a `Consumer`, the time limit of one call. For a `Connection`, the time limit
+    /// For a `Producer`, a `Consumer` and an `Admin`, the time limit of one call. For a `Connection`, the time limit
     /// to open the TCP connection, for the TLS handshake, and for each request. The DNS lookup has no
     /// time limit.
     pub timeout_ms: u32 = 30_000,
@@ -90,9 +90,17 @@ pub fn Connection.metadata(mut c: Connection, names: [str]) -> Metadata
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
+    c.metadata_with(names, false)?
+}
+
+/// The same, but with `only_brokers`, no names means no topics.
+fn Connection.metadata_with(mut c: Connection, names: [str], only_brokers: bool) -> Metadata
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
     let version = common_version(c.apis, METADATA, 12, 13)?
     let w = c.request(METADATA, version)
-    write_metadata(mut w, names)
+    write_metadata(mut w, names, only_brokers)
     let m = Metadata.decode(version, c.round_trip(move w, 0)?)?
     if m.error_code != 0 { fail .Broker(m.error_code) }
     m
@@ -332,6 +340,27 @@ fn Connection.offset_commit(
     let w = c.request(OFFSET_COMMIT, version)
     write_offset_commit(mut w, version, group, member, partitions)
     decode_offset_commit(version, c.round_trip(move w, 0)?)?
+}
+
+/// Creates or deletes topics, or adds partitions. `topics` is the first part of the body. This broker must be the
+/// controller.
+fn Connection.change_topics(mut c: Connection, api_key: i16, topics: [u8], mode: Option<AdminMode>) -> Vec<TopicResult>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version: i16 = match api_key { CREATE_TOPICS => 7, DELETE_TOPICS => 6, _ => 3 }
+    let _ = common_version(c.apis, api_key, version, version)?
+    let w = c.request(api_key, version)
+    w.push_bytes(topics)
+    // How long Kafka can work. This leaves time for the answer.
+    let now = std.sys.Clock.now()
+    let work_ms = ((std.num.max(c.deadline(0), now) - now) / 2_000_000).to_u32()
+    // Better no request than one without a known result.
+    if work_ms == 0 { fail .TimedOut }
+    w.push_u32_be(work_ms)
+    if mode is .Some(m) { w.push_byte(if m == .OnlyCheck { 1 } else { 0 }) }
+    write_no_tags(mut w)
+    decode_topic_results(api_key, c.round_trip(move w, 0)?)?
 }
 
 /// Takes a connected socket and closes it if this fails.

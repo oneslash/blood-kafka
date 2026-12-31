@@ -86,8 +86,44 @@ fn end_of_try(until: u64) -> u64 needs { std.sys.Clock } {
     if deadline_after(2 * TRY_AGAIN_MS) >= until { until } else { share(until, 2) }
 }
 
-/// Gets the metadata of these topics from any broker, and updates the brokers.
-fn Cluster.metadata(mut c: Cluster, names: [str], until: u64) -> Metadata
+/// The error to report after two brokers failed. An error code, for example for a wrong password, says more than
+/// a broker that does not answer, and a new try does not help.
+priv fn clearer(first: Error, second: Error) -> Error {
+    if first is .Broker(_) && !(second is .Broker(_)) { first } else { second }
+}
+
+/// Connects to any broker.
+fn Cluster.connect(mut c: Cluster, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let last: Error = .InvalidInput // no hosts
+    let all = c.addresses()
+    for n in 0..all.len() {
+        try {
+            let _ = c.peer(all[n], share(until, all.len() - n))?
+            return
+        } catch { e => last = clearer(last, e) }
+    }
+    fail last
+}
+
+/// The index of a connection to the broker that changes topics. With KRaft, this is any broker, and it asks the
+/// controller itself.
+fn Cluster.controller(mut c: Cluster, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    c.check_peers()
+    let id = c.metadata([], until, true)?.controller
+    // This can take long. An error after the request would not say if Kafka made the change.
+    c.check_peers()
+    c.leader(id, until)?
+}
+
+/// Gets the metadata of these topics from any broker, and updates the brokers. No names means all topics, or no
+/// topics with `only_brokers`.
+fn Cluster.metadata(mut c: Cluster, names: [str], until: u64, only_brokers: bool = false) -> Metadata
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
@@ -96,12 +132,12 @@ fn Cluster.metadata(mut c: Cluster, names: [str], until: u64) -> Metadata
     for n in 0..all.len() {
         try {
             let i = c.peer(all[n], share(until, all.len() - n))?
-            let m = c.peers[i].conn.metadata(names)?
+            let m = c.peers[i].conn.metadata_with(names, only_brokers)?
             let nodes: Vec<Node> = []
             for b in m.brokers { nodes.push(Node { id: b.node_id, address: address(b.host.clone(), b.port)? }) }
             c.nodes = move nodes
             return m
-        } catch { e => last = e }
+        } catch { e => last = clearer(last, e) }
     }
     fail last
 }
