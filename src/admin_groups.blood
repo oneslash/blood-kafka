@@ -63,8 +63,8 @@ pub struct GroupResult {
     pub group: str,
     /// `.None` if it worked. For example `Broker(68)` if the group has members, or `Broker(69)` if it does not exist.
     ///
-    /// After `Broker(7)`, `Broker(15)` or `Broker(16)`, and after an error that is not `Broker`, for example `TimedOut`
-    /// or `Closed`, Kafka can have deleted the group.
+    /// After `Broker(-1)`, `Broker(7)`, `Broker(15)` or `Broker(16)`, and after an error that is not `Broker`, for
+    /// example `TimedOut` or `Closed`, Kafka can have deleted the group.
     pub error: Option<Error>,
 }
 
@@ -132,7 +132,9 @@ pub fn Admin.describe_groups(mut a: Admin, names: [str]) -> Vec<GroupDescription
 /// But if another program created the group again, this deletes the new one.
 ///
 /// If the group moves to another broker during the call, there is a new try, although in rare cases the first broker
-/// already deleted the group. Then the result is `Broker(69)`, or a group that was created again is deleted too.
+/// already deleted the group. Then the result is `Broker(69)`, or a group that was created again is deleted too. If the
+/// new try is refused, for example because the group has members now, the result is `Broker(16)`. Call it again to see
+/// why.
 pub fn Admin.delete_groups(mut a: Admin, names: [str]) -> Vec<GroupResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
@@ -161,7 +163,7 @@ priv fn Admin.try_delete_groups(mut a: Admin, names: [str], until: u64, mut done
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let end = end_of_try(until)
-    // Kafka did nothing for these groups.
+    // The groups that can get a new try, and those that Kafka refused.
     let problems: Vec<(str, Error)> = []
     let addresses: Vec<Address> = []
     let groups: Vec<Vec<str>> = []
@@ -209,10 +211,17 @@ priv fn Admin.try_delete_groups(mut a: Admin, names: [str], until: u64, mut done
 
     let next: Vec<str> = []
     for (name, e) in problems {
-        for r in mut done { if r.group == name { r.error = error_after(r.error, e) } }
+        for r in mut done { if r.group == name { r.error = delete_error_after(r.error, e) } }
         if is_moving(e) || !(e is .Broker(_)) && can_help(e) { next.push(name.clone()) }
     }
     next
+}
+
+/// Like `error_after`. But after 16, Kafka can have deleted the group. Another code would hide this, but not 7, which
+/// means the same, and 69: the group is gone.
+priv fn delete_error_after(earlier: Option<Error>, e: Error) -> Option<Error> {
+    let says_more = e is .Broker(REQUEST_TIMED_OUT | GROUP_ID_NOT_FOUND)
+    if earlier == .Some(.Broker(NOT_COORDINATOR)) && !says_more { earlier } else { error_after(earlier, e) }
 }
 
 priv fn set_error(mut all: Vec<GroupResult>, group: str, error: Option<Error>) {

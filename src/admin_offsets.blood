@@ -19,7 +19,7 @@ pub struct GroupOffsetResult {
     /// `.None` if it worked. For example `Broker(25)` if the group has members, or `Broker(3)` if the partition does
     /// not exist. For a delete, `Broker(86)` if a member of the group reads the topic.
     ///
-    /// After `Broker(7)`, `Broker(15)` or `Broker(16)`, Kafka can have made the change.
+    /// After `Broker(-1)`, `Broker(7)`, `Broker(15)` or `Broker(16)`, Kafka can have made the change.
     pub error: Option<Error>,
 }
 
@@ -63,7 +63,8 @@ priv fn Admin.group_offsets_until(mut a: Admin, group: str, until: u64) -> Vec<G
 /// it again if the group has no consumers since then. If not, you could replace a newer offset.
 ///
 /// If the group moves to another broker during the call, there is a new try, although in rare cases the first broker
-/// already saved the offsets.
+/// already saved the offsets. If the new try is refused, for example because the group has members now, the result is
+/// `Broker(16)`.
 pub fn Admin.set_group_offsets(mut a: Admin, group: str, offsets: [GroupOffset]) -> Vec<GroupOffsetResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -101,7 +102,8 @@ pub fn Admin.set_group_offsets(mut a: Admin, group: str, offsets: [GroupOffset])
 /// then.
 ///
 /// If the group moves to another broker during the call, there is a new try, although in rare cases the first broker
-/// already deleted the offsets. Then the result can be `Broker(69)`, or the new try deletes offsets that are newer.
+/// already deleted the offsets. Then the result can be `Broker(69)`, or the new try deletes offsets that are newer. If
+/// the new try is refused, for example because a member reads the topic now, the result is `Broker(16)`.
 pub fn Admin.delete_group_offsets(mut a: Admin, group: str, topics: [str]) -> Vec<GroupOffsetResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -144,27 +146,42 @@ priv fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset]
                     .Delete => a.cluster.peers[i].conn.offset_delete(group, wanted)?,
                 }
                 let results = offset_results(wanted, answers)?
-                // Kafka did nothing this time, but it can have made the change in an earlier try.
-                for n in 0..answered.len() {
-                    if results[n].error == .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS)) {
-                        results[n].error = answered[n].error
-                    }
-                }
                 // Not after 7 and 15: Kafka uses them if it needed too much time, and it can still make the change.
                 let moving = results.find_index({ r =>
                     r.error is .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS | NOT_COORDINATOR))
                 }) is .Some(_)
+                for n in 0..answered.len() {
+                    results[n].error = error_of_change(answered[n].error, results[n].error, change)
+                }
                 if !moving || !can_wait(until) { return results }
                 answered = move results
                 sleep_until(deadline_after(TRY_AGAIN_MS))
             }
             .Err(e) => wait_after(mut last, e, until) catch { e => {
-                // Kafka can have made the change, and only the answer to the last request says it.
-                if answered.is_empty() { fail e }
+                // The answer to the last request says more, if Kafka can have made the change or if the time ended.
+                let is_open = answered.find_index({ r => can_be_done(r.error) }) is .Some(_)
+                if answered.is_empty() || !can_help(e) && !is_open { fail e }
                 return answered
             } }
         }
     }
+}
+
+/// The result after one more answer. If Kafka can have made the change before, a code that only refuses the new try
+/// would hide this. But 7 and 15 mean the same, and after a delete, 69 means that the group and its offsets are gone.
+priv fn error_of_change(earlier: Option<Error>, now: Option<Error>, change: OffsetChange) -> Option<Error> {
+    let says_more = match now {
+        .None | .Some(.Broker(REQUEST_TIMED_OUT | COORDINATOR_NOT_AVAILABLE)) => true,
+        .Some(.Broker(GROUP_ID_NOT_FOUND)) => change is .Delete,
+        _ => false,
+    }
+    if can_be_done(earlier) && !says_more { earlier } else { now }
+}
+
+/// Also with these codes, Kafka can have made the change.
+priv fn can_be_done(error: Option<Error>) -> bool {
+    error is .None
+        | .Some(.Broker(UNKNOWN_SERVER_ERROR | REQUEST_TIMED_OUT | COORDINATOR_NOT_AVAILABLE | NOT_COORDINATOR))
 }
 
 /// Where a new consumer would start in all partitions of these topics, sorted by topic and partition. You can use the
