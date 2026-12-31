@@ -470,15 +470,17 @@ if admin.change_broker_settings(change)? is .Some(e) { std.sys.Stdio.eprintln("$
   are down, with `is_fenced`.
 - `broker_settings(.Some(1))` returns all settings of the broker with this `node_id`, and where each value comes from.
   Kafka never shows secret values. `broker_settings(.None)` returns only the values that are for all brokers.
-- `change_broker_settings` changes settings of one broker, or of all brokers with `broker: .None`. The brokers use them
-  at once, and also after a restart. A value for one broker wins over a value for all. The settings in `reset` lose
-  their value from an earlier call.
+- `change_broker_settings` changes settings of one broker, or of all brokers with `broker: .None`. This needs no
+  restart, and the settings stay after a restart. It can take a moment until all brokers use them. A value for one
+  broker wins over a value for all. The settings in `reset` lose their value from an earlier call.
 - With `.OnlyCheck` after the change, Kafka changes nothing and only says if it would work.
 - The result is an error if Kafka refuses the change, for example with 42 for a wrong value or for a setting that only
   the configuration file can change. A mistake in a name is **not** an error: Kafka takes names that it does not know.
+- For all brokers, only one of them checks the values. If another one cannot use a value, it only writes this to its log.
 - `Broker(31)` means that you may not see the settings. `change_broker_settings` has the 31 in its result. `Broker(5)`
   means that the broker is not there, and each call waits for it until the end of `connection.timeout_ms`.
-- If a change fails with an error like `TimedOut` or `Closed`, Kafka can have made it. The same call again is safe.
+- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
+  it. You can make the same call again.
 
 ## Access rules
 

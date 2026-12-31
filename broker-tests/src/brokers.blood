@@ -31,11 +31,21 @@ priv fn test_brokers(mut a: kafka.Admin)
     let changes = [for_two, for_all]
     for c in changes { assert a.change_broker_settings(c, .OnlyCheck)? is .None }
     let before = broker_setting(size, "1048588", .Default, true)
-    for id in [1i32, 2] { assert setting_in(a.broker_settings(.Some(id))?, size) == .Some(before.clone()) }
+    // After a newer change, the brokers would also know the checked ones.
+    let other = "log.cleaner.backoff.ms"
+    let newer = kafka.BrokerChange { broker: .None, set: [(other.clone(), "14000")] }
+    assert a.change_broker_settings(newer)? is .None
+    for id in [1i32, 2] {
+        setting_after(mut a, .Some(id), other, .Some(broker_setting(other, "14000", .AllBrokers, true)))?
+        assert setting_in(a.broker_settings(.Some(id))?, size) == .Some(before.clone())
+    }
     for c in changes { assert a.change_broker_settings(c)? is .None }
     setting_after(mut a, .Some(1), size, .Some(broker_setting(size, "2000000", .AllBrokers, true)))?
     setting_after(mut a, .Some(2), size, .Some(broker_setting(size, "3000000", .Broker, true)))?
     setting_after(mut a, .None, size, .Some(broker_setting(size, "2000000", .AllBrokers, true)))?
+    // Broker 2 knows the values for all brokers too. The tool can ask any broker.
+    let threads = "log.cleaner.threads"
+    setting_after(mut a, .Some(2), threads, .Some(broker_setting(threads, "2", .AllBrokers, true)))?
     assert setting_in(a.broker_settings(.None)?, "node.id") is .None
     let tool = "${TOOLS}/kafka-configs.sh ${SERVER} --describe --entity-type brokers"
     assert in_container("${tool} --entity-name 2")?.contains("message.max.bytes=3000000")
@@ -52,19 +62,19 @@ priv fn test_brokers(mut a: kafka.Admin)
             assert a.change_broker_settings(wrong, mode)? is .Some(e) && e.code == INVALID_REQUEST && e.message.contains(name)
         }
     }
-    assert setting_in(a.broker_settings(.Some(2))?, size) == .Some(broker_setting(size, "3000000", .Broker, true))
-
     // Kafka takes a name that it does not know.
     let typo = "log.cleaner.thread"
     assert a.change_broker_settings(kafka.BrokerChange { broker: .Some(2), set: [(typo.clone(), "1")] })? is .None
     let hidden = kafka.BrokerSetting { name: typo.clone(), value: .None, source: .Broker, can_change: false, is_secret: true }
     setting_after(mut a, .Some(2), typo, .Some(hidden))?
+    // The broker knows this newer change, so it would also know the refused ones.
+    assert setting_in(a.broker_settings(.Some(2))?, size) == .Some(broker_setting(size, "3000000", .Broker, true))
 
     // Without its own value, broker 2 has the one for all brokers.
     assert a.change_broker_settings(kafka.BrokerChange { broker: .Some(2), reset: [size.clone(), typo.clone()] })? is .None
     setting_after(mut a, .Some(2), size, .Some(broker_setting(size, "2000000", .AllBrokers, true)))?
     setting_after(mut a, .Some(2), typo, .None)?
-    assert a.change_broker_settings(kafka.BrokerChange { broker: .None, reset: [size.clone(), "log.cleaner.threads"] })? is .None
+    assert a.change_broker_settings(kafka.BrokerChange { broker: .None, reset: [size.clone(), threads.clone(), other.clone()] })? is .None
     for id in [1i32, 2] { setting_after(mut a, .Some(id), size, .Some(before.clone()))? }
     setting_after(mut a, .None, size, .None)?
 }

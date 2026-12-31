@@ -84,8 +84,11 @@ test "the brokers in an answer" {
         assert cluster_in(version, frame) == .Ok(want)
         for n in 0..frame.len() { assert cluster_in(version, frame[0..n]) is .Err(_) }
         // An error has a text, and no brokers.
-        let refused = frame.clone()
-        refused[10] = 31
+        let refused = with_id(START)
+        for b in b"\x00\x1f\x03no" { refused.push(b) }
+        for n in 0..refused.len() { assert cluster_in(version, refused[0..n]) is .Err(e) && !(e is .Broker(_)) }
+        if version >= 1 { refused.push(1) }
+        for b in b"\x01\xff\xff\xff\xff\x01\x80\x00\x00\x00\x00" { refused.push(b) }
         assert cluster_in(version, refused) == .Err(.Broker(31))
         frame.push(0)
         assert cluster_in(version, frame) == .Err(.Malformed)
@@ -223,8 +226,10 @@ test "new tries for the settings of a broker" {
                     assert two.requests()?.is_empty()
                 } else if broker is .Some(_) {
                     // Only broker 1 can answer, and the simulation does not find it again.
-                    assert settings_result(mut a, broker) is .Err(_)
-                    for (api_key, _) in two.requests()? { assert api_key == METADATA }
+                    assert settings_result(mut a, broker) == .Err(.HostNotFound)
+                    let asked = two.requests()?
+                    assert !asked.is_empty()
+                    for (api_key, _) in asked { assert api_key == METADATA }
                 } else {
                     assert settings_result(mut a, broker) == .Ok(both_settings())
                 }

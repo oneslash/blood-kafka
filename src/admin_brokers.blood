@@ -49,7 +49,11 @@ pub struct BrokerSetting {
     /// `.None` if the setting has no value, or if it is secret.
     pub value: Option<str>,
     pub source: SettingSource,
-    /// If not, only the configuration file can change it, and the broker must start again.
+    /// Kafka lists it as a setting that a running broker can change. Some of these only work for one broker, or with a
+    /// listener in the name, for example `listener.name.secure.ssl.keystore.location`.
+    ///
+    /// If false, most settings need the configuration file and a restart. But Kafka also says false for names with a
+    /// listener, for the limits of the copies between brokers, and for settings of plugins, and these can change.
     pub can_change: bool,
     /// Kafka never shows the value, for example a password. This is also true for a setting that Kafka itself does not
     /// know, for example `super.users` of the authorizer, or a name with a mistake.
@@ -103,15 +107,18 @@ pub fn Admin.broker_settings(mut a: Admin, broker: Option<i32>) -> Vec<BrokerSet
     }
 }
 
-/// Changes some settings of one broker or of all brokers. The brokers use them at once, and also after a restart.
+/// Changes some settings of one broker or of all brokers, without a restart. They stay after a restart.
 ///
-/// Returns `.None` if it worked, or why Kafka refused it. The code is for example 42 for a wrong value and for a setting
-/// that needs the configuration file, and 31 if you may not change it.
+/// Returns `.None` if Kafka saved the change. It can take a moment until all brokers use it. If not, it returns the
+/// error of Kafka, for example 42 for a wrong value and for a setting that needs the configuration file, and 31 if you
+/// may not change it. After the codes 7 (Kafka needed too much time) and -1, Kafka can have made the change.
 ///
-/// Kafka also takes a name that it does not know, so a mistake in a name is not an error.
+/// Kafka also takes a name that it does not know, so a mistake in a name is not an error. For all brokers, only one of
+/// them checks the values. Another one can find that it cannot use a value, and then it only writes this to its log.
 ///
-/// If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have made the change, and this function
-/// does not send it again. You can call it again with the same change.
+/// It fails with `Broker(5)` if the broker is not there until the end of `connection.timeout_ms`. Then nothing changed.
+/// After another error, for example `TimedOut` or `Closed`, Kafka can have made the change, and this function does not
+/// send it again. You can call it again with the same change.
 pub fn Admin.change_broker_settings(mut a: Admin, change: BrokerChange, mode: AdminMode = .Apply) -> Option<AdminError>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -143,12 +150,11 @@ priv fn Admin.open_broker(mut a: Admin, broker: Option<i32>, until: u64) -> u64
     fails { Error }
 {
     let .Some(id) = broker else { return a.open_peer(until)? }
-    let end = end_of_try(until)
     a.cluster.check_peers()
-    let _ = a.cluster.metadata([], end, true)?
-    // This can take long.
+    let _ = a.cluster.metadata([], end_of_try(until), true)?
+    // This can take long. The next step has its own time.
     a.cluster.check_peers()
-    let i = a.cluster.leader(id, end)?
+    let i = a.cluster.leader(id, end_of_try(until))?
     a.cluster.peers[i].conn.until = end_of_try(until)
     i
 }
