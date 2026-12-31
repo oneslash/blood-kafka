@@ -1,0 +1,142 @@
+/// Reads and changes the saved offsets of groups.
+namespace kafka
+
+/// Where a group continues to read a partition. From `Admin.group_offsets`, and for `Admin.set_group_offsets`.
+@derive(Eq, Show)
+pub struct GroupOffset {
+    pub topic: str,
+    pub partition: i32,
+    /// The next record that the group reads. The group has read all records before it.
+    pub offset: i64,
+}
+
+/// From `Admin.set_group_offsets`.
+@derive(Eq, Show)
+pub struct GroupOffsetResult {
+    pub topic: str,
+    pub partition: i32,
+    /// `.None` if it worked. For example `Broker(25)` if the group has members, or `Broker(3)` if the partition does
+    /// not exist.
+    ///
+    /// After `Broker(7)`, `Broker(15)` or `Broker(16)`, Kafka can have saved the offset.
+    pub error: Option<Error>,
+}
+
+/// All saved offsets of a group, sorted by topic and partition. A partition without a saved offset is not in the
+/// list. So the list is empty for a group that does not exist. Kafka also leaves out topics that you may not see.
+///
+/// The offsets of an open transaction are not in the list yet, only the older ones. This is not for groups of the kind
+/// "share": their list is always empty.
+pub fn Admin.group_offsets(mut a: Admin, group: str) -> Vec<GroupOffset>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let until = a.until()
+    loop {
+        try {
+            let i = a.coordinator_peer(group, until)?
+            return group_offsets_in(a.cluster.peers[i].conn.all_offsets(group)?)?
+        } catch { e => wait_after(e, until)? }
+    }
+}
+
+/// Changes where a group continues, for example to read some records again. It also creates a group that does not
+/// exist. The partitions that are not in `offsets` stay as they are, and each partition can be in it only one time.
+///
+/// First stop all consumers of the group. Kafka refuses the change while the group has members. But a consumer
+/// without `share_partitions` is not a member: it does not see the change, and its next commit replaces it.
+///
+/// Kafka does not check if the offset is between the start and the end of the partition. If not, a consumer starts as
+/// `ConsumerConfig.start` says.
+///
+/// Returns one result for each partition, in the order of `offsets`. If the call fails with an error, for example
+/// `TimedOut` or `Closed`, Kafka can have saved the offsets, and this function does not send them again. You can call
+/// it again if the group has no consumers since then. If not, you could replace a newer offset.
+///
+/// If the group moves to another broker during the call, there is a new try, although in rare cases the first broker
+/// already saved the offsets.
+pub fn Admin.set_group_offsets(mut a: Admin, group: str, offsets: [GroupOffset]) -> Vec<GroupOffsetResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let wanted: Vec<PartitionOffset> = []
+    for o in offsets {
+        if o.partition < 0 || o.offset < 0 { fail .InvalidInput }
+        if wanted.find_index({ w => w.partition == o.partition && w.topic.name == o.topic }) is .Some(_) {
+            fail .InvalidInput
+        }
+        let topic = Topic { name: o.topic.clone(), id: NO_TOPIC_ID }
+        wanted.push(PartitionOffset { topic: move topic, partition: o.partition, offset: o.offset })
+    }
+    if wanted.is_empty() { return [] }
+    let until = a.until()
+    loop {
+        // Kafka did nothing until now, so all errors here are safe for a new try.
+        let found: Result<u64, Error> = try { .Ok(a.coordinator_peer(group, until)?) } catch { e => .Err(e) }
+        match found {
+            .Ok(i) => {
+                a.cluster.peers[i].conn.until = until
+                let results = offset_results(wanted, a.cluster.peers[i].conn.offset_commit(group, .None, wanted)?)?
+                // Not after 7 and 15: Kafka uses them if it needed too much time, and it can still save the offsets.
+                let moving = results.find_index({ r =>
+                    r.error is .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS | NOT_COORDINATOR))
+                }) is .Some(_)
+                if !moving || !can_wait(until) { return results }
+                sleep_until(deadline_after(TRY_AGAIN_MS))
+            }
+            .Err(e) => wait_after(e, until)?
+        }
+    }
+}
+
+/// The index of an open connection to the coordinator of the group. The next request has the time of one try.
+priv fn Admin.coordinator_peer(mut a: Admin, group: str, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    a.cluster.check_peers()
+    let address = a.cluster.find_coordinator(.Group, group, end_of_try(until))?
+    // The answer can take long.
+    a.cluster.check_peers()
+    let i = a.cluster.peer(address, end_of_try(until))?
+    // Not only for the rest of the time to connect.
+    a.cluster.peers[i].conn.until = end_of_try(until)
+    i
+}
+
+priv fn group_offsets_in(move answers: Vec<OffsetResult>) -> Vec<GroupOffset> fails { Error } {
+    let all: Vec<GroupOffset> = []
+    for r in move answers {
+        if r.error_code != 0 { fail .Broker(r.error_code) }
+        let .Name(topic) = r.topic.clone() else { fail .Malformed }
+        // -1 means that there is no offset.
+        if r.offset >= 0 { all.push(GroupOffset { topic: move topic, partition: r.partition, offset: r.offset }) }
+    }
+    all.sort_by { x, y => if x.topic == y.topic { x.partition.cmp(y.partition) } else { x.topic.cmp(y.topic) } }
+    all
+}
+
+/// Kafka can send the results in another order.
+priv fn offset_results(wanted: [PartitionOffset], answers: [OffsetResult]) -> Vec<GroupOffsetResult> fails { Error } {
+    if answers.len() != wanted.len() { fail .Malformed }
+    let results: Vec<GroupOffsetResult> = []
+    for w in wanted {
+        let .Some(n) = answers.find_index { r => r.partition == w.partition && r.topic.matches(w.topic) } else {
+            fail .Malformed
+        }
+        let code = answers[n].error_code
+        let error: Option<Error> = if code == 0 { .None } else { .Some(.Broker(code)) }
+        results.push(GroupOffsetResult { topic: w.topic.name.clone(), partition: w.partition, error: move error })
+    }
+    results
+}
+
+/// Request body of OffsetFetch v8, for all partitions with a saved offset.
+priv fn write_all_offsets(mut w: std.bytes.Bytes, group: str) {
+    write_len(mut w, 1)
+    write_bytes(mut w, group)
+    write_null(mut w) // all topics
+    write_no_tags(mut w)
+    w.push_byte(0) // do not wait for open transactions
+    write_no_tags(mut w)
+}

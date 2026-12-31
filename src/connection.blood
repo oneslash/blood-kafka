@@ -390,8 +390,19 @@ fn Connection.offset_fetch(
     decode_offset_fetch(c.round_trip(move w, 0)?)?
 }
 
+/// Gets all saved offsets of the group. This broker must be its coordinator.
+fn Connection.all_offsets(mut c: Connection, group: str) -> Vec<OffsetResult>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, OFFSET_FETCH, 8, 8)?
+    let w = c.request(OFFSET_FETCH, version)
+    write_all_offsets(mut w, group)
+    decode_offset_fetch(c.round_trip(move w, 0)?)?
+}
+
 /// Saves offsets of the group. This broker must be its coordinator. `member` is the same as in
-/// `offset_fetch`.
+/// `offset_fetch`. The topics can be without an ID.
 ///
 /// Use only partitions that the member owns. Kafka does not check this if the epoch is the newest one.
 fn Connection.offset_commit(
@@ -404,7 +415,9 @@ fn Connection.offset_commit(
     fails { Error }
 {
     let min = if member is .Some(_) { FIRST_MEMBER_VERSION } else { 8 }
-    let version = common_version(c.apis, OFFSET_COMMIT, min, 10)?
+    let has_ids = partitions.find_index({ p => p.topic.id == NO_TOPIC_ID }) is .None
+    let max = if has_ids { COMMIT_WITH_ID_VERSION } else { COMMIT_WITH_ID_VERSION - 1 }
+    let version = common_version(c.apis, OFFSET_COMMIT, min, max)?
     let w = c.request(OFFSET_COMMIT, version)
     write_offset_commit(mut w, version, group, member, partitions)
     decode_offset_commit(version, c.round_trip(move w, 0)?)?
