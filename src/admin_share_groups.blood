@@ -5,6 +5,9 @@ priv const DESCRIBE_SHARE_OFFSETS: i16 = 90
 priv const ALTER_SHARE_OFFSETS: i16 = 91
 priv const DELETE_SHARE_OFFSETS: i16 = 92
 
+/// The coordinator lost its connection to the broker that knows the end of a partition.
+priv const NETWORK_EXCEPTION: i16 = 13
+
 /// How far a share group is in a partition. From `Admin.share_group_offsets`.
 @derive(Eq, Show)
 pub struct ShareGroupOffset {
@@ -15,8 +18,9 @@ pub struct ShareGroupOffset {
     /// read the partition yet, or if Kafka could not read the offset.
     pub offset: Option<i64>,
     /// How many offsets until the end of the partition are not finished. Some offsets have no record, for example the
-    /// end of a transaction. `.None` if Kafka does not know it: always before Kafka 4.2, and in 4.2 also after
-    /// `set_share_group_offsets`, until the group reads again.
+    /// end of a transaction. `.None` if `offset` is `.None`, if `offset` is after the end of the partition, or if Kafka
+    /// does not know it: always before Kafka 4.2, and in 4.2.0 also after `set_share_group_offsets`, until the group
+    /// reads again.
     pub lag: Option<i64>,
 }
 
@@ -48,7 +52,7 @@ pub fn Admin.share_group_offsets(mut a: Admin, group: str) -> Vec<ShareGroupOffs
             let i = a.coordinator_peer(group, until)?
             return a.cluster.peers[i].conn.share_offsets(group)?
         } catch { e => {
-            if is_partition_moving(e) && can_wait(until) {
+            if is_end_moving(e) && can_wait(until) {
                 last = error_after(last, e)
                 sleep_until(deadline_after(TRY_AGAIN_MS))
             } else {
@@ -57,6 +61,9 @@ pub fn Admin.share_group_offsets(mut a: Admin, group: str) -> Vec<ShareGroupOffs
         } }
     }
 }
+
+/// A later try can find the end of the partition.
+priv fn is_end_moving(e: Error) -> bool { e is .Broker(NETWORK_EXCEPTION) || is_partition_moving(e) }
 
 /// Changes where a share group continues, for example to read some records again. It also creates a group that does not
 /// exist. The partitions that are not in `offsets` stay as they are, and each partition can be in it only one time. You
@@ -74,6 +81,12 @@ pub fn Admin.share_group_offsets(mut a: Admin, group: str) -> Vec<ShareGroupOffs
 /// `Broker(15)` or `Broker(16)`, Kafka can have made the change. If the call fails with an error, for example
 /// `TimedOut` or `Closed`, this is the same for all partitions, and this function does not send them again. You can
 /// call it again if the group has no consumers since then. If not, the group could read records two times.
+///
+/// If the group moves to another broker during the call, there is a new try, because the offsets did not change yet.
+/// If the new try is refused, for example because the group has members now, the result can be `Broker(16)`.
+///
+/// This needs Kafka 4.2 or newer. It fails with `UnsupportedVersion` on 4.1, because this version does not report all
+/// errors of a change.
 pub fn Admin.set_share_group_offsets(mut a: Admin, group: str, offsets: [GroupOffset]) -> Vec<GroupOffsetResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -91,13 +104,12 @@ pub fn Admin.set_share_group_offsets(mut a: Admin, group: str, offsets: [GroupOf
 /// First stop all consumers of the group, because Kafka refuses this if the group has members, also if they do not read
 /// these topics.
 ///
-/// Returns one result for each topic, in the order of `topics`. If the call fails with an error, for example `TimedOut`
-/// or `Closed`, Kafka can have deleted the offsets, and this function does not send the request again. You can call it
-/// again if the group did not start to read a topic since then.
+/// Returns one result for each topic, in the order of `topics`. This function sends the request only one time. If the
+/// call fails with an error, for example `TimedOut` or `Closed`, Kafka can have deleted the offsets. This is the same
+/// for the results `Broker(-1)`, `Broker(7)`, `Broker(14)`, `Broker(15)` and `Broker(16)`, for example if the group
+/// moves to another broker. You can call it again if the group did not start to read a topic since then.
 ///
-/// If the group moves to another broker during the call, there is a new try, although in rare cases the first broker
-/// already deleted the offsets. Then the result can be `Broker(3)`, or the new try deletes offsets that are newer. If
-/// the new try is refused, for example because the group has members now, the result is `Broker(16)`.
+/// This needs Kafka 4.1 or newer.
 pub fn Admin.delete_share_group_offsets(mut a: Admin, group: str, topics: [str]) -> Vec<GroupTopicResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -139,6 +151,9 @@ fn Connection.set_share_offsets(mut c: Connection, group: str, partitions: [Part
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
+    // Kafka 4.1 can say that a change worked although it did not. Only newer brokers know version 1
+    // of this request.
+    let _ = common_version(c.apis, DESCRIBE_SHARE_OFFSETS, 1, 1)?
     let version = common_version(c.apis, ALTER_SHARE_OFFSETS, 0, 0)?
     let w = c.request(ALTER_SHARE_OFFSETS, version)
     write_bytes(mut w, group)
@@ -151,8 +166,8 @@ fn Connection.set_share_offsets(mut c: Connection, group: str, partitions: [Part
     decode_share_change(ALTER_SHARE_OFFSETS, partitions, c.round_trip(move w, 0)?)?
 }
 
-/// The same for a delete. `topics` has each topic one time, and the partition is 0.
-fn Connection.delete_share_offsets(mut c: Connection, group: str, topics: [PartitionOffset]) -> (i16, Vec<OffsetResult>)
+/// Returns the answer for each topic. `topics` has each topic one time, and the partition is 0.
+fn Connection.delete_share_offsets(mut c: Connection, group: str, topics: [PartitionOffset]) -> Vec<OffsetResult>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
@@ -165,13 +180,13 @@ fn Connection.delete_share_offsets(mut c: Connection, group: str, topics: [Parti
         write_no_tags(mut w)
     }
     write_no_tags(mut w)
-    let (group_code, answers) = decode_share_change(DELETE_SHARE_OFFSETS, topics, c.round_trip(move w, 0)?)?
+    let (_, answers) = decode_share_change(DELETE_SHARE_OFFSETS, topics, c.round_trip(move w, 0)?)?
     // If Kafka has no offsets of the group at all, it does not list the topics.
     for t in topics {
         if answers.find_index({ r => r.topic.matches(t.topic) }) is .Some(_) { continue }
         answers.push(offset_answer(t, UNKNOWN_TOPIC_OR_PARTITION))
     }
-    (group_code, move answers)
+    answers
 }
 
 priv fn offset_answer(p: PartitionOffset, error_code: i16) -> OffsetResult {
@@ -197,7 +212,9 @@ priv fn decode_share_offsets(version: i16, group: str, frame: [u8]) -> Vec<Share
             let code = read_i16(mut r)?
             skip_nullable(mut r)? // message
             skip_tags(mut r)?
-            if code != 0 { problem = code }
+            if partition < 0 { fail .Malformed }
+            // An error that stays says more than one that a later try can solve.
+            if code != 0 && (problem == 0 || is_end_moving(.Broker(problem))) { problem = code }
             all.push(ShareGroupOffset {
                 topic: copy_name(mut left, topic)?,
                 partition,
@@ -215,6 +232,9 @@ priv fn decode_share_offsets(version: i16, group: str, frame: [u8]) -> Vec<Share
     if group_code != 0 { fail .Broker(group_code) }
     if problem != 0 { fail .Broker(problem) }
     all.sort_by { x, y => if x.topic == y.topic { x.partition.cmp(y.partition) } else { x.topic.cmp(y.topic) } }
+    for i in 1..all.len() {
+        if all[i].partition == all[i - 1].partition && all[i].topic == all[i - 1].topic { fail .Malformed }
+    }
     all
 }
 

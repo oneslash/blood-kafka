@@ -544,10 +544,11 @@ for r in admin.set_share_group_offsets("workers", first)? {
   it. Use it and not `offset` to see if there is work left, because Kafka moves `offset` later.
 - Stop all consumers of the group before you change something. If not, the error is `Broker(68)`.
 - After `set_share_group_offsets`, the group reads all records from there, also those that it finished or rejected. A
-  group that does not exist is created.
+  group that does not exist is created. This needs Kafka 4.2, the other functions work with 4.1 too.
 - `delete_share_group_offsets("workers", ["old-jobs"])` deletes the offsets of a topic that the group does not read any
   more. This cannot be undone. Each topic has its own result, and `Broker(3)` means that there is nothing to delete.
-- After an error like `TimedOut` or `Closed`, Kafka can have made the change. Look at `share_group_offsets` to see it.
+- After an error like `TimedOut`, `Closed` or `Broker(16)`, Kafka can have made the change. Look at
+  `share_group_offsets` to see it.
 - `describe_groups` and `delete_groups` also work for share groups.
 
 ### Settings of a group

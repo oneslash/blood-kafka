@@ -20,7 +20,8 @@ pub struct GroupOffsetResult {
     /// not exist. For a delete, `Broker(86)` if a member of the group reads the topic. For a share group, `Broker(68)`
     /// if it has members.
     ///
-    /// After `Broker(-1)`, `Broker(7)`, `Broker(15)` or `Broker(16)`, Kafka can have made the change.
+    /// After `Broker(-1)`, `Broker(7)`, `Broker(15)` or `Broker(16)`, Kafka can have made the change. For a share
+    /// group, also after `Broker(14)`.
     pub error: Option<Error>,
 }
 
@@ -151,30 +152,28 @@ fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset], cha
         match found {
             .Ok(i) => {
                 a.cluster.peers[i].conn.until = until
-                // Share groups have a code for the group. The same codes for a partition are from another broker, which
-                // has the offsets. Then Kafka already started the change.
-                let group_code: Option<i16> = .None
+                let group_code: i16 = 0
                 let answers = match change {
                     .Save => a.cluster.peers[i].conn.offset_commit(group, .None, wanted)?,
                     .Delete => a.cluster.peers[i].conn.offset_delete(group, wanted)?,
                     .SaveShare => {
                         let (code, all) = a.cluster.peers[i].conn.set_share_offsets(group, wanted)?
-                        group_code = .Some(code)
+                        group_code = code
                         all
                     }
-                    .DeleteShare => {
-                        let (code, all) = a.cluster.peers[i].conn.delete_share_offsets(group, wanted)?
-                        group_code = .Some(code)
-                        all
-                    }
+                    .DeleteShare => a.cluster.peers[i].conn.delete_share_offsets(group, wanted)?,
                 }
                 let results = offset_results(wanted, answers)?
                 // Not after 7 and 15: Kafka uses them if it needed too much time, and it can still make the change.
-                let moving = match group_code {
-                    .Some(code) => code == COORDINATOR_LOAD_IN_PROGRESS || code == NOT_COORDINATOR,
-                    .None => results.find_index({ r =>
+                let moving = match change {
+                    .Save | .Delete => results.find_index({ r =>
                         r.error is .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS | NOT_COORDINATOR))
                     }) is .Some(_),
+                    // Only the code for the group. The same codes for a partition are from another broker, which has
+                    // the offsets, so Kafka already started the change.
+                    .SaveShare => group_code == COORDINATOR_LOAD_IN_PROGRESS || group_code == NOT_COORDINATOR,
+                    // Kafka can use these codes after it deleted the offsets, also for the group.
+                    .DeleteShare => false,
                 }
                 for n in 0..answered.len() {
                     results[n].error = error_of_change(answered[n].error, results[n].error, change)
@@ -195,12 +194,10 @@ fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset], cha
 
 /// The result after one more answer. If Kafka can have made the change before, a code that only refuses the new try
 /// would hide this. But 7 and 15 mean the same, and after a delete, 69 means that the group and its offsets are gone.
-/// For a share group, 3 also means that there are no offsets.
 priv fn error_of_change(earlier: Option<Error>, now: Option<Error>, change: OffsetChange) -> Option<Error> {
     let says_more = match now {
         .None | .Some(.Broker(REQUEST_TIMED_OUT | COORDINATOR_NOT_AVAILABLE)) => true,
-        .Some(.Broker(GROUP_ID_NOT_FOUND)) => change is .Delete | .DeleteShare,
-        .Some(.Broker(UNKNOWN_TOPIC_OR_PARTITION)) => change is .DeleteShare,
+        .Some(.Broker(GROUP_ID_NOT_FOUND)) => change is .Delete,
         _ => false,
     }
     if can_be_done(earlier) && !says_more { earlier } else { now }
