@@ -21,7 +21,7 @@ without C libraries. It has a producer, a consumer and an admin client.
 - **Admin client**: creates and deletes topics, adds partitions, reads and changes the settings of topics and brokers,
   deletes old records, and lists, describes and deletes groups. It also changes the offsets of groups, the access
   rules (ACLs), the limits for clients (quotas), and the passwords of users (SCRAM), it moves partitions to other
-  brokers, it shows the controllers and removes old brokers, and it finds open transactions and ends those that hang.
+  brokers, it shows the controllers and the features, it removes old brokers, and it finds open transactions and ends those that hang.
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
@@ -660,6 +660,32 @@ if admin.unregister_broker(3)? is .Some(e) { std.sys.Stdio.eprintln("${e.message
   may not do it.
 - If the call fails with an error like `TimedOut` or `Closed`, or its result has the code 7, 41 or -1, Kafka can have
   removed the broker. You can call it again if the broker did not start since then.
+
+### Features of the cluster
+
+The whole cluster must agree on some things, for example on the format of the metadata. Kafka calls these features, and
+each one has a level. An update of Kafka does not change the levels. With an open `kafka.Admin`:
+
+```blood
+for f in admin.features()? {
+    if f.supported is .Some(range) && f.level is .Some(level) && level < range.max {
+        std.sys.Stdio.eprintln("${f.name} is at ${level}, and this server can use ${range.max}")
+    }
+}
+if admin.upgrade_feature("group.version", 1, .OnlyCheck)? is .Some(e) {
+    std.sys.Stdio.eprintln("${e.message} (${e.code})")
+}
+```
+
+- `features` asks one server. A level of 0 means that the feature is off.
+- Use `upgrade_feature` after all servers have the new version of Kafka and work well. Kafka refuses it with 95 if one
+  of them cannot use this level. With `.OnlyCheck`, Kafka changes nothing and only says if it would work.
+- **Often there is no way back.** `downgrade_feature` sets a lower level, but Kafka refuses this if it would lose
+  metadata. So after an upgrade of `metadata.version`, you often cannot go back to the older version of Kafka.
+- `31` means that you may not change the features. Everybody can see them.
+- Kafka 4.0 says that it changed `kraft.version`, but it does not do it. Newer versions do.
+- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7, 41 or -1, Kafka can have
+  made it. You can make the same call again.
 
 ### Log levels
 

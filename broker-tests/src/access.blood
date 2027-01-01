@@ -139,6 +139,12 @@ priv fn test_access(trusted: kafka.Tls)
     } catch { e => .Some(e) }
     assert no_quorum == .Some(.Broker(CLUSTER_NOT_ALLOWED))
     assert bob.unregister_broker(77)? is .Some(e) && e.code == CLUSTER_NOT_ALLOWED
+    for mode in [kafka.AdminMode.OnlyCheck, .Apply] {
+        assert bob.upgrade_feature("metadata.version", 7, mode)? is .Some(e) && e.code == CLUSTER_NOT_ALLOWED
+        assert bob.downgrade_feature("metadata.version", 7, mode)? is .Some(e) && e.code == CLUSTER_NOT_ALLOWED
+    }
+    // Everybody can see them.
+    assert bob.features()?.len() >= 1
     let no_quotas: Option<kafka.Error> = try {
         let _ = bob.quotas()?
         .None

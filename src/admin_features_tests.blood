@@ -1,0 +1,257 @@
+/// Uses the simulated brokers of `consumer_tests`.
+namespace kafka
+
+priv fn feature(name: str, level: Option<i16>, supported: Option<(i16, i16)>) -> Feature {
+    let range: Option<FeatureRange> = .None
+    if supported is .Some((min, max)) { range = .Some(FeatureRange { min, max }) }
+    Feature { name: name.clone(), level, supported: range }
+}
+
+/// The value of a tag with features.
+priv fn feature_list(features: [(str, i16, i16)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_len(mut w, features.len())
+    for (name, first, second) in features {
+        write_bytes(mut w, name)
+        write_i16(mut w, first)
+        write_i16(mut w, second)
+        write_no_tags(mut w)
+    }
+    w.into_vec()
+}
+
+/// An answer to ApiVersions with one API and these tags, without the correlation ID.
+priv fn versions_answer(code: i16, throttle_ms: i32, tags: [(u64, Vec<u8>)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_i16(mut w, code)
+    w.push_bytes(b"\x02\x00\x12\x00\x00\x00\x04\x00")
+    write_i32(mut w, throttle_ms)
+    write_uvarint(mut w, tags.len())
+    for (tag, value) in tags {
+        write_uvarint(mut w, tag)
+        write_uvarint(mut w, value.len())
+        w.push_bytes(value)
+    }
+    w.into_vec()
+}
+
+priv fn features_in(tags: [(u64, Vec<u8>)]) -> Result<Vec<Feature>, Error> {
+    features_of_frame(with_id(versions_answer(0, 0, tags)))
+}
+
+priv fn features_of_frame(frame: [u8]) -> Result<Vec<Feature>, Error> {
+    try { .Ok(decode_features(frame)?) } catch { e => .Err(e) }
+}
+
+priv fn features_result(mut a: Admin) -> Result<Vec<Feature>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.features()?) } catch { e => .Err(e) }
+}
+
+priv fn upgrade_result(mut a: Admin, name: str, level: i16) -> Result<Option<AdminError>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.upgrade_feature(name, level)?) } catch { e => .Err(e) }
+}
+
+priv const EPOCH: [u8; 8] = b"\x00\x00\x00\x00\x00\x00\x00\x00"
+
+test "real Kafka 4.4.0 features" {
+    provide { std.sys.SystemFs } {
+        let frame = std.sys.Fs.read("test-data/k4/api_versions_v4_k440.bin")?
+        assert decode_features(frame)? == [
+            feature("eligible.leader.replicas.version", .Some(1), .Some((0, 1))),
+            feature("group.version", .Some(1), .Some((0, 1))),
+            feature("kraft.version", .Some(0), .Some((0, 1))),
+            feature("metadata.version", .Some(33), .Some((7, 33))),
+            feature("share.version", .Some(2), .Some((0, 2))),
+            feature("streams.version", .Some(1), .Some((0, 1))),
+            feature("transaction.version", .Some(2), .Some((0, 2))),
+        ]
+        for n in 0..frame.len() { assert features_of_frame(frame[0..n]) is .Err(_) }
+    }
+}
+
+test "features of a server" {
+    let supported = feature_list([("new", 0, 3), ("both", 1, 4)])
+    let levels = feature_list([("old", 5, 5), ("both", 2, 2)])
+    // 9 is a tag that we do not know.
+    let tags = [(0u64, supported.clone()), (1, EPOCH.to_vec()), (2, levels.clone()), (9, b"xyz".to_vec())]
+    let want = [
+        feature("both", .Some(2), .Some((1, 4))),
+        feature("new", .Some(0), .Some((0, 3))),
+        feature("old", .Some(5), .None),
+    ]
+    assert features_in(tags) == .Ok(want.to_vec())
+    let frame = with_id(versions_answer(0, 0, tags))
+    for n in 0..frame.len() { assert features_of_frame(frame[0..n]) is .Err(_) }
+    frame.push(0)
+    assert features_of_frame(frame) is .Ok(_) // `ApiVersions.decode` refuses this.
+    // Without the epoch, or with -1, the levels mean nothing.
+    let unknown = [
+        feature("both", .None, .Some((1, 4))),
+        feature("new", .None, .Some((0, 3))),
+        feature("old", .None, .None),
+    ]
+    assert features_in([tags[0].clone(), tags[2].clone()]) == .Ok(unknown.to_vec())
+    let no_epoch = (1u64, b"\xff\xff\xff\xff\xff\xff\xff\xff".to_vec())
+    assert features_in([tags[0].clone(), no_epoch, tags[2].clone()]) == .Ok(unknown.to_vec())
+    assert features_in([]) == .Ok([])
+}
+
+test "wrong features" {
+    for tag in [0u64, 2] {
+        let two = feature_list([("a", 1, 1), ("b", 1, 1), ("a", 1, 1)])
+        assert features_in([(1, EPOCH.to_vec()), (tag, two)]) == .Err(.Malformed)
+        // The value of a tag is too long or too short.
+        let long = feature_list([("a", 1, 1)])
+        long.push(0)
+        assert features_in([(tag, long)]) == .Err(.Malformed)
+        let short = feature_list([("a", 1, 1)])
+        assert features_in([(tag, short[0..short.len() - 1].to_vec())]) is .Err(_)
+    }
+    assert features_in([(1, EPOCH[0..7].to_vec())]) is .Err(_)
+    assert features_in([(1, b"\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec())]) == .Err(.Malformed)
+}
+
+test "get the features" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let tags = [(1u64, EPOCH.to_vec()), (2, feature_list([("a", 7, 7)]))]
+        for (newest, version) in [(3i16, 3i16), (4, 4), (5, 4)] {
+            for api in mut a.cluster.peers[0].conn.apis { if api.api_key == API_VERSIONS { api.max_version = newest } }
+            one.answer(versions_answer(0, 0, tags))
+            assert a.features()? == [feature("a", .Some(7), .None)]
+            let sent = one.requests_with_version()?
+            assert sent.len() == 1 && sent[0].0 == API_VERSIONS && sent[0].1 == version
+            assert sent[0].2[0..12] == b"\x0cblood-kafka"
+        }
+        // The server starts.
+        one.answer(versions_answer(COORDINATOR_NOT_AVAILABLE, 0, []))
+        one.answer(versions_answer(0, 0, tags))
+        assert a.features()?.len() == 1 && one.requests()?.len() == 2
+        one.answer(versions_answer(58, 0, tags))
+        assert features_result(mut a) == .Err(.Broker(58)) && one.requests()?.len() == 1
+        let long = versions_answer(0, 0, tags)
+        long.push(0)
+        one.answer(long)
+        assert features_result(mut a) == .Err(.Malformed)
+    }
+}
+
+test "features and a limit for this client" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(versions_answer(0, 200, []))
+        one.answer(versions_answer(0, 0, []))
+        let start = std.sys.Clock.now()
+        let _ = a.features()?
+        assert std.sys.Clock.now() == start
+        // Kafka reads the next request after 0.2 seconds.
+        let _ = a.features()?
+        assert std.sys.Clock.now() - start == 200_000_000
+    }
+}
+
+test "change a feature" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let empty = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        for (newest, version) in [(1i16, 1i16), (2, 2), (3, 2)] {
+            for api in mut a.cluster.peers[0].conn.apis {
+                if api.api_key == UPDATE_FEATURES { api.max_version = newest }
+            }
+            let good = if version == 1 {
+                b"\x00\x00\x00\x00\x00\x00\x00\x00\x02\x02f\x00\x00\x00\x00\x00".to_vec()
+            } else {
+                empty.to_vec()
+            }
+            for _ in 0..4 { one.answer(good) }
+            assert a.upgrade_feature("f", 258)? is .None
+            assert a.upgrade_feature("f", 258, .OnlyCheck)? is .None
+            assert a.downgrade_feature("f", 0)? is .None
+            assert a.downgrade_feature("f", 0, .OnlyCheck)? is .None
+            let sent = one.requests_with_version()?
+            let n = 0u64
+            for rest in [b"\x02\x02f\x01\x02\x01\x00\x00\x00", b"\x02\x02f\x01\x02\x01\x00\x01\x00",
+                b"\x02\x02f\x00\x00\x02\x00\x00\x00", b"\x02\x02f\x00\x00\x02\x00\x01\x00"] {
+                assert sent[n].0 == UPDATE_FEATURES && sent[n].1 == version && sent[n].2[4..] == rest
+                let limit = std.bytes.load_u32_be(sent[n].2, 0)
+                assert limit > 0 && limit <= 1000
+                n += 1
+            }
+            assert sent.len() == 4
+        }
+        // All errors of Kafka are final, because it can have made the change.
+        for code in [95i16, 31, 7, 41, -1] {
+            let w = std.bytes.Bytes.new()
+            w.push_bytes(b"\x00\x00\x00\x00\x00")
+            write_i16(mut w, code)
+            write_bytes(mut w, "why")
+            write_no_tags(mut w)
+            one.answer(w.view_of())
+            assert upgrade_result(mut a, "f", 1) == .Ok(.Some(AdminError { code, message: "why" }))
+            assert one.requests()?.len() == 1
+        }
+        assert upgrade_result(mut a, "", 1) == .Err(.InvalidInput)
+        assert upgrade_result(mut a, "f", -1) == .Err(.InvalidInput)
+        assert one.requests()?.is_empty()
+        // The answer is lost.
+        assert upgrade_result(mut a, "f", 1) == .Err(.TimedOut) && one.requests()?.len() == 1
+    }
+}
+
+test "old brokers cannot only check a feature" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        for api in mut a.cluster.peers[0].conn.apis { if api.api_key == UPDATE_FEATURES { api.max_version = 0 } }
+        assert upgrade_result(mut a, "f", 1) == .Err(.UnsupportedVersion) && one.requests()?.is_empty()
+    }
+}
+
+priv fn update_in(version: i16, body: [u8]) -> Result<Option<AdminError>, Error> {
+    try { .Ok(decode_update_feature(version, "f", body)?) } catch { e => .Err(e) }
+}
+
+priv fn feature_refused(code: i16) -> Result<Option<AdminError>, Error> {
+    .Ok(.Some(AdminError { code, message: "no" }))
+}
+
+test "results of a feature" {
+    // Kafka 3.8 has the error at the feature. Newer versions have it for all, without the feature.
+    let own = with_id(b"\x00\x00\x00\x00\x00\x00\x00\x00\x02\x02f\x00\x5f\x03no\x00\x00")
+    assert update_in(1, own) == feature_refused(95)
+    let all = with_id(b"\x00\x00\x00\x00\x00\x00\x5f\x03no\x01\x00")
+    assert update_in(1, all) == feature_refused(95)
+    let both = with_id(b"\x00\x00\x00\x00\x00\x00\x1f\x03no\x02\x02f\x00\x5f\x02x\x00\x00")
+    assert update_in(1, both) == feature_refused(31)
+    let newest = with_id(b"\x00\x00\x00\x00\x00\x00\x5f\x03no\x00")
+    assert update_in(2, newest) == feature_refused(95)
+    for (version, frame) in [(1i16, own.clone()), (1, all), (1, both), (2, newest)] {
+        for n in 0..frame.len() { assert update_in(version, frame[0..n]) is .Err(_) }
+        let longer = frame.clone()
+        longer.push(0)
+        assert update_in(version, longer) == .Err(.Malformed)
+    }
+    // No result, another feature, and two results.
+    for wrong in [
+        b"\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00".to_vec(),
+        b"\x00\x00\x00\x00\x00\x00\x00\x00\x02\x02g\x00\x00\x00\x00\x00".to_vec(),
+        b"\x00\x00\x00\x00\x00\x00\x00\x00\x03\x02f\x00\x00\x00\x00\x02f\x00\x00\x00\x00\x00".to_vec(),
+    ] {
+        assert update_in(1, with_id(wrong)) == .Err(.Malformed)
+    }
+}
