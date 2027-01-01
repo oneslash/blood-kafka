@@ -600,13 +600,21 @@ test "an epoch that no leader has is not used forever" {
             one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
             assert poll_error(mut c) == in_partition(.Broker(UNKNOWN_LEADER_EPOCH), 0, 10)
         }
-        // The answer counts only after new metadata.
-        std.sim.Env.advance(std.time.millis(1))
+        // The same after another code.
+        one.answer(fetched([(0, NOT_LEADER, [])]))
+        one.answer(metadata_epochs([(1, 1)]))
+        one.answer(fetched([(0, NOT_LEADER, [])]))
+        assert poll_error(mut c) == in_partition(.Broker(NOT_LEADER), 0, 10)
+        // Metadata that is older than ours does not end it.
+        for (wait, epoch) in [(1i64, 1i32), (999, 1), (1, 0)] {
+            std.sim.Env.advance(std.time.millis(wait))
+            one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+            one.answer(metadata_epochs([(1, epoch)]))
+            one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+            assert poll_error(mut c) == in_partition(.Broker(UNKNOWN_LEADER_EPOCH), 0, 10)
+        }
         one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
         one.answer(metadata_epochs([(1, 1)]))
-        one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
-        assert poll_error(mut c) == in_partition(.Broker(OFFSET_OUT_OF_RANGE), 0, 10)
-        assert places(c) == [-1, 6, 10, 6] && c.positions[0].old_leader_until == 0
         one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 3)]))
         one.answer(fetched([(0, 0, [])]))
         assert poll_summary(mut c) == .Ok([])
@@ -635,6 +643,79 @@ test "a long time between two polls does not lose the saved offset" {
         one.answer(metadata_epochs([(2, 6)]))
         two.answer(fetched([(0, 0, in_epoch(6, records_from(10, 1)?))]))
         assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+    }
+}
+
+test "a leader that does not read can also be an old one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for is_old in [true, false] {
+            let c = one_partition(.None)
+            defer c.close()
+            c.positions[0].leader_epoch = 0
+            c.positions[0].epoch = 6
+            c.positions[0].back_epoch = 6
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut c.cluster, 2)?
+            defer two.close()
+            // `poll` cannot ask it a second time.
+            one.answer(throttled(fetched([(0, OFFSET_OUT_OF_RANGE, [])]), 1200))
+            two.answer(metadata_epochs([(1, 0)]))
+            assert poll_summary(mut c) == .Ok([])
+            std.sim.Env.advance(std.time.millis(999))
+            two.answer(metadata_epochs([(1, 0)]))
+            assert poll_summary(mut c) == .Ok([]) && places(c) == [10, 6, 10, 6]
+            std.sim.Env.advance(std.time.millis(100))
+            if is_old {
+                two.answer(metadata_epochs([(2, 6)]))
+                two.answer(fetched([(0, 0, in_epoch(6, records_from(10, 1)?))]))
+                assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+            } else {
+                two.answer(metadata_epochs([(1, 0)]))
+                assert poll_summary(mut c) == .Ok([]) && places(c) == [-1, 6, 10, 6]
+                // The metadata is not old, so there is no need to ask for it again soon.
+                assert c.valid_until > std.sys.Clock.now() + 60_000_000_000 && c.positions[0].old_leader_until == 0
+                std.sim.Env.advance(std.time.millis(101))
+                one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 3)]))
+                one.answer(fetched([(0, 0, [])]))
+                assert poll_summary(mut c) == .Ok([]) && places(c) == [3, -1, 3, -1]
+            }
+        }
+    }
+}
+
+test "the error for an offset out of range has this offset" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = one_partition(.None)
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(fetched([(0, NOT_LEADER, [])]))
+        one.answer(metadata_epochs([(1, 6)]))
+        one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+        assert poll_error(mut c) == in_partition(.Broker(OFFSET_OUT_OF_RANGE), 0, 10)
+        assert places(c) == [-1, -1, 10, -1]
+    }
+}
+
+test "seek does not keep the time limit of the old position" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = one_partition(.None)
+        defer c.close()
+        c.positions[0].leader_epoch = 0
+        c.positions[0].epoch = 6
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        one.answer(throttled(fetched([(0, OFFSET_OUT_OF_RANGE, [])]), 2000))
+        two.answer(metadata_epochs([(1, 0)]))
+        assert poll_summary(mut c) == .Ok([])
+        c.seek("t", 0, 25)?
+        std.sim.Env.advance(std.time.millis(1500))
+        two.answer(metadata_epochs([(1, 0)]))
+        assert poll_summary(mut c) == .Ok([]) && places(c) == [25, -1, 25, -1]
+        assert two.requests()?.len() == 2
     }
 }
 
