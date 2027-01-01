@@ -66,10 +66,10 @@ pub fn broker_tests.main()
     passed("many tasks send with one queue, and Kafka has each record one time and in order")
     test_consumer(mut c)?
     test_transactions()?
-    let can_share = can_share_partitions()?
-    test_sharing(can_share)?
+    let new_groups = has_new_groups()?
+    test_sharing(new_groups)?
     test_share_groups()?
-    test_exactly_once(can_share)?
+    test_exactly_once()?
     test_admin()?
     passed("our admin client creates, changes and deletes topics")
     {
@@ -98,11 +98,11 @@ pub fn broker_tests.main()
     test_moves()?
     passed("our admin client moves partitions to other brokers, and elects leaders")
     test_open_transactions()?
-    test_groups(can_share)?
+    test_groups(new_groups)?
     passed("our admin client lists, describes and deletes groups")
-    test_group_settings(can_share)?
+    test_group_settings(new_groups)?
     passed("our admin client reads and changes the settings of a group")
-    test_client_metrics(can_share)?
+    test_client_metrics(new_groups)?
     passed("our admin client says which metrics Kafka asks from its clients")
     test_delete_records()?
     passed("our admin client deletes old records")
@@ -110,7 +110,7 @@ pub fn broker_tests.main()
     passed("the answer is late, and Kafka does not store the same record two times")
     broker_freezes(mut c)?
     passed("a broker freezes, and the producer and the consumer still use the other broker in time")
-    provide { std.tasks.PoolTasks } { rolling_restart(can_share)? }
+    provide { std.tasks.PoolTasks } { rolling_restart()? }
     passed("both brokers restart, no send fails, and Kafka has each record one time")
     records_are_lost()?
     passed("a broker loses records, and the consumer says it and reads the new ones")

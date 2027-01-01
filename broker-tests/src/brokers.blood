@@ -170,7 +170,7 @@ priv fn broker_2_is_down()
     let brokers = a.cluster_info()?.brokers
     assert brokers[0].node_id == 1 && !brokers[0].is_fenced
     // Kafka 4.0 and newer still list it. These are the versions that can share partitions.
-    if can_share_partitions()? {
+    if has_new_groups()? {
         assert brokers.len() == 2 && brokers[1].node_id == 2 && brokers[1].is_fenced
     } else {
         assert brokers.len() == 1

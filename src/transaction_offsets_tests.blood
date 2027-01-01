@@ -326,6 +326,54 @@ test "a member sends its epoch, and gets a new one" {
     }
 }
 
+test "in the old way, a transaction still commits while the group changes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = sink()
+        defer p.close()
+        let to = fake_broker(mut p.cluster, 1)?
+        defer to.close()
+        let c = classic(2, [0])
+        defer c.close()
+        let from = fake_broker(mut c.cluster, 1)?
+        defer from.close()
+        c.save_all_at = std.u64.MAX
+        c.positions[0].offset = 15
+        c.member.heartbeat_at = 0
+        from.answer(metadata_with(TOPIC_ID, [1, 1]))
+        from.answer(classic_code(REBALANCE_IN_PROGRESS))
+        from.answer(added([(0, 0)]))
+        for _ in 0..2 { to.answer(ended_with(0)) }
+        assert commit_both(mut p, mut c) is .None
+        assert from.requests()?[2] == saves(0, .Some(member(2, [], [])), [(0, 15)])
+        assert poll_summary(mut c) == .Ok([]) && !c.lost_progress
+        assert from.requests()? == [join_request("member-a")]
+        c.member.id = ""
+    }
+}
+
+test "in the old way, an old generation is a lost place" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = sink()
+        defer p.close()
+        let to = fake_broker(mut p.cluster, 1)?
+        defer to.close()
+        let c = classic(2, [0])
+        defer c.close()
+        let from = fake_broker(mut c.cluster, 1)?
+        defer from.close()
+        c.save_all_at = std.u64.MAX
+        c.positions[0].offset = 15
+        from.answer(metadata_with(TOPIC_ID, [1, 1]))
+        to.answer(ended_with(0))
+        from.answer(added([(0, ILLEGAL_GENERATION)]))
+        assert commit_both(mut p, mut c) == .Some(.Broker(ILLEGAL_GENERATION))
+        // A heartbeat would not get a new one.
+        assert from.requests()?[1] == saves(0, .Some(member(2, [], [])), [(0, 15)])
+        assert c.removed == .Some(.Broker(ILLEGAL_GENERATION)) && positions_of(c).is_empty()
+        c.member.id = ""
+    }
+}
+
 test "a consumer that lost its place cannot commit" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = sink()

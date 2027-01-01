@@ -9,6 +9,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 ### Added
 
 - **Add and remove controllers:** `Admin.add_voter` makes a controller a voter of the cluster, and `Admin.remove_voter` removes one, for example because its computer is broken. This needs Kafka 3.9 or newer. See "Add and remove controllers" in the README.
+- **Consumer groups with Kafka 3:** `ConsumerConfig.share_partitions` also works with Kafka 3.8 and 3.9, and with a Kafka 4 cluster where the new group protocol is turned off. Before, `open` failed there. Your code does not change, but these clusters stop all consumers of a group for a moment if one comes or goes. Java consumers with default settings can be in the same group. See "Share the partitions of a group" in the README.
 
 ### Fixed
 

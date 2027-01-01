@@ -31,7 +31,7 @@ priv fn test_access(trusted: kafka.Tls)
     }
     assert a.access_rules()?.is_empty()
     transactions_of_bob(mut a, mut bob)?
-    if can_share_partitions()? { group_settings_of_bob(mut a, mut bob)? }
+    if has_new_groups()? { group_settings_of_bob(mut a, mut bob)? }
     topic_code_after(mut bob, 0)?
 
     // The first rule for the topic takes the access away from bob.

@@ -1,7 +1,7 @@
 /// Both brokers restart, one after the other, while some producers, a queue and some consumers work.
 namespace broker_tests
 
-priv fn rolling_restart(can_share: bool)
+priv fn rolling_restart()
     needs {
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process,
         std.tasks.Tasks,
@@ -12,9 +12,9 @@ priv fn rolling_restart(can_share: bool)
     let c = open("restarts", "restarts", .Earliest, kafka.FetchLimits {})?
     defer c.close()
     // Two consumers in one group. The restarts also move the coordinator of the group.
-    let x = open_member("restarts-x", can_share)?
+    let x = open_member()?
     defer x.close()
-    let y = open_member("restarts-y", can_share)?
+    let y = open_member()?
     defer y.close()
     let p = open_producer()?
     defer p.close()
@@ -109,7 +109,7 @@ priv fn rolling_restart(can_share: bool)
     c.commit()?
     assert all_saved("restarts", 2)?
     // After the last number, one of the two can still have to read some numbers again.
-    while can_share && !all_saved("restarts-shared", 2)? {
+    while !all_saved("restarts-shared", 2)? {
         assert std.sys.Clock.now() < end
         let _ = use_numbers(mut x, mut from_group)?
         let _ = use_numbers(mut y, mut from_group)?
@@ -159,8 +159,7 @@ priv fn all_saved(group: str, partitions: u64) -> bool needs { std.sys.Process }
     saved.len() == partitions
 }
 
-/// Without `can_share`, each consumer has its own group.
-priv fn open_member(group: str, can_share: bool) -> kafka.Consumer
+priv fn open_member() -> kafka.Consumer
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error }
 {
@@ -168,8 +167,8 @@ priv fn open_member(group: str, can_share: bool) -> kafka.Consumer
         hosts: ["localhost:19093", "localhost:19092"],
         topics: [kafka.ConsumerTopic { name: "restarts" }],
         start: .Earliest,
-        group: .Some(if can_share { "restarts-shared" } else { group.clone() }),
-        share_partitions: can_share,
+        group: .Some("restarts-shared"),
+        share_partitions: true,
         limits: kafka.FetchLimits { max_wait_ms: 10 },
     })?
 }
