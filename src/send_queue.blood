@@ -93,8 +93,8 @@ pub fn SendQueue.close(move q: SendQueue)
     std.sync.Channel.close_drain(move producer) { move p => p.close() }
 }
 
-/// Adds a record, and does not wait for Kafka. If Kafka does not store it, `run` calls its `failed`
-/// function, and the next `flush` fails.
+/// Adds a record, and does not wait for Kafka. If the record does not get an offset, `run` calls its `failed` function,
+/// and the next `flush` fails. After some errors, Kafka can have the record, see `SendResult.offset`.
 ///
 /// It waits while the queue is full. Fails with `Closed` after `finish`, or if `run` ended.
 pub fn SendQueue.push(q: SendQueue, move record: ProducerRecord) fails { Error } {

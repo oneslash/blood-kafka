@@ -26,8 +26,8 @@ without C libraries. It has a producer, a consumer and an admin client.
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
-- **Kafka versions**: CI tests it with Kafka 3.8.1, 4.0.0 and 4.4.0, all with KRaft. Clusters with ZooKeeper are not
-  tested.
+- **Kafka versions**: CI tests it with Kafka 3.8.1, 3.9.1, 4.0.0, 4.1.1, 4.2.0 and 4.4.0, all with KRaft. Clusters with
+  ZooKeeper are not tested.
 
 Not supported: TLS 1.2, client certificates, OAuth and Kerberos.
 
@@ -183,8 +183,9 @@ pub fn main()
 }
 ```
 
-- `push` does not wait for Kafka. If Kafka does not store the record, `run` calls your function with it.
-  If the queue is full, `push` waits for free space.
+- `push` does not wait for Kafka. If the record does not get an offset, `run` calls your function with it. After some
+  errors, Kafka can have the record: `SendResult.offset` lists these errors. If the queue
+  is full, `push` waits for free space.
 - `send` waits until Kafka has the record, and returns its partition and offset. It is fast if many
   tasks call it at the same time.
 - `flush` waits until there is a result for all records before it, and fails if a `push` failed since
@@ -467,9 +468,9 @@ pub fn main()
   happen. `add_partitions` and `change_settings` have this too.
 - `delete_records([kafka.RecordsBefore { topic: "orders", partition: 0, offset: .Some(1000) }])` deletes all records
   before this offset. With `.None`, it deletes all records that the partition has now. This cannot be undone. Each
-  partition has its own result, also if a broker does not answer. After an error like `TimedOut` or `Closed`, Kafka can
-  have deleted the records. Then the same call again is safe with an offset, but with `.None` it can delete newer
-  records.
+  partition has its own result, also if a broker does not answer. After an error like `TimedOut`, `Closed` or `Broker(7)`,
+  Kafka can have deleted the records: `DeletedRecords.error` lists these errors. Then the same call again is safe with an
+  offset, if the topic is still the same one. With `.None`, it can delete newer records.
 - `metadata(["orders"])` returns the partitions of a topic, with their leader and the brokers that have a copy.
   `metadata([])` returns all topics.
 - `topic_settings(["orders"])` returns all settings of a topic. `is_own` is true if the topic has its own value and

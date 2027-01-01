@@ -623,6 +623,10 @@ fn Batch.use_answer(mut b: Batch, r: ProduceResponse) {
         return
     }
     let (code, offset) = found[0]
+    if code == 0 && offset < 0 {
+        b.failed(.Malformed, true)
+        return
+    }
     if code == 0 {
         b.result = .Ok(offset)
         b.done = true

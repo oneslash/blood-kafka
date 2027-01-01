@@ -164,10 +164,12 @@ test "the leader moves before it deletes records" {
         assert sent.len() == 2 && sent[1].1 == asked_to_delete([(0, 5)], 400).2
 
         // For the end of the partition, a new leader can have newer records.
-        one.answer(metadata_with(TOPIC_ID, [1]))
-        one.answer(records_deleted([(0, -1, NOT_LEADER)]))
-        assert a.delete_records([before(0, .None)])? == [refused_records(0, NOT_LEADER)]
-        assert one.requests()?.len() == 2
+        for code in [NOT_LEADER, UNKNOWN_TOPIC_OR_PARTITION, LEADER_NOT_AVAILABLE, UNKNOWN_SERVER_ERROR] {
+            one.answer(metadata_with(TOPIC_ID, [1]))
+            one.answer(records_deleted([(0, -1, code)]))
+            assert a.delete_records([before(0, .None)])? == [refused_records(0, code)]
+            assert one.requests()?.len() == 2
+        }
 
         // At the end of the time limit, the error code says why.
         for _ in 0..20 { one.answer(metadata_with(TOPIC_ID, [-1])) }
@@ -455,19 +457,19 @@ test "the last error says why the records are not deleted" {
             assert a.delete_records([before(0, .None)])? == [refused_records(0, second)]
             assert one.requests()?.len() == 2
         }
-        // The new metadata does not have the topic.
+        // The new metadata does not have the topic. The old leader can have deleted the records.
         let u = RecordsBefore { topic: "u", partition: 0, offset: .Some(5) }
         one.answer(metadata_of_two_topics())
         one.answer(b"\x00\x00\x00\x00\x00\x02\x02u\x02\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x00\x06\x00\x00\x00")
         one.answer(metadata_with(TOPIC_ID, [1]))
         let results = a.delete_records([u])?
-        assert results.len() == 1 && results[0].error == .Some(.Malformed) && one.requests()?.len() == 3
+        assert results.len() == 1 && results[0].error == .Some(.Broker(NOT_LEADER)) && one.requests()?.len() == 3
 
-        // The leader moves, and then there is no leader.
+        // The leader moves, and then there is no leader. The first one can have deleted the records.
         one.answer(metadata_with(TOPIC_ID, [1]))
         one.answer(records_deleted([(0, -1, NOT_LEADER)]))
         for _ in 0..9 { one.answer(metadata_with(TOPIC_ID, [-1])) }
-        assert a.delete_records([before(0, .Some(5))])? == [refused_records(0, LEADER_NOT_AVAILABLE)]
+        assert a.delete_records([before(0, .Some(5))])? == [refused_records(0, NOT_LEADER)]
         let _ = one.requests()?
 
         // The new leader does not answer, so it can have deleted the records.
@@ -476,5 +478,60 @@ test "the last error says why the records are not deleted" {
         one.answer(metadata_with(TOPIC_ID, [1]))
         assert a.delete_records([before(0, .Some(5))])? == [no_answer(0, .TimedOut)]
         assert one.requests()?.len() == 4
+    }
+}
+
+test "the error of a new try does not hide that Kafka can have deleted the records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // After 1, 29 and 44, this try did nothing. After the others, also this one can have deleted the records.
+        for (second, want) in [
+            (1i16, NOT_LEADER), (29, NOT_LEADER), (POLICY_VIOLATION, NOT_LEADER),
+            (REQUEST_TIMED_OUT, REQUEST_TIMED_OUT), (UNKNOWN_SERVER_ERROR, UNKNOWN_SERVER_ERROR),
+            (KAFKA_STORAGE_ERROR, KAFKA_STORAGE_ERROR),
+        ] {
+            one.answer(metadata_with(TOPIC_ID, [1]))
+            one.answer(records_deleted([(0, -1, NOT_LEADER)]))
+            one.answer(metadata_with(TOPIC_ID, [1]))
+            one.answer(records_deleted([(0, -1, second)]))
+            assert a.delete_records([before(0, .Some(5))])? == [refused_records(0, want)]
+            assert one.requests()?.len() == 4
+        }
+        // The new leader does not get the request.
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        a.cluster.peers[1].conn.apis = []
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(records_deleted([(0, -1, NOT_LEADER)]))
+        one.answer(metadata_with(TOPIC_ID, [2]))
+        assert a.delete_records([before(0, .Some(5))])? == [refused_records(0, NOT_LEADER)]
+        assert one.requests()?.len() == 3 && two.requests()?.is_empty()
+    }
+}
+
+test "a topic that is created again keeps its records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let other_id = TOPIC_ID
+        other_id[0] ^= 1
+        // The leader of the old topic can have deleted its records.
+        for code in [NOT_LEADER, UNKNOWN_TOPIC_OR_PARTITION] {
+            one.answer(metadata_with(TOPIC_ID, [1]))
+            one.answer(records_deleted([(0, -1, code)]))
+            one.answer(metadata_with(other_id, [1]))
+            assert a.delete_records([before(0, .Some(5))])? == [refused_records(0, code)]
+            assert one.requests()?.len() == 3
+        }
+        // The old topic had no leader, so Kafka did nothing.
+        one.answer(metadata_with(TOPIC_ID, [-1]))
+        one.answer(metadata_with(other_id, [1]))
+        assert a.delete_records([before(0, .None)])? == [refused_records(0, UNKNOWN_TOPIC_OR_PARTITION)]
+        assert one.requests()?.len() == 2
     }
 }

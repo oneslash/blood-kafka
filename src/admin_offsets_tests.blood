@@ -431,8 +431,8 @@ test "errors when offsets are deleted" {
         one.answer(all_saved([], 30))
         assert delete_error_of(mut a, ["t"]) == .Some(.Broker(30))
         assert one.requests()?.len() == 2
-        // Errors for the group. With 68, its members are not consumers. After 7, 15 and 16, it can be done.
-        for code in [30i16, 68, 69, REQUEST_TIMED_OUT, COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR] {
+        // Errors for the group. With 68, its members are not consumers. After -1, 7, 15 and 16, it can be done.
+        for code in [30i16, 68, 69, UNKNOWN_SERVER_ERROR, REQUEST_TIMED_OUT, COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR] {
             one.answer(coordinators([("g", 1, 0)]))
             one.answer(all_saved([("t", 0, 5, 0), ("t", 1, 5, 0)], 0))
             one.answer(coordinators([("g", 1, 0)]))

@@ -462,6 +462,10 @@ test "after these errors, Kafka can have the records" {
             b.use_answer(ProduceResponse.decode(13, response(1, produced(TOPIC_ID, [(0, code, offset)]))[4..])?)
             assert b.unknown == unknown && b.result == .Err(.Broker(code))
         }
+        // No error, but also no offset.
+        let b = p.new_batch(0, PartitionLeader { partition: 0, leader: 1 })
+        b.use_answer(ProduceResponse.decode(13, response(1, produced(TOPIC_ID, [(0, 0, -1)]))[4..])?)
+        assert b.unknown && b.result == .Err(.Malformed)
     }
 }
 
