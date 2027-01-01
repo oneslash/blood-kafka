@@ -608,7 +608,8 @@ for q in admin.quotas(kafka.QuotaFilter { user: .Some(.Name("billing")) })? {
 - A client over its limit gets no error. Kafka tells it how long to wait, and does not read its next request before
   that. This client then waits before it sends, and asks another broker if it can. If the wait is longer than
   `connection.timeout_ms`, calls fail with `TimedOut`, so do not set very small limits. `Consumer.poll` does not fail:
-  it reads only from the other brokers, or returns no records.
+  it reads only from the other brokers, or returns no records. A consumer with a group can then open one more
+  connection to the coordinator, because Kafka removes a member that does not send its heartbeats in time.
 - Two limits are different. Over the `controller_mutation_rate`, the client waits too, but Kafka also does not create or
   delete the topic or the partitions, and the result has the code 89. Try it again later. Over the
   `connection_creation_rate`, Kafka closes the new connection after some time.

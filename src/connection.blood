@@ -668,7 +668,7 @@ priv fn Connection.send_request(mut c: Connection, move request: std.bytes.Bytes
     let size = request.len() - 4
     if size > std.i32.MAX.to_u64() { fail .InvalidInput }
     request.put_u32_be(0, size.to_u32())
-    c.wait_for_broker(c.deadline(0))?
+    wait_for_broker(c.quiet_until, c.deadline(0))?
     let deadline = c.deadline(wait_ms)
     // The broker gets nothing, so the connection is still usable.
     if std.sys.Clock.now() >= deadline { fail .TimedOut }
@@ -682,13 +682,13 @@ priv fn Connection.send_request(mut c: Connection, move request: std.bytes.Bytes
     Sent { id, api_key: std.bytes.load_u16_be(request.view_of(), 4).to_i16(), deadline }
 }
 
-/// Waits until Kafka reads requests again. If this is not before `until`, it fails at once with `TimedOut`. Kafka got
-/// nothing, and the connection is still usable.
-fn Connection.wait_for_broker(c: Connection, until: u64) needs { std.sys.Clock } fails { Error } {
-    if std.sys.Clock.now() >= c.quiet_until { return }
-    if c.quiet_until >= until { fail .TimedOut }
-    sleep_until(c.quiet_until)
+/// Waits until `end`, when Kafka reads requests again. If this is not before `until`, it fails at once with `TimedOut`.
+/// Kafka got nothing, and the connection is still usable.
+fn wait_for_broker(end: u64, until: u64) needs { std.sys.Clock } fails { Error } {
+    if std.sys.Clock.now() >= end { return }
+    if end < until { sleep_until(end) }
     if std.tasks.scope_cancelled() { fail .Closed }
+    if end >= until { fail .TimedOut }
 }
 
 /// `quiet_until`, or when to stop using the connection if that is earlier.

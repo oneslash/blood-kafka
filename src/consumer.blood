@@ -185,6 +185,8 @@ pub linear struct Consumer {
     priv retry: bool,
     /// When to get new metadata.
     priv valid_until: u64,
+    /// The last `poll` needed new metadata, but no broker did read requests then.
+    priv metadata_is_late: bool = false,
     /// Without `network`.
     priv stats: ConsumerStats = ConsumerStats {},
 }
@@ -274,7 +276,7 @@ fn Consumer.close_until(move c: Consumer, until: u64)
         save_all_at: _, max_records_bytes: _, isolation: _, share: _, member: _, first_partitions: _, group_fails_at: _,
         group_try_at: _, removed: _, lost_progress: _,
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
-        retry: _, valid_until: _, stats: _,
+        retry: _, valid_until: _, metadata_is_late: _, stats: _,
     } = move c
     cluster.close()
 }
@@ -340,13 +342,23 @@ priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> V
     // No leader reads a request now, because this client is over a limit. This is not a problem.
     let quiet = c.quiet_until()
     sleep_until(std.num.min(quiet, wait_until))
+    if std.tasks.scope_cancelled() { fail PollError { error: .Closed, partition: .None } }
     if std.sys.Clock.now() < quiet { return [] }
 
+    let was_late = c.metadata_is_late
+    if was_late {
+        c.metadata_is_late = false
+        c.refresh(until) catch { e => c.report(e, .None) }
+    }
     c.retry = std.sys.Clock.now() >= c.valid_until
     let records: Vec<PartitionRecords> = []
     // A leader that does not answer leaves time to find the new one.
     c.poll_once(mut records, wait_until, until - c.timeout_ns() / 2)
-    if c.retry {
+    if c.retry && !c.cluster.can_ask() {
+        // No broker can answer now, so the next `poll` starts with new metadata. If this does not help, it fails.
+        c.metadata_is_late = true
+        if !was_late && c.problem is .Some(p) && can_retry(p.error) { c.problem = .None }
+    } else if c.retry {
         c.problem = .None
         try {
             c.refresh(until)?
@@ -358,9 +370,11 @@ priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> V
 }
 
 /// When the first of the leaders reads the next request. This can be in the past.
-priv fn Consumer.quiet_until(c: Consumer) -> u64 {
+priv fn Consumer.quiet_until(mut c: Consumer) -> u64 needs { std.sys.Poll, std.sys.Clock } {
     let first = NO_LIMIT
-    for p in c.positions { first = std.num.min(first, c.cluster.leader_quiet_until(p.leader)) }
+    let ids: Vec<i32> = []
+    for p in c.positions { if !ids.contains(p.leader) { ids.push(p.leader) } }
+    for id in ids { first = std.num.min(first, c.cluster.leader_quiet_until(id)) }
     if first == NO_LIMIT { 0 } else { first }
 }
 
@@ -802,10 +816,12 @@ priv fn Consumer.leaders(mut c: Consumer, has_offset: bool) -> Vec<i32> {
 }
 
 /// Same as `leaders`, without those that do not read requests now, because this client is over a limit.
-priv fn Consumer.reading_leaders(mut c: Consumer, has_offset: bool) -> Vec<i32> needs { std.sys.Clock } {
-    let ids = c.leaders(has_offset)
+priv fn Consumer.reading_leaders(mut c: Consumer, has_offset: bool) -> Vec<i32>
+    needs { std.sys.Poll, std.sys.Clock }
+{
+    let ids: Vec<i32> = []
     let now = std.sys.Clock.now()
-    ids.retain { id => c.cluster.leader_quiet_until(id) <= now }
+    for id in c.leaders(has_offset) { if c.cluster.leader_quiet_until(id) <= now { ids.push(id) } }
     ids
 }
 
@@ -1072,7 +1088,7 @@ priv fn Consumer.coordinator_peer(mut c: Consumer, group: str, until: u64) -> u6
 {
     if c.coordinator is .None { c.coordinator = .Some(c.cluster.find_coordinator(.Group, group, until)?) }
     let .Some(a) = c.coordinator.clone() else { fail .Broker(COORDINATOR_NOT_AVAILABLE) }
-    c.cluster.peer(a, until)?
+    c.cluster.group_peer(a, until)?
 }
 
 /// After an error of a group request. Fails with `e` if it is not useful to try again.
@@ -1132,12 +1148,6 @@ priv fn Consumer.update_group(mut c: Consumer, until: u64) -> Option<Error>
     if !c.share { return .None }
     c.removed = .None
     if std.sys.Clock.now() < c.group_try_at { return .None }
-    // The coordinator does not read a request now, because this client is over a limit.
-    if c.coordinator is .Some(a) && c.cluster.quiet_until(a) > std.sys.Clock.now() {
-        c.group_try_at = c.cluster.quiet_until(a)
-        c.member.heartbeat_at = std.num.max(c.member.heartbeat_at, c.group_try_at)
-        return .None
-    }
     let done: Result<(), Error> = try { .Ok(c.follow_group(until)?) } catch { e => .Err(e) }
     let .Err(e) = done else {
         c.group_fails_at = NO_LIMIT

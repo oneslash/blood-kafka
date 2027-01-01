@@ -19,6 +19,8 @@ priv struct Node {
 priv linear struct Peer {
     address: Address,
     conn: Connection,
+    /// Only for the requests to the coordinator of a group, see `group_peer`.
+    for_group: bool = false,
 }
 
 /// The brokers of a cluster, with open connections to some of them. Close it with `close`.
@@ -27,7 +29,7 @@ linear struct Cluster {
     /// From the caller. The metadata has the others.
     hosts: Vec<Address>,
     nodes: Vec<Node>,
-    /// At most one connection for each address.
+    /// At most one connection for each address, and one more for the group.
     peers: Vec<Peer>,
     /// Without the requests and the bytes of the connections in `peers`.
     stats: NetworkStats = NetworkStats {},
@@ -106,7 +108,7 @@ fn Cluster.any(mut c: Cluster, until: u64) -> u64
     fails { Error }
 {
     let last: Option<Error> = .None
-    let all = c.addresses()
+    let all = c.addresses(until)
     for n in 0..all.len() {
         try { return c.peer(all[n], share(until, all.len() - n))? } catch { e => last = .Some(clearer(last, e)) }
     }
@@ -130,7 +132,7 @@ fn Cluster.metadata(mut c: Cluster, names: [str], until: u64, only_brokers: bool
     fails { Error }
 {
     let last: Option<Error> = .None
-    let all = c.addresses()
+    let all = c.addresses(until)
     for n in 0..all.len() {
         try {
             let i = c.peer(all[n], share(until, all.len() - n))?
@@ -150,7 +152,7 @@ fn Cluster.init_producer_id(mut c: Cluster, until: u64) -> Sequence
     fails { Error }
 {
     let last: Option<Error> = .None
-    let all = c.addresses()
+    let all = c.addresses(until)
     for n in 0..all.len() {
         let asked = false
         try {
@@ -174,7 +176,7 @@ fn Cluster.find_coordinator(mut c: Cluster, of: CoordinatorOf, key: str, until: 
     fails { Error }
 {
     let last: Option<Error> = .None
-    let all = c.addresses()
+    let all = c.addresses(until)
     for n in 0..all.len() {
         try {
             let i = c.peer(all[n], share(until, all.len() - n))?
@@ -254,34 +256,62 @@ fn Cluster.ask_all<T>(
     all
 }
 
-/// For questions that each broker can answer. The open connections are first. The brokers that do not read requests
-/// now, because the client is over a limit, are last.
-fn Cluster.addresses(mut c: Cluster) -> Vec<Address> needs { std.sys.Poll, std.sys.Clock } {
+/// For questions that each broker can answer. The open connections are first.
+///
+/// If this client is over a limit, some brokers do not read requests now. They are last, and those that do not read
+/// before `until` are only there if there is no other broker.
+fn Cluster.addresses(mut c: Cluster, until: u64) -> Vec<Address> needs { std.sys.Poll, std.sys.Clock } {
     c.check_peers()
     let now = std.sys.Clock.now()
     let all: Vec<Address> = []
-    let quiet: Vec<Address> = []
+    let quiet: Vec<(u64, Address)> = []
     for p in c.peers {
-        if !p.conn.usable { continue }
-        if p.conn.quiet_until > now { quiet.push(p.address.clone()) } else { all.push(p.address.clone()) }
+        if !p.conn.usable || p.for_group { continue }
+        let end = p.conn.quiet_until_at_most()
+        if end > now { quiet.push((end, p.address.clone())) } else { all.push(p.address.clone()) }
     }
-    for n in c.nodes { if !all.contains(n.address) && !quiet.contains(n.address) { all.push(n.address.clone()) } }
-    for a in c.hosts { if !all.contains(a) && !quiet.contains(a) { all.push(a.clone()) } }
-    all.append_move(move quiet)
+    quiet.sort_by { x, y => x.0.cmp(y.0) }
+    let known = all.clone()
+    for (_, a) in quiet { known.push(a.clone()) }
+    let others: Vec<Address> = []
+    for n in c.nodes { others.push(n.address.clone()) }
+    for a in c.hosts { others.push(a.clone()) }
+    for a in others {
+        if known.contains(a) { continue }
+        all.push(a.clone())
+        known.push(a.clone())
+    }
+    for (end, a) in quiet { if end < until || all.is_empty() { all.push(a.clone()) } }
     all
 }
 
 /// When Kafka reads the next request to this address. This can be in the past, and it is 0 without a connection. If the
 /// connection is too old before that, the next request gets a new one.
-fn Cluster.quiet_until(c: Cluster, a: Address) -> u64 {
-    let .Some(i) = c.peers.find_index { p => p.address == a } else { return 0 }
-    if c.peers[i].conn.usable { c.peers[i].conn.quiet_until_at_most() } else { 0 }
+fn Cluster.quiet_until(mut c: Cluster, a: Address) -> u64 needs { std.sys.Poll, std.sys.Clock } {
+    let .Some(i) = c.peer_index(a, false) else { return 0 }
+    let end = c.peers[i].conn.quiet_until_at_most()
+    if end <= std.sys.Clock.now() { return end }
+    // The broker can close the connection in this time, for example because it stops.
+    c.peers[i].conn.check()
+    if c.peers[i].conn.usable { end } else { 0 }
 }
 
 /// Same as `quiet_until`, for the broker with this `node_id`.
-fn Cluster.leader_quiet_until(c: Cluster, id: i32) -> u64 {
+fn Cluster.leader_quiet_until(mut c: Cluster, id: i32) -> u64 needs { std.sys.Poll, std.sys.Clock } {
     let .Some(i) = c.nodes.find_index { n => n.id == id } else { return 0 }
-    c.quiet_until(c.nodes[i].address)
+    let a = c.nodes[i].address.clone()
+    c.quiet_until(a)
+}
+
+/// At least one broker reads requests now, or we do not know it yet.
+fn Cluster.can_ask(mut c: Cluster) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let all = c.addresses(NO_LIMIT)
+    // Those that do not read are last.
+    all.is_empty() || c.quiet_until(all[0]) <= std.sys.Clock.now()
+}
+
+priv fn Cluster.peer_index(c: Cluster, a: Address, for_group: bool) -> Option<u64> {
+    c.peers.find_index { p => p.for_group == for_group && p.address == a }
 }
 
 /// Finds the connections that are not usable any more.
@@ -301,31 +331,62 @@ fn Cluster.peer(mut c: Cluster, a: Address, until: u64) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    c.open_peer(a, false, until)?
+}
+
+/// Same as `peer`, for the requests of a consumer to the coordinator of its group.
+///
+/// If Kafka does not read the first connection for some time, for example after a large fetch, this opens a second one.
+/// The member must send its heartbeats in time, or Kafka removes it. The Java client always has two connections.
+fn Cluster.group_peer(mut c: Cluster, a: Address, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    // The coordinator can move.
+    for i in 0..c.peers.len() {
+        if c.peers[i].for_group && c.peers[i].address != a {
+            c.drop_peer(i)
+            break
+        }
+    }
+    let has_own = c.peer_index(a, true) is .Some(_)
+    c.open_peer(a, has_own || c.quiet_until(a) > std.sys.Clock.now(), until)?
+}
+
+priv fn Cluster.open_peer(mut c: Cluster, a: Address, for_group: bool, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
     // The callers try all brokers.
     if std.tasks.scope_cancelled() { fail .Closed }
-    if c.peers.find_index({ p => p.address == a }) is .Some(i) {
+    if c.peer_index(a, for_group) is .Some(i) {
         c.peers[i].conn.check()
         if c.peers[i].conn.usable && c.peers[i].conn.quiet_until > std.sys.Clock.now() {
-            c.peers[i].conn.wait_for_broker(until)?
+            // This can also be the time when the connection gets too old.
+            wait_for_broker(c.peers[i].conn.quiet_until_at_most(), until)?
             c.peers[i].conn.check()
         }
         if c.peers[i].conn.usable {
             c.peers[i].conn.until = until
             return i
         }
-        let broken: Option<Peer> = try { .Some(c.peers.swap_remove(i)?) } catch { std.NotFound {} => .None }
-        if move broken is .Some(p) {
-            c.stats.add(p.conn)
-            close_peer(move p)
-        }
+        c.drop_peer(i)
     }
     let conn = Connection.connect_until(a.host, a.port, c.config, until) catch { e => {
         c.stats.failed_connections += 1
         fail e
     } }
     c.stats.connections += 1
-    c.peers.push_linear(Peer { address: a.clone(), conn: move conn })
+    c.peers.push_linear(Peer { address: a.clone(), conn: move conn, for_group })
     c.peers.len() - 1
+}
+
+priv fn Cluster.drop_peer(mut c: Cluster, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let old: Option<Peer> = try { .Some(c.peers.swap_remove(i)?) } catch { std.NotFound {} => .None }
+    if move old is .Some(p) {
+        c.stats.add(p.conn)
+        close_peer(move p)
+    }
 }
 
 fn Cluster.network_stats(c: Cluster) -> NetworkStats {
@@ -335,7 +396,7 @@ fn Cluster.network_stats(c: Cluster) -> NetworkStats {
 }
 
 priv fn close_peer(move p: Peer) needs { std.sys.Net, std.sys.Poll } {
-    let Peer { address: _, conn } = move p
+    let Peer { address: _, conn, for_group: _ } = move p
     conn.close()
 }
 
@@ -411,7 +472,7 @@ fn Cluster.connect_all(mut c: Cluster, all: [Address], until: u64) -> Vec<Result
             connected.push(.Err(e))
         } else if std.tasks.scope_cancelled() {
             connected.push(.Err(.Closed))
-        } else if c.peers.find_index({ p => p.address == all[n] }) is .Some(i) {
+        } else if c.peer_index(all[n], false) is .Some(i) {
             c.peers[i].conn.until = until
             connected.push(.Ok(i))
         } else {

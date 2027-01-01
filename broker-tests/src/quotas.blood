@@ -152,7 +152,7 @@ priv fn kafka_slows_down(mut a: kafka.Admin)
 
 /// `poll` returns no records while Kafka lets the consumer wait, and has no problem. It loses no records.
 priv fn poll_waits(mut a: kafka.Admin)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
     fails { kafka.Error }
 {
     let slow = kafka.QuotaChange { target: .Client(.Name("slow")), set: [("consumer_byte_rate", 50_000.0)] }
@@ -163,6 +163,7 @@ priv fn poll_waits(mut a: kafka.Admin)
         hosts: ["localhost:19092"],
         topics: [kafka.ConsumerTopic { name: "quotas" }],
         start: .Earliest,
+        group: .Some("slow"),
         connection: kafka.Config { client_id: "slow" },
     })?
     defer c.close()
@@ -173,7 +174,13 @@ priv fn poll_waits(mut a: kafka.Admin)
         assert std.sys.Clock.now() - start < 60_000_000_000
         let before = c.stats().network.requests
         let records = c.poll() catch { e => fail e.error }
-        if records.is_empty() && c.stats().network.requests == before { waits += 1 }
+        if records.is_empty() {
+            if c.stats().network.requests == before { waits += 1 }
+            // The group does not wait for the leader.
+            let commit_start = std.sys.Clock.now()
+            c.commit()?
+            assert std.sys.Clock.now() - commit_start < 2_000_000_000
+        }
         for p in records {
             for n in 0..p.records.len() {
                 assert p.records.record(n).offset == next
@@ -186,6 +193,7 @@ priv fn poll_waits(mut a: kafka.Admin)
         }
     }
     assert c.stats().problems == 0 && c.stats().network.throttle_ms > 0
+    check_groups(a.delete_groups(["slow"]), [(0, "slow")])
     let none = kafka.QuotaChange { target: slow.target.clone(), reset: ["consumer_byte_rate"] }
     quotas_work(a.change_quotas([none.clone()])?, [none.clone()])
     let _ = quotas_after(mut a, kafka.QuotaFilter {}, [])?
