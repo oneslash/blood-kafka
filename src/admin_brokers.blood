@@ -165,6 +165,7 @@ fn Admin.change_settings_of(
         match found {
             .Ok(i) => {
                 a.cluster.peers[i].conn.until = until
+                let _ = a.cluster.peers[i].conn.work_ms()? // fails if there is no time for an answer
                 let frame = a.cluster.peers[i].conn.ask(INCREMENTAL_ALTER_CONFIGS, 1, 1, w.view_of())?
                 return decode_broker_change(kind, name, frame)?
             }

@@ -155,6 +155,15 @@ test "wrong input for a voter" {
     }
 }
 
+/// A change of a setting of all brokers.
+priv fn change_for_all(mut a: Admin) -> Result<Option<AdminError>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        .Ok(a.change_broker_settings(BrokerChange { broker: .None, set: [("log.cleaner.threads", "2")] })?)
+    } catch { e => .Err(e) }
+}
+
 /// Makes this server a controller, as if it came from the `hosts`.
 priv fn becomes_controller(mut a: Admin, peer: u64) {
     a.cluster.peers[peer].conn.apis.retain { api => api.api_key != METADATA }
@@ -282,10 +291,7 @@ test "a setting for all brokers goes to the active controller" {
         one.answer(quorum_answer(2, 0, NOT_LEADER))
         two.answer(quorum_answer(2, 0, 0))
         // The answer does not matter here.
-        let result: Result<Option<AdminError>, Error> = try {
-            .Ok(a.change_broker_settings(BrokerChange { broker: .None, set: [("log.cleaner.threads", "2")] })?)
-        } catch { e => .Err(e) }
-        assert result == .Err(.TimedOut)
+        assert change_for_all(mut a) == .Err(.TimedOut)
         assert asked_for(one)? == [DESCRIBE_QUORUM]
         assert asked_for(two)? == [DESCRIBE_QUORUM, INCREMENTAL_ALTER_CONFIGS]
     }
@@ -300,6 +306,7 @@ test "no time for the answer to a change" {
         a.cluster.config.timeout_ms = 1
         assert remove_voter_result(mut a, 1, DIRECTORY) == .Err(.TimedOut)
         assert add_voter_result(mut a, 1, DIRECTORY, [voter_listener("C", "h", 1)]) == .Err(.TimedOut)
+        assert change_for_all(mut a) == .Err(.TimedOut)
         assert one.requests()?.is_empty()
     }
 }
