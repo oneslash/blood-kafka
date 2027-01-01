@@ -189,7 +189,7 @@ priv fn metadata_with(topic_id: [u8; 16], leaders: [i32], topic: str = "t") -> V
         write_i16(mut w, 0)
         write_i32(mut w, i.to_i32())
         write_i32(mut w, leaders[i])
-        write_i32(mut w, 0)
+        write_i32(mut w, -1) // no leader epoch
         w.push_bytes(b"\x01\x01\x01\x00")
     }
     w.push_bytes(b"\x80\x00\x00\x00\x00\x00\x00\x00")
@@ -210,7 +210,7 @@ priv fn offsets_answer(api_key: i16, partitions: [(i32, i16, i64)]) -> Vec<u8> {
         if api_key == LIST_OFFSETS { write_i64(mut w, 0) }
         if api_key != OFFSET_COMMIT {
             write_i64(mut w, offset)
-            write_i32(mut w, 0)
+            write_i32(mut w, -1) // no leader epoch
         }
         if api_key == OFFSET_FETCH {
             write_null(mut w)

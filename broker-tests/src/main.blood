@@ -105,6 +105,8 @@ pub fn broker_tests.main()
     passed("a broker freezes, and the producer and the consumer still use the other broker in time")
     provide { std.tasks.PoolTasks } { rolling_restart(can_share)? }
     passed("both brokers restart, no send fails, and Kafka has each record one time")
+    records_are_lost()?
+    passed("a broker loses records, and the consumer says it and reads the new ones")
 
     // The restart closed the first connection.
     let next = kafka.Connection.connect(HOST, PORT, kafka.Config { timeout_ms: 20_000 })?

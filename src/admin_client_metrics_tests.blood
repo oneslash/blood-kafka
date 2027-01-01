@@ -39,6 +39,8 @@ test "the names of the subscriptions in an answer" {
     let refused = with_id(b"\x00\x00\x00\x00\x00\x00\x1f\x01\x00")
     assert decoded_subscriptions(refused) == .Err(.Broker(31))
     for n in 0..refused.len() { assert decoded_subscriptions(refused[0..n]) is .Err(e) && !(e is .Broker(_)) }
+    refused.push(0)
+    assert decoded_subscriptions(refused) == .Err(.Malformed)
     // No list, a subscription without a name, and a name that is not text.
     for rest in [b"\x00\x00".to_vec(), b"\x02\x00\x00\x00".to_vec(), b"\x02\x02\xff\x00\x00".to_vec()] {
         let wrong = b"\x00\x00\x00\x00\x00\x00\x00".to_vec()

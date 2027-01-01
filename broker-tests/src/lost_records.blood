@@ -1,0 +1,85 @@
+/// Broker 2 loses records that our consumers already read, and gets other records with the same offsets.
+namespace broker_tests
+
+priv fn records_are_lost()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    // Only broker 2 has this topic.
+    create_topics("2", "lost")?
+    let folder: str = {
+        let a = open_admin("localhost:19093")?
+        defer a.close()
+        let _ = leaders_after(mut a, "lost", 1)?
+        let dirs = a.log_dirs(2)?
+        assert dirs.len() == 1
+        "${dirs[0].path}/lost-0"
+    }
+    let p = open_producer()?
+    defer p.close()
+    let c = open("lost", "lost", .Earliest, kafka.FetchLimits {})?
+    defer c.close()
+    let _ = send_numbers(mut p, "lost", 1, 10)?
+    let _ = in_broker_2("cp -r ${folder} /tmp/lost")?
+    let _ = send_numbers(mut p, "lost", 11, 20)?
+    assert read(mut c, 20)? == numbers(1, 20)
+    c.commit()?
+
+    // The broker comes back with the first 10 records, as after a problem with its disk.
+    let _ = in_broker_2("rm -r ${folder} && cp -r /tmp/lost ${folder}")?
+    let _ = docker(["compose", "kill", "kafka2"])?
+    let _ = docker(["compose", "up", "--detach", "--wait"])?
+    let again = open_producer()?
+    defer again.close()
+    let results = send_numbers(mut again, "lost", 21, 45)?
+    assert results[0].offset == .Ok(10)
+
+    // Without an error, both would continue at offset 20, and nobody would see the numbers 21 to 30.
+    let next = open("lost", "lost", .Earliest, kafka.FetchLimits {})?
+    defer next.close()
+    finds_lost_records(mut next)?
+    finds_lost_records(mut c)?
+    c.commit()?
+    let last = open("lost", "lost", .Earliest, kafka.FetchLimits {})?
+    defer last.close()
+    let _ = send_numbers(mut again, "lost", 46, 50)?
+    assert read(mut last, 5)? == numbers(46, 50)
+    all_in_sync()?
+}
+
+/// The position is 20, and the first lost record had the offset 10.
+priv fn finds_lost_records(mut c: kafka.Consumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.PollError }
+{
+    let end = std.sys.Clock.now() + 20 * SECOND
+    let found: Option<kafka.PollError> = .None
+    while found is .None {
+        assert std.sys.Clock.now() < end
+        try { assert c.poll()?.is_empty() } catch { e => {
+            if e.error == .LostRecords {
+                found = .Some(e)
+            } else {
+                // The restart closed its connections.
+                assert e.error is .Broker(_) | .Closed | .Io(_)
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+        } }
+    }
+    assert found is .Some(e) && e.partition == .Some(kafka.PartitionPosition { topic: "lost", partition: 0, offset: 10 })
+    assert read(mut c, 25)? == numbers(21, 45)
+}
+
+priv fn in_broker_2(script: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    docker(["compose", "exec", "-T", "kafka2", "sh", "-c", script.clone()])?
+}
+
+/// Waits until broker 2 has all records, and makes each preferred broker the leader again. The next checks need this.
+priv fn all_in_sync() needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    let end = std.sys.Clock.now() + 60 * SECOND
+    while !in_container("${TOOLS}/kafka-topics.sh ${SERVER} --describe --under-replicated-partitions")?.is_empty() {
+        assert std.sys.Clock.now() < end
+    }
+    let elect = "--election-type preferred --all-topic-partitions"
+    let _ = in_container("${TOOLS}/kafka-leader-election.sh ${SERVER} ${elect}")?
+}

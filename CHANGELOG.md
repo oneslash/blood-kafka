@@ -21,6 +21,8 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 ### Fixed
 
+- **Lost records:** Kafka can lose records, for example if a disk breaks, or if a broker without the newest records had to become the leader. Before, a consumer that already read them continued at its old offset and skipped the new records with the lost offsets, without an error. Now `Consumer.poll` fails one time with the new error `LostRecords`, and then continues at the first lost offset. `Consumer.commit` and `Producer.commit_with_offsets` save what the next consumer needs to find this too. In the API for single requests, `FetchPartitionRequest` has `last_epoch` and `leader_epoch`, and `FetchPartition` has `diverging` and is not `Copy` any more.
+- A consumer does not go back to an old leader if a broker answers with old metadata.
 - If Kafka gives an error code and then no broker answers until the time limit, the functions of `Admin` return this code. Before, it could fail with `TimedOut`, for example after a change of the settings of a broker that is down. This looked as if Kafka could have made the change.
 - The same for `Producer.send` while it gets the metadata and the producer ID, for `Consumer.open` while it waits for the group, and for `Consumer.keep_alive`. For example, `Broker(14)` is not replaced by a later `TimedOut`. After `Consumer.commit`, the last error is still the result, because Kafka can have saved the offsets.
 - `Admin.delete_groups`, `Admin.set_group_offsets` and `Admin.delete_group_offsets`: if a group moves, Kafka can have made the change (`Broker(16)`). If Kafka refuses the new try, for example with `Broker(30)`, this does not replace the result any more. It looked as if nothing changed.

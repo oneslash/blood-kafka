@@ -20,12 +20,13 @@ pub struct MetricsChange {
     ///
     /// - `metrics`: the metrics that the clients send, as the starts of their names with commas between them, for
     ///   example `org.apache.kafka.producer.`. `*` means all. Without it, the clients send nothing for this subscription.
-    /// - `interval.ms`: how often they send them, from 100 to 3600000. The default is 300000 (5 minutes).
+    /// - `interval.ms`: how often they send them, from 100 to 3600000. The default is 300000 (5 minutes). Kafka saves a
+    ///   longer time, but the clients still send every 5 minutes.
     /// - `match`: which clients do this, as regular expressions with commas between them, for example
     ///   `client_id=billing.*`. Each one must fit the whole value, and a client must fit all of them. Without it, all
     ///   clients do it. The names are `client_id`, `client_instance_id`, `client_software_name`,
     ///   `client_software_version`, `client_source_address` and `client_source_port`. Use each name only one time: if
-    ///   not, Kafka only uses the last one. An expression cannot have a comma or `=`.
+    ///   not, Kafka refuses the change or only uses the last one. An expression cannot have a comma or `=`.
     pub set: Vec<(str, str)> = [],
     /// The names of the settings that get their default again. A subscription without own settings does not exist any
     /// more, so all three names here delete it.
