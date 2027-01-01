@@ -25,7 +25,7 @@ without C libraries. It has a producer, a consumer and an admin client.
   brokers, and it finds open transactions and ends those that hang.
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
-- **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
+- **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and OAUTHBEARER.
 - **Kafka versions**: CI tests it with Kafka 3.8.1, 3.9.1, 4.0.0, 4.1.1, 4.2.0 and 4.4.0, all with KRaft. Clusters with
   ZooKeeper are not tested.
 
@@ -1056,6 +1056,21 @@ connection: kafka.Config {
 
 Kafka can end each login after some time (`connections.max.reauth.ms`). If this time is almost over, the client logs in
 again on the same connection before its next request. If this is not possible, it opens a new connection.
+
+With OAUTHBEARER, the password is a token from another service. Your program gets the token, for example with an HTTP
+request:
+
+```blood
+login: .Some(kafka.Login { mechanism: .OAuthBearer, password: std.Redacted.new(token) }),
+```
+
+- A token is only good for some time. Get a new one before 80% of this time is over, and give it to each client:
+  `consumer.set_login(login)`. This sends nothing. The open connections use it for their next login.
+- `Consumer`, `ShareConsumer`, `Producer`, `SendQueue`, `Admin` and `Connection` have `set_login`. It also works for a
+  new password, but not for a client that was opened without a login.
+- After the end of the token, requests fail with `Broker(58)` until the client has a new one. A `Connection` is not
+  usable after this error, so connect again.
+- Some services need more names and values, for example `logicalCluster`. Put them in `extensions`.
 
 ## More control
 

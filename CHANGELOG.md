@@ -8,11 +8,13 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 ### Added
 
+- **Logins with a token (OAUTHBEARER):** `Login` has the mechanism `.OAuthBearer` and `extensions`. All clients and `Connection` have `set_login`, so a new token or password needs no new client, and the open connections keep working. See "TLS and login" in the README.
 - **Add and remove controllers:** `Admin.add_voter` makes a controller a voter of the cluster, and `Admin.remove_voter` removes one, for example because its computer is broken. This needs Kafka 3.9 or newer. See "Add and remove controllers" in the README.
 - **Consumer groups with Kafka 3:** `ConsumerConfig.share_partitions` also works with Kafka 3.8 and 3.9, and with a Kafka 4 cluster where the new group protocol is turned off. Before, `open` failed there. Your code does not change, but these clusters stop all consumers of a group for a moment if one comes or goes. Java consumers with default settings can be in the same group. See "Share the partitions of a group" in the README.
 
 ### Changed
 
+- A `Login` with PLAIN or SCRAM that has no user name, or a zero byte in the user name or the password, fails with `InvalidInput` before the first connection. Before, an empty user name was `Broker(58)`.
 - **The client logs in again on the same connection** (KIP-368) if the brokers end each login after some time (`connections.max.reauth.ms`). Before, it opened a new connection each time, and a `ShareConsumer` lost the records that the program worked on: `commit` failed with `Closed`, and other consumers got them again. This also works for a `Connection` that you use without the other clients.
 - `Admin.set_group_offsets` and `Admin.delete_group_offsets` do not send a change again after `Broker(16)`. Before, a new try could replace or delete an offset that a consumer saved after the first one. Now you get this error if the group moves to another broker at this moment.
 - `Admin.delete_records` with `offset: .None` does not send the request again after an answer from the leader. Before, a new try could also delete records that came later. Now you can get `Broker(6)` if the leader moves at this moment. With an offset, there is still a new try, but not if somebody deleted the topic and created it again. If the new try fails, you get an error that says that Kafka can have deleted the records. Before, you could get for example `Broker(1)`.

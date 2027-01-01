@@ -97,6 +97,7 @@ fn Connection.connect_until(host: str, port: u16, config: Config, until: u64) ->
 fn check_config(config: Config) fails { Error } {
     // With a very short time, a new connection could be too old before its first request.
     if config.client_id.len() > 32_767 || config.max_idle_ms < 1000 { fail .InvalidInput }
+    if config.login is .Some(login) { check_login(login)? }
 }
 
 pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {

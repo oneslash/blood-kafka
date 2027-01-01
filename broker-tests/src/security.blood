@@ -36,6 +36,8 @@ priv fn test_security()
     passed("a wrong password, a wrong host and an unknown authority are errors")
     login_ends(trusted)?
     passed("all clients log in again on the same connection before Kafka ends the login")
+    tokens(trusted)?
+    passed("logins with OAUTHBEARER, and all clients use a new token on the same connection")
     test_scram(trusted)?
     passed("our admin client lists, sets and deletes SCRAM passwords, and Kafka uses them")
     test_access(trusted)?
@@ -109,6 +111,72 @@ priv fn refused_connections(trusted: kafka.Tls)
     // No broker listens on port 1. The wrong password is the more useful error.
     let hosts: Vec<str> = ["${HOST}:${SECURE_PORT}", "${HOST}:1"]
     assert open_error(move hosts, secure(trusted, .Plain, "alice", "wrong")) == .Some(.Broker(LOGIN_FAILED))
+}
+
+/// A token for carol, without a signature, for this time.
+priv fn token_login(for_ms: i64, extensions: [(str, str)] = []) -> kafka.Login needs { std.sys.Clock } {
+    let end_ms = std.sys.Clock.wall().ns / 1_000_000 + for_ms
+    let token = ""
+    for part in ["{\"alg\":\"none\"}", "{\"sub\":\"carol\",\"exp\":${end_ms / 1000}.${end_ms / 100 % 10}}"] {
+        token.push(std.enc.base64_str(std.bytes.of_str(part), .UrlNoPad))
+        token.push(".")
+    }
+    kafka.Login { mechanism: .OAuthBearer, password: std.Redacted.new(token), extensions: extensions.to_vec() }
+}
+
+priv fn tokens(trusted: kafka.Tls)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    // The first one is too old.
+    let config = kafka.Config { tls: .Some(trusted.clone()), login: .Some(token_login(-5000)) }
+    assert connect_error(HOST, config) == .Some(.Broker(LOGIN_FAILED))
+    config.login = .Some(token_login(60_000, [("logicalCluster", "a b")]))
+    assert connect_error(HOST, config) is .None
+
+    config.login = .Some(token_login(4000))
+    let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:${SECURE_PORT}"],
+        topics: [kafka.ConsumerTopic { name: "two-brokers" }],
+        start: .Latest,
+        connection: config.clone(),
+    })?
+    defer consumer.close()
+    let producer = kafka.Producer.open(kafka.ProducerConfig {
+        hosts: ["localhost:${SECURE_PORT}"],
+        connection: config.clone(),
+    })?
+    defer producer.close()
+    let admin = kafka.Admin.open(kafka.AdminConfig { hosts: ["localhost:${SECURE_PORT}"], connection: config.clone() })?
+    defer admin.close()
+    let c = kafka.Connection.connect(HOST, SECURE_PORT, config)?
+    defer c.close()
+
+    let _ = send_numbers(mut producer, "idle", 1, 10)?
+    assert consumer.poll()?.is_empty()
+    let before = (
+        consumer.stats().network.connections, producer.stats().network.connections, admin.stats().connections,
+    )
+    // The old token is over in the last two rounds.
+    for n in 1..5u64 {
+        if n == 2 {
+            let new = token_login(60_000)
+            consumer.set_login(new)?
+            producer.set_login(new)?
+            admin.set_login(new)?
+            c.set_login(new)?
+        }
+        let end = std.sys.Clock.now() + 3 * SECOND / 2
+        while std.sys.Clock.now() < end { assert consumer.poll()?.is_empty() }
+        let _ = send_numbers(mut producer, "idle", n * 10 + 1, n * 10 + 10)?
+        let _ = admin.cluster_info()?
+        let _ = c.metadata([])?
+    }
+    assert before == (
+        consumer.stats().network.connections, producer.stats().network.connections, admin.stats().connections,
+    )
+    // The new connections would fail with the old token.
+    assert connect_error(HOST, config) == .Some(.Broker(LOGIN_FAILED))
 }
 
 /// Kafka closes a connection if it gets a request more than 2 seconds after the login. All clients log in again before
