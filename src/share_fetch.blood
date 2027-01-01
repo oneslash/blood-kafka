@@ -300,6 +300,19 @@ fn read_locked(set: [u8], locked: [Locked], max_bytes: u64) -> LockedRecords {
         let done: Result<RecordSet, Error> = try {
             .Ok(RecordSet.decode_with_limit(set[batches[b].at..], next, max_bytes)?)
         } catch { e => .Err(e) }
+        if done is .Err(_) && batches[b].base_offset < next && b + 1 < batches.len() {
+            // This batch can be good and end before `next`. Then the problem is in a later one.
+            let (from, to) = (batches[b], batches[b + 1])
+            let one: Result<RecordSet, Error> = try {
+                .Ok(RecordSet.decode_with_limit(set[from.at..to.at], next, max_bytes)?)
+            } catch { e => .Err(e) }
+            if move one is .Ok(rs) {
+                out.keep_locked(move rs, locked, next, to.base_offset)
+                next = to.base_offset
+                b += 1
+                continue
+            }
+        }
         match move done {
             .Ok(rs) => {
                 // There is no full batch with this offset.

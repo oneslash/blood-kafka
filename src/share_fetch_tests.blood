@@ -212,6 +212,11 @@ test "a bad batch goes back, and the others do not" {
     assert locked_in(set, [lock(10, 11), lock(15, 16)]) == (
         "10x1 11x1 | 15x1 16x1", [], .None,
     )
+    // Offset 11 is a gap after a good batch, and not a part of the bad one.
+    let gap = all_of([records_from(10, 1)?, damaged(15)?, records_from(18, 1)?])
+    assert locked_in(gap, [lock(11, 12), lock(15, 15), lock(18, 18)]) == (
+        "18x1", [ack(11, 12, GAP), ack(15, 15, RELEASE)], .Some((.BadCrc, 15)),
+    )
     // The bad batch is the last one.
     assert locked_in(all_of([records_from(10, 1)?, damaged(11)?]), [lock(10, 11)]) == (
         "10x1", [ack(11, 11, RELEASE)], .Some((.BadCrc, 11)),

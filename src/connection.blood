@@ -47,6 +47,9 @@ pub linear struct Connection {
     /// When to stop using the connection if there is no new request. This counts from the last request and not from its
     /// answer, because we can read an answer long after Kafka sent it.
     priv idle_until: u64 = NO_LIMIT,
+    /// Kafka has something for us that ends with the connection, so do not stop before this time because of the two
+    /// above.
+    busy_until: u64 = 0,
     /// All requests end at this time, also if `timeout_ms` is longer.
     priv until: u64 = NO_LIMIT,
     /// The client is over a limit (quota), so Kafka does not read the next request before this time.
@@ -93,7 +96,7 @@ fn check_config(config: Config) fails { Error } {
 pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
     let Connection {
         fd, poll, client_id: _, timeout_ms: _, next_id: _, usable, apis: _, secure, login_until: _, max_idle_ms: _,
-        idle_until: _, until: _, requests: _, sent_bytes: _, received_bytes: _,
+        idle_until: _, busy_until: _, until: _, requests: _, sent_bytes: _, received_bytes: _,
     } = move c
     if move secure is .Some(s) {
         let bye = s.close()
@@ -694,7 +697,12 @@ fn wait_for_broker(end: u64, until: u64) needs { std.sys.Clock } fails { Error }
 
 /// `quiet_until`, or when to stop using the connection if that is earlier.
 fn Connection.quiet_until_at_most(c: Connection) -> u64 {
-    std.num.min(c.quiet_until, std.num.min(c.idle_until, c.login_until))
+    std.num.min(c.quiet_until, c.old_at())
+}
+
+/// When to stop using the connection.
+priv fn Connection.old_at(c: Connection) -> u64 {
+    std.num.max(c.busy_until, std.num.min(c.idle_until, c.login_until))
 }
 
 /// Kafka does not read the next request for this time.
@@ -776,7 +784,7 @@ fn Connection.send_raw(mut c: Connection, data: std.bytes.Bytes, deadline: u64)
 /// Finds out if the broker closed the connection while we did not use it, or can close it soon because it was idle for
 /// too long, or if the login ends. Then it is not usable.
 fn Connection.check(mut c: Connection) needs { std.sys.Poll, std.sys.Clock } {
-    if std.sys.Clock.now() >= std.num.min(c.login_until, c.idle_until) { c.usable = false }
+    if std.sys.Clock.now() >= c.old_at() { c.usable = false }
     let events: Vec<std.sys.PollEvent> = []
     let polled: Result<u64, std.sys.IoError> = try {
         std.sys.Poll.modify_fd(mut c.poll, c.fd.borrow(), SOCKET, std.sys.Interest.of(.Readable))?
