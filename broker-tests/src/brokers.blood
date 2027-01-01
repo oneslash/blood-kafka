@@ -83,6 +83,57 @@ priv fn test_brokers(mut a: kafka.Admin)
     setting_after(mut a, .None, size, .None)?
 }
 
+/// Broker 2 writes more to its log for a moment.
+priv fn test_log_levels(mut a: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let name = "kafka.server.KafkaApis"
+    let before = a.log_levels(2)?
+    let .Some(old) = level_in(before, name) else { fail .InvalidInput }
+    assert old != .Trace && level_in(before, "root") is .Some(_)
+
+    let change = kafka.LogChange { broker: 2, set: [(name.clone(), .Trace)] }
+    assert a.change_log_levels(change, .OnlyCheck)? is .None
+    // Not the whole list, because Kafka can make new loggers at any time.
+    assert level_in(a.log_levels(2)?, name) == .Some(old)
+    assert a.change_log_levels(change)? is .None
+    assert level_in(a.log_levels(2)?, name) == .Some(.Trace)
+    // Only this broker.
+    assert level_in(a.log_levels(1)?, name) != .Some(.Trace)
+    let tool = "${TOOLS}/kafka-configs.sh ${SERVER} --describe --entity-type broker-loggers --entity-name 2"
+    assert in_container(tool)?.contains("${name}=TRACE")
+
+    // Kafka refuses these, and then it does not make the other change either.
+    let wrong: Vec<(kafka.LogChange, i16)> = [
+        (kafka.LogChange { broker: 2, set: [(name.clone(), .Debug), ("kafka.no.Logger", .Debug)] }, INVALID_CONFIG),
+        (kafka.LogChange { broker: 2, set: [(name.clone(), .Debug), ("root", .Other("OFF"))] }, INVALID_CONFIG),
+        (kafka.LogChange { broker: 2, set: [(name.clone(), .Debug)], reset: ["root"] }, INVALID_REQUEST),
+    ]
+    for (c, code) in wrong {
+        for mode in [kafka.AdminMode.OnlyCheck, .Apply] {
+            assert a.change_log_levels(c, mode)? is .Some(e) && e.code == code && !e.message.is_empty()
+        }
+    }
+    assert level_in(a.log_levels(2)?, name) == .Some(.Trace)
+
+    // It had no level of its own, so this is the same as before.
+    assert a.change_log_levels(kafka.LogChange { broker: 2, reset: [name.clone()] })? is .None
+    assert level_in(a.log_levels(2)?, name) == level_in(before, name)
+    // This one has a level in the configuration file, and loses it. Then it has the one of `kafka`.
+    let requests = "kafka.request.logger"
+    assert level_in(before, requests) == .Some(.Warn) && level_in(before, "kafka") == .Some(.Info)
+    assert a.change_log_levels(kafka.LogChange { broker: 2, reset: [requests.clone()] })? is .None
+    assert level_in(a.log_levels(2)?, requests) == .Some(.Info)
+    assert a.change_log_levels(kafka.LogChange { broker: 2, set: [(requests.clone(), .Warn)] })? is .None
+    assert level_in(a.log_levels(2)?, requests) == .Some(.Warn)
+}
+
+priv fn level_in(all: [kafka.Logger], name: str) -> Option<kafka.LogLevel> {
+    for l in all { if l.name == name { return .Some(l.level.clone()) } }
+    .None
+}
+
 /// Not a secret one.
 priv fn broker_setting(name: str, value: str, source: kafka.SettingSource, can_change: bool) -> kafka.BrokerSetting {
     kafka.BrokerSetting { name: name.clone(), value: .Some(value.clone()), source, can_change, is_secret: false }

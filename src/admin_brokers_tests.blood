@@ -119,11 +119,11 @@ test "get the brokers" {
 }
 
 priv fn decoded_settings(name: str, frame: [u8]) -> Result<Vec<BrokerSetting>, Error> {
-    try { .Ok(decode_broker_settings(name, frame)?) } catch { e => .Err(e) }
+    try { .Ok(decode_broker_settings(BROKER_RESOURCE, name, frame)?) } catch { e => .Err(e) }
 }
 
 priv fn decoded_change(name: str, frame: [u8]) -> Result<Option<AdminError>, Error> {
-    try { .Ok(decode_broker_change(name, frame)?) } catch { e => .Err(e) }
+    try { .Ok(decode_broker_change(BROKER_RESOURCE, name, frame)?) } catch { e => .Err(e) }
 }
 
 test "the settings of a broker in an answer" {

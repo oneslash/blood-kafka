@@ -1,0 +1,101 @@
+/// Reads and changes how much a broker writes to its log. DescribeConfigs v4 and IncrementalAlterConfigs v1.
+namespace kafka
+
+/// In the requests for log levels.
+priv const LOGGER_RESOURCE: u8 = 8
+
+/// How much a part of a broker writes to the log. Each level also has all messages of the levels after it.
+@derive(Eq, Show)
+pub enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Fatal,
+    /// Another one, for example `OFF` from the configuration file of the log. Kafka refuses it in a change.
+    Other(str),
+}
+
+/// A part of a broker with its own name in the log, for example `kafka.server.KafkaApis`.
+@derive(Eq, Show)
+pub struct Logger {
+    pub name: str,
+    /// Its own level, or the one of the next logger above it that has one.
+    pub level: LogLevel,
+}
+
+/// For `Admin.change_log_levels`. The other loggers that have their own level keep it. But those without one change too if
+/// the logger above them changes: `kafka` is above `kafka.server.KafkaApis`, and `root` is above all.
+///
+/// Kafka makes all changes, or none of them if one is wrong. A logger can be here only one time.
+pub struct LogChange {
+    /// The `node_id`.
+    pub broker: i32,
+    /// The name and the new level of each logger, for example `("kafka.server.KafkaApis", .Debug)`.
+    pub set: Vec<(str, LogLevel)> = [],
+    /// The names of the loggers that lose their own level, also one from the configuration file. Then they have the level
+    /// of the next logger above them, for example of `kafka.server` for `kafka.server.KafkaApis`.
+    pub reset: Vec<str> = [],
+}
+
+/// Gets all loggers of the broker with this `node_id`, sorted by name. `root` is above all others.
+///
+/// It fails with `Broker(31)` if you may not see them, and with `Broker(5)` if the broker is not there until the end of
+/// `connection.timeout_ms`.
+pub fn Admin.log_levels(mut a: Admin, broker: i32) -> Vec<Logger>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let all: Vec<Logger> = []
+    for s in a.read_broker(LOGGER_RESOURCE, .Some(broker))? {
+        let .Some(level) = s.value else { fail .Malformed }
+        all.push(Logger { name: s.name.clone(), level: log_level(level) })
+    }
+    all.sort_by { x, y => x.name.cmp(y.name) }
+    all
+}
+
+/// Changes the log levels of one broker at once, for example to look for a problem. They are gone after a restart of the
+/// broker. `Debug` and `Trace` can write very much, so set the old level again soon.
+///
+/// Returns `.None` if Kafka made the change. If not, it returns the error of Kafka, for example 40 for a logger that the
+/// broker does not have or for a wrong level, 42 if `root` is in `reset`, and 31 if you may not change them. Kafka makes
+/// some loggers only when it needs them. After the code -1, Kafka can have made the change.
+///
+/// It fails with `Broker(5)` if the broker is not there until the end of `connection.timeout_ms`. Then nothing changed.
+/// After another error, for example `TimedOut` or `Closed`, Kafka can have made the change, and this function does not
+/// send it again. You can call it again with the same change.
+pub fn Admin.change_log_levels(mut a: Admin, change: LogChange, mode: AdminMode = .Apply) -> Option<AdminError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let set: Vec<(str, str)> = []
+    for (name, level) in change.set { set.push((name.clone(), level_name(level))) }
+    let same = BrokerChange { broker: .Some(change.broker), set: move set, reset: change.reset.clone() }
+    a.change_broker(LOGGER_RESOURCE, same, mode)?
+}
+
+priv fn log_level(name: str) -> LogLevel {
+    match name {
+        "TRACE" => .Trace,
+        "DEBUG" => .Debug,
+        "INFO" => .Info,
+        "WARN" => .Warn,
+        "ERROR" => .Error,
+        "FATAL" => .Fatal,
+        _ => .Other(name.clone()),
+    }
+}
+
+priv fn level_name(level: LogLevel) -> str {
+    match level {
+        .Trace => "TRACE",
+        .Debug => "DEBUG",
+        .Info => "INFO",
+        .Warn => "WARN",
+        .Error => "ERROR",
+        .Fatal => "FATAL",
+        .Other(name) => name.clone(),
+    }
+}

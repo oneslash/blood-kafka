@@ -498,6 +498,31 @@ if admin.change_broker_settings(change)? is .Some(e) { std.sys.Stdio.eprintln("$
 - If a disk is broken, its directory has an `error`, and the other directories still have their values.
 - `Broker(31)` means that you may not see this, and `Broker(5)` that the broker is not there.
 
+### Log levels
+
+If a broker has a problem, it can write more to its log for some time. With an open `kafka.Admin`:
+
+```blood
+let more = kafka.LogChange { broker: 1, set: [("kafka.server.KafkaApis", .Debug)] }
+if admin.change_log_levels(more)? is .Some(e) { std.sys.Stdio.eprintln("${e.message} (${e.code})") }
+for l in admin.log_levels(1)? {
+    if l.level == .Debug || l.level == .Trace { std.sys.Stdio.eprintln("${l.name} writes very much") }
+}
+```
+
+- `log_levels(1)` returns all loggers of the broker with this `node_id`, and their level. `root` is above all others.
+- `change_log_levels` works at once, but only for this broker, and only until it restarts. For all brokers, call it for
+  each broker of `cluster_info`.
+- `Debug` and `Trace` can write very much and fill the disk. **Set the old level again** when you are ready.
+- A logger without its own level has the one of the next logger above it, so a change of `kafka` also changes many
+  others. `log_levels` does not say which loggers have their own level.
+- A logger in `reset` loses its own level and has the one of the next logger above it. This is not always the level from
+  the configuration file.
+- Kafka refuses a logger that the broker does not have, with the code 40. It makes some loggers only when it needs them.
+- With `.OnlyCheck` after the change, Kafka changes nothing and only says if it would work.
+- `Broker(31)` and `Broker(5)` mean the same as for the settings. If a change fails with an error like `TimedOut` or
+  `Closed`, or its result has the code -1, Kafka can have made it. You can make the same call again.
+
 ## Move partitions
 
 A new broker gets no old partitions by itself, and before you remove a broker, its partitions must go away. With an open

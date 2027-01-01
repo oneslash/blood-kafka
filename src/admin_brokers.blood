@@ -96,15 +96,23 @@ pub fn Admin.broker_settings(mut a: Admin, broker: Option<i32>) -> Vec<BrokerSet
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    a.read_broker(BROKER_RESOURCE, broker)?
+}
+
+/// The settings or the log levels of a broker. `kind` is the type of the resource.
+fn Admin.read_broker(mut a: Admin, kind: u8, broker: Option<i32>) -> Vec<BrokerSetting>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
     let name = broker_name(broker)?
     let w = std.bytes.Bytes.new()
-    write_describe_settings(mut w, BROKER_RESOURCE, [name.clone()])
+    write_describe_settings(mut w, kind, [name.clone()])
     let until = a.until()
     let last: Option<Error> = .None
     loop {
         try {
             let i = a.open_broker(broker, until)?
-            return decode_broker_settings(name, a.cluster.peers[i].conn.ask(DESCRIBE_CONFIGS, 4, 4, w.view_of())?)?
+            return decode_broker_settings(kind, name, a.cluster.peers[i].conn.ask(DESCRIBE_CONFIGS, 4, 4, w.view_of())?)?
         } catch { e => wait_after(mut last, e, until)? }
     }
 }
@@ -125,10 +133,18 @@ pub fn Admin.change_broker_settings(mut a: Admin, change: BrokerChange, mode: Ad
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    a.change_broker(BROKER_RESOURCE, change, mode)?
+}
+
+/// Changes the settings or the log levels of a broker. `kind` is the type of the resource.
+fn Admin.change_broker(mut a: Admin, kind: u8, change: BrokerChange, mode: AdminMode) -> Option<AdminError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
     let name = broker_name(change.broker)?
     let w = std.bytes.Bytes.new()
     write_len(mut w, 1)
-    write_changes(mut w, BROKER_RESOURCE, name, change.set, change.reset)
+    write_changes(mut w, kind, name, change.set, change.reset)
     w.push_byte(if mode == .OnlyCheck { 1 } else { 0 })
     write_no_tags(mut w)
     let until = a.until()
@@ -140,7 +156,7 @@ pub fn Admin.change_broker_settings(mut a: Admin, change: BrokerChange, mode: Ad
             .Ok(i) => {
                 a.cluster.peers[i].conn.until = until
                 let frame = a.cluster.peers[i].conn.ask(INCREMENTAL_ALTER_CONFIGS, 1, 1, w.view_of())?
-                return decode_broker_change(name, frame)?
+                return decode_broker_change(kind, name, frame)?
             }
             .Err(e) => wait_after(mut last, e, until)?
         }
@@ -207,9 +223,9 @@ fn decode_cluster_info(version: i16, frame: [u8]) -> ClusterInfo fails { Error }
 }
 
 /// The answer to DescribeConfigs, v4, for one broker.
-priv fn decode_broker_settings(name: str, frame: [u8]) -> Vec<BrokerSetting> fails { Error } {
+priv fn decode_broker_settings(kind: u8, name: str, frame: [u8]) -> Vec<BrokerSetting> fails { Error } {
     let r = std.bytes.Reader.new(frame)
-    if read_broker_result(name, frame, mut r)? is .Some(e) { fail .Broker(e.code) }
+    if read_broker_result(kind, name, frame, mut r)? is .Some(e) { fail .Broker(e.code) }
     let settings: Vec<BrokerSetting> = []
     for _ in 0..read_len(mut r)? {
         let SettingEntry { name: setting, value, read_only, source, is_secret } = read_setting(frame, mut r)?
@@ -228,9 +244,9 @@ priv fn decode_broker_settings(name: str, frame: [u8]) -> Vec<BrokerSetting> fai
 }
 
 /// The answer to IncrementalAlterConfigs, v1, for one broker.
-priv fn decode_broker_change(name: str, frame: [u8]) -> Option<AdminError> fails { Error } {
+priv fn decode_broker_change(kind: u8, name: str, frame: [u8]) -> Option<AdminError> fails { Error } {
     let r = std.bytes.Reader.new(frame)
-    let error = read_broker_result(name, frame, mut r)?
+    let error = read_broker_result(kind, name, frame, mut r)?
     skip_tags(mut r)?
     skip_tags(mut r)?
     if !r.is_empty() { fail .Malformed }
@@ -238,10 +254,10 @@ priv fn decode_broker_change(name: str, frame: [u8]) -> Option<AdminError> fails
 }
 
 /// The start of an answer with one result.
-priv fn read_broker_result(name: str, frame: [u8], mut r: std.bytes.Reader) -> Option<AdminError> fails { Error } {
+priv fn read_broker_result(kind: u8, name: str, frame: [u8], mut r: std.bytes.Reader) -> Option<AdminError> fails { Error } {
     skip_header(mut r)?
     if read_len(mut r)? != 1 { fail .Malformed }
-    let TopicResult { topic, error } = read_resource(BROKER_RESOURCE, frame, mut r)?
+    let TopicResult { topic, error } = read_resource(kind, frame, mut r)?
     if topic != name { fail .Malformed }
     error
 }

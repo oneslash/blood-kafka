@@ -1,0 +1,98 @@
+/// Uses the simulated brokers of `consumer_tests` and the answers of `admin_brokers_tests`.
+namespace kafka
+
+/// Three loggers, not in the order of their names.
+priv fn loggers_of(name: str) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_len(mut w, 3)
+    for (logger, level) in [("root", "INFO"), ("kafka.b", "OFF"), ("kafka.a", "TRACE")] {
+        write_bytes(mut w, logger)
+        write_bytes(mut w, level)
+        w.push_bytes(b"\x00\x06\x00\x01\x00\x00\x00")
+    }
+    broker_answer(name, 0, "", 8, w.view_of())
+}
+
+priv fn levels_result(mut a: Admin, broker: i32) -> Result<Vec<Logger>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.log_levels(broker)?) } catch { e => .Err(e) }
+}
+
+priv fn level_change_result(mut a: Admin, change: LogChange, mode: AdminMode = .Apply) -> Result<Option<AdminError>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.change_log_levels(change, mode)?) } catch { e => .Err(e) }
+}
+
+test "the names of the log levels" {
+    let all: Vec<(str, LogLevel)> = [
+        ("TRACE", .Trace), ("DEBUG", .Debug), ("INFO", .Info), ("WARN", .Warn), ("ERROR", .Error), ("FATAL", .Fatal),
+        ("OFF", .Other("OFF")), ("debug", .Other("debug")),
+    ]
+    for (name, level) in all { assert log_level(name) == level && level_name(level) == name }
+}
+
+test "the broker gets the requests for its log levels" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        for _ in 0..3 { one.answer(metadata_with(TOPIC_ID, [1, 1])) }
+        two.answer(loggers_of("2"))
+        assert levels_result(mut a, 2) == .Ok([
+            Logger { name: "kafka.a", level: .Trace },
+            Logger { name: "kafka.b", level: .Other("OFF") },
+            Logger { name: "root", level: .Info },
+        ])
+        let change = LogChange { broker: 2, set: [("a", .Warn)], reset: ["b"] }
+        two.answer(broker_answer("2", 40, "no", 8, []))
+        assert level_change_result(mut a, change, .OnlyCheck) == .Ok(.Some(AdminError { code: 40, message: "no" }))
+        two.answer(broker_answer("2", 0, "", 8, []))
+        assert level_change_result(mut a, change) == .Ok(.None)
+        let sent = two.requests_with_version()?
+        assert sent.len() == 3
+        assert sent[0] == (DESCRIBE_CONFIGS, 4, b"\x02\x08\x022\x00\x00\x00\x00\x00".to_vec())
+        let body = b"\x02\x08\x022\x03\x02a\x00\x05WARN\x00\x02b\x01\x00\x00\x00\x01\x00".to_vec()
+        assert sent[1] == (INCREMENTAL_ALTER_CONFIGS, 1, body.clone())
+        body[body.len() - 2] = 0
+        assert sent[2] == (INCREMENTAL_ALTER_CONFIGS, 1, body)
+        assert one.requests()?.len() == 3
+    }
+}
+
+test "wrong answers for log levels" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // No permission, the settings of the broker, and a logger without a level.
+        let no_level = b"\x02\x02a\x00\x00\x06\x00\x01\x00\x00\x00"
+        for (answer, want) in [
+            (broker_answer("1", 31, "no", 8, b"\x01"), Error.Broker(31)),
+            (settings_for("1"), .Malformed),
+            (broker_answer("1", 0, "", 8, no_level), .Malformed),
+        ] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(answer)
+            assert levels_result(mut a, 1) == .Err(want)
+        }
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(broker_answer("1", 0, "", 4, []))
+        assert level_change_result(mut a, LogChange { broker: 1 }) == .Err(.Malformed) && one.requests()?.len() == 2
+        assert levels_result(mut a, -1) == .Err(.InvalidInput)
+        assert level_change_result(mut a, LogChange { broker: -1 }) == .Err(.InvalidInput)
+        // Kafka can have made the change, so it is not sent again, also if there is time.
+        a.cluster.peers[0].conn.timeout_ms = 200
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        assert level_change_result(mut a, LogChange { broker: 1 }) == .Err(.TimedOut) && one.requests()?.len() == 2
+    }
+}

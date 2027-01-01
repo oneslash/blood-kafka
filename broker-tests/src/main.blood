@@ -77,6 +77,8 @@ pub fn broker_tests.main()
         defer a.close()
         test_brokers(mut a)?
         passed("our admin client lists the brokers, and reads and changes their settings")
+        test_log_levels(mut a)?
+        passed("our admin client reads and changes the log levels of a broker")
         test_disks(mut a)?
         passed("our admin client reads how much space the records need on the disks")
     }
