@@ -8,8 +8,8 @@ priv const LOGIN_APIS: [u8; 29] =
 /// No error, and one mechanism.
 priv const HANDSHAKE_OK: [u8; 13] = b"\x00\x00\x00\x00\x00\x01\x00\x05PLAIN"
 
-/// "me", "pw" and the simulated random bytes give this nonce.
-priv const FIXED_NONCE: str = "4iCoOXsdza9ueJ5qobll9AbEXRiACUVP"
+/// The nonce of the first login, from the simulated random bytes and the ID of its second request.
+priv const FIXED_NONCE: str = "ZXZvJJuQYOiEl6xk7LPnPdFeLToDHwJm"
 
 /// A SaslAuthenticate answer without an error and without a time limit.
 priv fn accepted(message: str) -> Vec<u8> { accepted_for(message, 0) }
@@ -67,23 +67,215 @@ test "the answer to a login can be longer than a string" {
     }
 }
 
-test "the connection is not usable after 90% of the login time" {
+/// A connection that is logged in, and the other end of it. The login ends after this time.
+priv fn logged_in(mechanism: Mechanism, lifetime_ms: i64) -> (Connection, FakeBroker)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error, std.sys.IoError }
+{
+    let (client, server) = std.sim.SimNet.pair()?
+    let b = FakeBroker { fd: server, next_id: 0 }
+    b.answer(LOGIN_APIS)
+    b.accept_login(mechanism, lifetime_ms) catch { e => {
+        std.sys.Net.close_quiet(move client)
+        b.close()
+        fail e
+    } }
+    let c = open_connection(move client, "localhost", login(mechanism, "secret")) catch { e => { b.close(); fail e } }
+    c.idle_until = NO_LIMIT
+    (move c, move b)
+}
+
+/// The fixed random bytes and the ID of this request give this nonce.
+priv fn nonce_of(request: i32) -> str needs { std.sys.Random } {
+    let secret = random_bytes(32) ?? []
+    std.enc.base64_str(std.crypto.hmac_sha256(secret, "${request}")[0..24], .Standard)
+}
+
+/// Answers the next login.
+fn FakeBroker.accept_login(mut b: FakeBroker, mechanism: Mechanism, lifetime_ms: i64)
+    needs { std.sys.Net, std.sys.Random }
+    fails { Error }
+{
+    b.answer(HANDSHAKE_OK)
+    if mechanism == .Plain {
+        b.answer(accepted_for("", lifetime_ms))
+        return
+    }
+    let nonce = nonce_of(b.next_id)
+    let challenge = "r=${nonce}server,s=c2FsdA==,i=4096"
+    b.answer(accepted(challenge))
+    let proof = Scram.start(mechanism == .ScramSha512, "me", nonce).prove("secret", challenge)?
+    b.answer(accepted_for(proof.answer, lifetime_ms))
+}
+
+/// The login of this connection ends soon, and it is possible to log in again.
+priv fn ends_login(mut c: Cluster, i: u64) needs { std.sys.Clock } {
+    c.config.login = login(.Plain, "secret").login
+    c.peers[i].conn.login = c.config.login.clone()
+    c.peers[i].conn.login_until = std.sys.Clock.now()
+    for api in [SASL_HANDSHAKE, SASL_AUTHENTICATE] {
+        c.peers[i].conn.apis.push(ApiRange { api_key: api, min_version: 0, max_version: 2 })
+    }
+}
+
+priv fn api_keys(b: FakeBroker) -> Vec<i16> needs { std.sys.Net } fails { std.sys.IoError } {
+    b.requests()?.map { r => r.0 }
+}
+
+test "the connection logs in again after 90% of the login time" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let day: i64 = 86_400_000
-        for (lifetime_ms, usable_ms) in [(2000i64, 1799i64), (std.i64.MAX, 27 * day - 1), (0, 100 * day)] {
-            let (client, server) = std.sim.SimNet.pair()?
-            defer std.sys.Net.close_quiet(move server)
-            let answers = [LOGIN_APIS.to_vec(), HANDSHAKE_OK.to_vec(), accepted_for("", lifetime_ms)]
-            for i in 0..answers.len() { answer_with(server, response(i.to_i32(), answers[i])) }
-            let c = open_connection(move client, "localhost", login(.Plain, "pw"))?
+        for (lifetime_ms, wait_ms) in [(2000i64, 1799i64), (std.i64.MAX, 27 * day - 1), (0, 100 * day)] {
+            let (c, b) = logged_in(.Plain, lifetime_ms)?
             defer c.close()
-            c.idle_until = NO_LIMIT
-            std.sim.Env.advance(std.time.millis(usable_ms))
-            c.check()
-            assert c.usable
+            defer b.close()
+            let _ = b.requests()?
+            std.sim.Env.advance(std.time.millis(wait_ms))
+            b.answer(EMPTY_METADATA)
+            let _ = c.metadata([])?
+            assert api_keys(b)? == [METADATA]
+            // After a check, the connection is also still usable.
             std.sim.Env.advance(std.time.millis(1))
             c.check()
-            assert c.usable == (lifetime_ms == 0)
+            if lifetime_ms != 0 { b.accept_login(.Plain, 2000)? }
+            b.answer(EMPTY_METADATA)
+            let _ = c.metadata([])?
+            if lifetime_ms == 0 {
+                assert api_keys(b)? == [METADATA]
+                continue
+            }
+            let sent = b.requests()?
+            assert sent[0] == (SASL_HANDSHAKE, b"\x00\x05PLAIN".to_vec())
+            assert sent[1] == (SASL_AUTHENTICATE, b"\x0b\x00me\x00secret\x00".to_vec())
+            assert sent.len() == 3 && sent[2].0 == METADATA
+
+            // The new login has its own time, also if it is over for a long time.
+            std.sim.Env.advance(std.time.millis(1799))
+            b.answer(EMPTY_METADATA)
+            let _ = c.metadata([])?
+            assert api_keys(b)? == [METADATA]
+            c.idle_until = NO_LIMIT
+            std.sim.Env.advance(std.time.millis(10_000))
+            b.accept_login(.Plain, 0)?
+            b.answer(EMPTY_METADATA)
+            let _ = c.metadata([])?
+            assert api_keys(b)? == [SASL_HANDSHAKE, SASL_AUTHENTICATE, METADATA]
+        }
+    }
+}
+
+test "each SCRAM login of a connection has another nonce" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        for mechanism in [Mechanism.ScramSha256, .ScramSha512] {
+            let (c, b) = logged_in(mechanism, 2000)?
+            defer c.close()
+            defer b.close()
+            std.sim.Env.advance(std.time.millis(1800))
+            b.accept_login(mechanism, 2000)?
+            b.answer(EMPTY_METADATA)
+            let _ = c.metadata([])?
+            assert nonce_of(2) != nonce_of(5)
+            let sent = received(b.fd)?
+            assert contains(sent, "n,,n=me,r=${nonce_of(2)}\0") && contains(sent, "n,,n=me,r=${nonce_of(5)}\0")
+            // All requests have their own ID, also the one that waited for the login.
+            let (at, next): (u64, u32) = (0, 0)
+            while at < sent.len() {
+                assert std.bytes.load_u32_be(sent, at + 8) == next
+                next += 1
+                at += 4 + std.bytes.load_u32_be(sent, at).to_u64()
+            }
+            assert next == 8
+        }
+    }
+}
+
+test "the connection cannot log in again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let refused = b"\x00\x00\x3a\x03no\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        // The answers, the number of requests, and how long it waits. Each answer needs 400 ms.
+        let cases: Vec<(Vec<Vec<u8>>, u64, u64)> = [
+            // Not possible in this state, for example less than a second after the last time.
+            ([b"\x00\x22\x00\x00\x00\x00".to_vec()], 1, 400),
+            ([HANDSHAKE_OK.to_vec(), refused.to_vec()], 2, 800),
+            // All steps together have the time of one request.
+            ([], 1, 1000), ([HANDSHAKE_OK.to_vec()], 2, 1000),
+        ]
+        for (answers, count, waited) in cases {
+            let (c, b) = logged_in(.Plain, 2000)?
+            defer c.close()
+            defer b.close()
+            let _ = b.requests()?
+            std.sim.Env.advance(std.time.millis(1800))
+            for n in 0..answers.len() {
+                std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: (n + 1) * 400_000_000 })
+                b.answer(answers[n])
+            }
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            let start = std.sys.Clock.now()
+            for _ in 0..2 {
+                let error: Option<Error> = try {
+                    let _ = c.metadata([])?
+                    .None
+                } catch { e => .Some(e) }
+                assert error == .Some(.Closed) && !c.usable
+            }
+            assert ms_since(start) == waited
+            // The request is not sent.
+            assert b.requests()?.len() == count
+        }
+    }
+}
+
+test "the time for a new login" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let (c, b) = logged_in(.Plain, 2000)?
+        defer c.close()
+        defer b.close()
+        let _ = b.requests()?
+        std.sim.Env.advance(std.time.millis(1800))
+        // A request that is too late changes nothing. Later, Kafka does not read the connection, so the login waits too.
+        for quiet_ms in [0i32, 300] {
+            c.be_quiet(quiet_ms)
+            c.until = deadline_after(if quiet_ms == 0 { 0 } else { 200 })
+            let late: Option<Error> = try {
+                let _ = c.metadata([])?
+                .None
+            } catch { e => .Some(e) }
+            assert late == .Some(.TimedOut) && c.usable && b.requests()?.is_empty()
+        }
+        c.until = NO_LIMIT
+        // After the login, the request has all of its time.
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 900_000_000 })
+        b.accept_login(.Plain, 0)?
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 1_700_000_000 })
+        b.answer(EMPTY_METADATA)
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        let start = std.sys.Clock.now()
+        let _ = c.metadata([])?
+        assert ms_since(start) == 1700 && c.until == NO_LIMIT
+    }
+}
+
+test "a cluster keeps the connection if it can log in again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for works in [true, false] {
+            let c = two_brokers()
+            defer c.close()
+            let one = fake_broker(mut c, 1)?
+            defer one.close()
+            ends_login(mut c, 0)
+            let start = std.sys.Clock.now()
+            if works { one.accept_login(.Plain, 0)? }
+            let until = deadline_after(1000)
+            let found: Result<u64, Error> = try { .Ok(c.peer(address_of(1), until)?) } catch { e => .Err(e) }
+            if works {
+                assert found == .Ok(0) && c.peers[0].conn.until == until && ms_since(start) == 0
+                assert one.requests()?.len() == 2
+            } else {
+                // It tries a new connection, which is not possible here, and leaves time for it.
+                assert found == .Err(.HostNotFound) && c.peers.is_empty() && ms_since(start) == 500
+                assert one.requests()?.len() == 1
+            }
         }
     }
 }
@@ -121,14 +313,14 @@ test "SCRAM checks the password in both directions" {
         (
             .ScramSha256,
             "SCRAM-SHA-256",
-            "spj6emD6m7hklc6Zpfbr4y8B9FNdEOSCvpQ5bjnsgC4=",
-            "8rEZQGrksy9DW/v7GZX7uqWhZMHYZdGmb4vW+n0r1ng=",
+            "5JriW+2gw1i8yvD98kiGAnta/Xs7OogYm4PDCZ0mSs8=",
+            "ICVxjzBEMT2ByL4/h/EGklJDG5nZaZdZTjVo1VQEVCY=",
         ),
         (
             .ScramSha512,
             "SCRAM-SHA-512",
-            "DIdA2EtiuHAIHY80K1dVzItKyDZGI2o4TC2XSbbkaYtcE5HrTTcgCHy4TXn1vGzjVDg17+jQHBE8ntpkhQuV8Q==",
-            "Z2FyQQY6GACDrXj99N8M3Vc3GF9F9UvHBjmIP/scjcWT5tw519jKXFtWO+/0N1yiUn51+Bci4twfpU38ff8OIA==",
+            "zYuBbLjG69OUt1V9XLMZfKJEAfMvFmPFrBTdUZiVC6LoxaQB6MiMXGgEUyRaqCmRug8liaAG5uYjChOrC4TOAA==",
+            "quRIVsMDaI2gDA0rES7t+/4QqaHEA7BDgqPCs7eqOYoEX5xRQxlIYeAQGV6X04pfyn/0k5wC6X56f2gd0H6etw==",
         ),
     ]
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
@@ -157,10 +349,8 @@ test "SCRAM checks the password in both directions" {
 
 test "a connection is not usable after it was idle for too long" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
-        // The largest idle time, the lifetime of the login, and the time until the connection is not usable.
-        for (max_idle_ms, lifetime_ms, until) in [
-            (1000u32, 0i64, 1000i64), (std.u32.MAX, 0, 4_294_967_295), (1000, 2000, 1000), (5000, 2000, 1800),
-        ] {
+        // The largest idle time, and the lifetime of the login, which changes nothing.
+        for (max_idle_ms, lifetime_ms) in [(1000u32, 0i64), (std.u32.MAX, 0), (1000, 2000), (5000, 2000)] {
             let (client, server) = std.sim.SimNet.pair()?
             defer std.sys.Net.close_quiet(move server)
             let answers = [LOGIN_APIS.to_vec(), HANDSHAKE_OK.to_vec(), accepted_for("", lifetime_ms)]
@@ -169,7 +359,7 @@ test "a connection is not usable after it was idle for too long" {
             config.max_idle_ms = max_idle_ms
             let c = open_connection(move client, "localhost", config)?
             defer c.close()
-            std.sim.Env.advance(std.time.millis(until - 1))
+            std.sim.Env.advance(std.time.millis(max_idle_ms.to_i64() - 1))
             c.check()
             assert c.usable
             std.sim.Env.advance(std.time.millis(1))

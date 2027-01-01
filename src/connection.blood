@@ -15,7 +15,7 @@ pub struct Config {
     /// For a `Producer`, a `Consumer` and an `Admin`, the time limit of one call. For a `Connection`, the time limit
     /// to open the TCP connection, for the TLS handshake, and for each request. The DNS lookup has no
     /// time limit. If the client is over a limit of Kafka (quota), a request of a `Connection` waits before it is sent,
-    /// at most for this time too.
+    /// at most for this time too. The same is true if the client must log in again before the request, see `Login`.
     pub timeout_ms: u32 = 30_000,
     /// `.None` means no encryption.
     pub tls: Option<Tls> = .None,
@@ -43,14 +43,18 @@ pub linear struct Connection {
     priv secure: Option<Secure>,
     /// The first bytes of an answer that is not complete. With TLS, they are in `secure`.
     priv early: std.bytes.Bytes = std.bytes.Bytes.new(),
-    /// When to stop using the connection, because Kafka ends the login soon after it.
-    priv login_until: u64 = std.u64.MAX,
+    /// To log in again, see `renew_login`.
+    priv login: Option<Login> = .None,
+    /// Random bytes for the logins. They never leave the client.
+    priv secret: Vec<u8> = [],
+    /// When to log in again, because Kafka ends the login soon after it.
+    priv login_until: u64 = NO_LIMIT,
     priv max_idle_ms: u32,
     /// When to stop using the connection if there is no new request. This counts from the last request and not from its
     /// answer, because we can read an answer long after Kafka sent it.
     priv idle_until: u64 = NO_LIMIT,
-    /// Kafka has something for us that ends with the connection, so do not stop before this time because of the two
-    /// above.
+    /// Kafka has something for us that ends with the connection, so do not stop before this time because of
+    /// `idle_until`.
     busy_until: u64 = 0,
     /// All requests end at this time, also if `timeout_ms` is longer.
     priv until: u64 = NO_LIMIT,
@@ -97,8 +101,9 @@ fn check_config(config: Config) fails { Error } {
 
 pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
     let Connection {
-        fd, poll, client_id: _, timeout_ms: _, next_id: _, usable, apis: _, secure, early: _, login_until: _,
-        max_idle_ms: _, idle_until: _, busy_until: _, until: _, requests: _, sent_bytes: _, received_bytes: _,
+        fd, poll, client_id: _, timeout_ms: _, next_id: _, usable, apis: _, secure, early: _, login: _,
+        secret: _, login_until: _, max_idle_ms: _, idle_until: _, busy_until: _, until: _, requests: _, sent_bytes: _,
+        received_bytes: _,
     } = move c
     if move secure is .Some(s) {
         let bye = s.close()
@@ -655,7 +660,11 @@ priv fn Connection.handshake(mut c: Connection, host: str, config: Config)
     }
     if v.error_code != 0 { fail .Broker(v.error_code) }
     c.apis = v.apis.clone()
-    if config.login is .Some(login) { c.log_in(login)? }
+    if config.login is .Some(login) {
+        c.login = .Some(login.clone())
+        c.secret = random_bytes(32)?
+        c.log_in(login)?
+    }
 }
 
 priv fn Connection.api_versions(mut c: Connection, version: i16) -> ApiVersions
@@ -719,11 +728,15 @@ fn Connection.send_request(mut c: Connection, move request: std.bytes.Bytes, wai
     if size > std.i32.MAX.to_u64() { fail .InvalidInput }
     request.put_u32_be(0, size.to_u32())
     wait_for_broker(c.quiet_until, c.deadline(0))?
-    let deadline = c.deadline(wait_ms)
     // The broker gets nothing, so the connection is still usable.
+    if std.sys.Clock.now() >= c.deadline(wait_ms) { fail .TimedOut }
+    c.renew_login()?
+    let deadline = c.deadline(wait_ms)
     if std.sys.Clock.now() >= deadline { fail .TimedOut }
 
+    // A new login uses some IDs.
     let id = c.next_id
+    request.put_u32_be(8, id.to_u32())
     c.next_id = if id == std.i32.MAX { 0 } else { id + 1 }
     c.usable = false
     c.idle_until = deadline_after(c.max_idle_ms.to_u64())
@@ -747,9 +760,7 @@ fn Connection.quiet_until_at_most(c: Connection) -> u64 {
 }
 
 /// When to stop using the connection.
-priv fn Connection.old_at(c: Connection) -> u64 {
-    std.num.max(c.busy_until, std.num.min(c.idle_until, c.login_until))
-}
+priv fn Connection.old_at(c: Connection) -> u64 { std.num.max(c.busy_until, c.idle_until) }
 
 /// Kafka does not read the next request for this time.
 fn Connection.be_quiet(mut c: Connection, throttle_time_ms: i32) needs { std.sys.Clock } {
@@ -855,7 +866,7 @@ fn Connection.send_raw(mut c: Connection, data: std.bytes.Bytes, deadline: u64)
 }
 
 /// Finds out if the broker closed the connection while we did not use it, or can close it soon because it was idle for
-/// too long, or if the login ends. Then it is not usable.
+/// too long. Then it is not usable.
 fn Connection.check(mut c: Connection) needs { std.sys.Poll, std.sys.Clock } {
     if std.sys.Clock.now() >= c.old_at() { c.usable = false }
     let events: Vec<std.sys.PollEvent> = []

@@ -367,8 +367,9 @@ fn do_job(job: [u8]) -> bool needs { std.sys.Stdio } {
 - If producers use transactions, a share group also gets the records of transactions that were aborted or are still
   open. If you do not want this, set `share.isolation.level` to `read_committed` for the group.
 - `close` gives all records without a `commit` back to Kafka at once.
-- If your brokers end each login after some time (`connections.max.reauth.ms`), this can happen while you work on
-  records. Then `commit` fails with `Closed`, and the group gets these records again.
+- If your brokers end each login after some time (`connections.max.reauth.ms`), the consumer logs in again on the same
+  connection, and you keep your records. If this is not possible, for example because the password is not valid any more,
+  `commit` fails with `Closed`, and the group gets these records again.
 - The admin client shows [how much work is left](#offsets-of-a-share-group), and can make the group read records again.
 
 ## Read, process and write exactly once
@@ -1052,6 +1053,9 @@ connection: kafka.Config {
 
 `Tls.system` trusts the certificates of the operating system, and `main` then also needs
 `std.sys.TlsRoots`. For your own certificates, use `Tls.from_pem`.
+
+Kafka can end each login after some time (`connections.max.reauth.ms`). Shortly before that, the client logs in again on
+the same connection. If the broker refuses this, the client opens a new connection.
 
 ## More control
 

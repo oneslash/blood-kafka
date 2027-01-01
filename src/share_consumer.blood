@@ -217,8 +217,7 @@ fn ShareConsumer.close_until(move c: ShareConsumer, until: u64)
     cluster.close()
 }
 
-/// The locks end with their connection. So do not open a new one before they end, only because the old one was idle or
-/// its login ends soon.
+/// The locks end with their connection. So do not open a new one before they end, only because the old one was idle.
 priv fn ShareConsumer.keep_connections(mut c: ShareConsumer) {
     for i in 0..c.cluster.peers.len() {
         let number = c.cluster.peers[i].session.number

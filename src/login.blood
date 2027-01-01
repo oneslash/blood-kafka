@@ -8,9 +8,10 @@ priv const MAX_LIFETIME_MS: u64 = 2_592_000_000
 
 /// A wrong user name or password fails with `.Broker(58)`.
 ///
-/// Kafka can limit the time of a login (`connections.max.reauth.ms`). Then it closes the
-/// connection, and you must connect again. `Consumer`, `ShareConsumer`, `Producer` and `Admin` do this for you. But a
-/// `ShareConsumer` loses its records then, and other consumers get them again.
+/// Kafka can limit the time of a login (`connections.max.reauth.ms`). Before this time is over, the client logs in again
+/// on the same connection, when it sends the next request. If this fails, the request fails with `Closed`, and you must
+/// connect again. `Consumer`, `ShareConsumer`, `Producer` and `Admin` do this for you. But a `ShareConsumer` loses its
+/// records with the old connection, and other consumers get them again.
 pub struct Login {
     pub mechanism: Mechanism,
     pub username: str,
@@ -25,8 +26,34 @@ pub enum Mechanism {
     ScramSha512,
 }
 
+/// Logs in again on the open connection if the login ends soon (KIP-368). Kafka does not do this more than one time in
+/// a second, and it closes the connection if the login is wrong. Some other brokers cannot do this at all.
+///
+/// Call this only if all requests have their answer. After an error, the connection is not usable.
+fn Connection.renew_login(mut c: Connection)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    if std.sys.Clock.now() < c.login_until { return }
+    // The requests of the login must not start another one.
+    c.login_until = NO_LIMIT
+    let until = c.until
+    c.until = c.deadline(0)
+    let done: Result<(), Error> = try {
+        let .Some(login) = c.login.clone() else { fail .Closed }
+        c.log_in(login)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    c.until = until
+    if done is .Err(_) {
+        c.usable = false
+        // A new connection gives the exact error, and no other request was sent.
+        fail .Closed
+    }
+}
+
 fn Connection.log_in(mut c: Connection, login: Login)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
     let password = login.password.expose()
@@ -42,11 +69,12 @@ fn Connection.log_in(mut c: Connection, login: Login)
 }
 
 priv fn Connection.scram(mut c: Connection, sha512: bool, username: str, password: str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
     c.sasl_handshake(if sha512 { "SCRAM-SHA-512" } else { "SCRAM-SHA-256" })?
-    let nonce = std.enc.base64_str(random_bytes(24)?, .Standard)
+    // Each login needs another nonce that nobody can guess. The ID of the next request is different each time.
+    let nonce = std.enc.base64_str(std.crypto.hmac_sha256(c.secret, "${c.next_id}")[0..24], .Standard)
     let scram = Scram.start(sha512, username, nonce)
     let challenge = c.sasl_authenticate("n,,${scram.first}")?
     let proof = scram.prove(password, challenge)?
@@ -89,7 +117,7 @@ priv fn Connection.sasl_authenticate(mut c: Connection, message: str) -> str
     let .Some(answer) = read_nullable_text(frame, mut r)? else { fail .Malformed }
     let lifetime_ms = read_i64(mut r)?
     if lifetime_ms > 0 {
-        // Kafka closes the connection at the first request after this time, and does not answer it.
+        // Kafka closes the connection at the first request after the full time, and does not answer it.
         c.login_until = deadline_after(std.num.min(lifetime_ms.to_u64(), MAX_LIFETIME_MS) * 9 / 10)
     }
     answer

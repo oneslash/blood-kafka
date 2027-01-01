@@ -359,8 +359,9 @@ fn Cluster.check_peers(mut c: Cluster) needs { std.sys.Poll, std.sys.Clock } {
 /// The index of an open connection to this address. This can change the other indexes. To connect,
 /// and all requests on this connection until the next call, end at `until`.
 ///
-/// Kafka closes connections that nobody uses, and it can end a login. After a request on such a connection, nobody
-/// knows if Kafka did the work. So this checks the connection. Call it again if there was a long step since then.
+/// Kafka closes connections that nobody uses. After a request on such a connection, nobody knows if Kafka did the work.
+/// So this checks the connection. Call it again if there was a long step since then. If the login ends soon, this logs
+/// in again, or opens a new connection if that does not work.
 ///
 /// If the client is over a limit, this waits until Kafka reads the next request, or fails if that is after `until`.
 fn Cluster.peer(mut c: Cluster, a: Address, until: u64) -> u64
@@ -414,9 +415,12 @@ priv fn Cluster.open_peer(mut c: Cluster, a: Address, is_second: bool, until: u6
             c.peers[i].conn.check()
         }
         if c.peers[i].conn.usable {
+            // This leaves time for a new connection.
+            c.peers[i].conn.until = share(until, 2)
+            c.peers[i].conn.renew_login() ?? ()
             c.peers[i].conn.until = until
-            return i
         }
+        if c.peers[i].conn.usable { return i }
         c.drop_peer(i)
     }
     // There is only one second connection.
