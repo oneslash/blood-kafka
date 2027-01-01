@@ -10,7 +10,7 @@ priv const OTHER_DIRECTORY: str = "AAECAwQFBgcICQoLDA0ODw"
 /// The cluster of `a` has a fixed list of voters. The other one starts with the voter 1.
 priv fn test_voters(mut a: kafka.Admin)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
-    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
     let version = in_container("${TOOLS}/kafka-topics.sh --version 2>/dev/null")?
     let to_two = [controller_at("v2")]
@@ -30,8 +30,46 @@ priv fn test_voters(mut a: kafka.Admin)
     assert a.remove_voter(1, OTHER_DIRECTORY)? is .Some(e) && e.code == UNSUPPORTED
 
     let _ = docker(["compose", "--profile", "voters", "up", "--detach", "--wait", "--force-recreate", "v1", "v2"])?
+    group_keeps_old_way()?
     change_voters(to_two)?
     let _ = docker(["compose", "--profile", "voters", "stop", "--timeout", "0", "v1", "v2"])?
+}
+
+/// Kafka 4 does not change a group of this cluster to the new way, so our consumer must join it in the old one.
+priv fn group_keeps_old_way()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let server = "--bootstrap-server v1:9092"
+    let _ = in_container("${TOOLS}/kafka-topics.sh ${server} --create --topic shared --partitions 2")?
+    start_java("kept", "classic", server)?
+    let a = open_admin("localhost:19090")?
+    defer a.close()
+    wait_for_java(mut a, "kept")?
+    let c = kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:19090"],
+        topics: [kafka.ConsumerTopic { name: "shared" }],
+        start: .Earliest,
+        group: .Some("kept"),
+        share_partitions: true,
+        limits: kafka.FetchLimits { max_wait_ms: 100 },
+    })?
+    defer c.close()
+    wait_for_partitions(mut c, 1)?
+    assert kind_of(mut a, "kept")? == "classic"
+    stop_java()?
+    wait_for_partitions(mut c, 2)?
+}
+
+priv fn wait_for_partitions(mut c: kafka.Consumer, count: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.PollError }
+{
+    let end = std.sys.Clock.now() + 60 * SECOND
+    while c.partitions().len() != count {
+        assert std.sys.Clock.now() < end
+        let _ = c.poll()?
+    }
 }
 
 priv fn change_voters(to_two: [kafka.QuorumListener])
