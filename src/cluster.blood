@@ -21,6 +21,9 @@ priv linear struct Peer {
     conn: Connection,
     /// See `group_peer` and `question_peer`.
     is_second: bool = false,
+    /// A request of `Consumer.join` has no answer yet, so the connection is not for other requests. This can take
+    /// minutes.
+    is_waiting: bool = false,
     /// Only for a `ShareConsumer`.
     session: ShareSession = ShareSession {},
 }
@@ -41,7 +44,7 @@ linear struct Cluster {
     /// From the caller. The metadata has the others.
     hosts: Vec<Address>,
     nodes: Vec<Node>,
-    /// At most one connection for each address, and a second one for one of them.
+    /// At most one connection for each address, a second one for one of them, and one with `is_waiting`.
     peers: Vec<Peer>,
     /// Without the requests and the bytes of the connections in `peers`.
     stats: NetworkStats = NetworkStats {},
@@ -330,9 +333,22 @@ fn Cluster.addresses_for_questions(mut c: Cluster) -> Vec<Address> needs { std.s
     all
 }
 
-priv fn Cluster.peer_index(c: Cluster, a: Address, is_second: bool) -> Option<u64> {
-    c.peers.find_index { p => p.is_second == is_second && p.address == a }
+fn Cluster.peer_index(c: Cluster, a: Address, is_second: bool) -> Option<u64> {
+    c.peers.find_index { p => !p.is_waiting && p.is_second == is_second && p.address == a }
 }
+
+/// The index of the connection with `is_waiting`. There is at most one.
+fn Cluster.waiting(c: Cluster) -> Option<u64> { c.peers.find_index { p => p.is_waiting } }
+
+/// Other requests can use the connection again, if it is still good and there is no other one in its place.
+fn Cluster.stop_waiting(mut c: Cluster) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(i) = c.waiting() else { return }
+    let (a, is_second) = (c.peers[i].address.clone(), c.peers[i].is_second)
+    let has_other = if is_second { c.second_peer() is .Some(_) } else { c.peer_index(a, false) is .Some(_) }
+    if has_other || !c.peers[i].conn.usable { c.drop_peer(i) } else { c.peers[i].is_waiting = false }
+}
+
+fn Cluster.second_peer(c: Cluster) -> Option<u64> { c.peers.find_index { p => p.is_second && !p.is_waiting } }
 
 /// Finds the connections that are not usable any more.
 fn Cluster.check_peers(mut c: Cluster) needs { std.sys.Poll, std.sys.Clock } {
@@ -404,7 +420,7 @@ priv fn Cluster.open_peer(mut c: Cluster, a: Address, is_second: bool, until: u6
         c.drop_peer(i)
     }
     // There is only one second connection.
-    if is_second && c.peers.find_index({ p => p.is_second }) is .Some(i) { c.drop_peer(i) }
+    if is_second && c.second_peer() is .Some(i) { c.drop_peer(i) }
     let conn = Connection.connect_until(a.host, a.port, c.config, until) catch { e => {
         c.stats.failed_connections += 1
         fail e
@@ -429,7 +445,7 @@ fn Cluster.network_stats(c: Cluster) -> NetworkStats {
 }
 
 priv fn close_peer(move p: Peer) needs { std.sys.Net, std.sys.Poll } {
-    let Peer { address: _, conn, is_second: _, session: _ } = move p
+    let Peer { address: _, conn, is_second: _, is_waiting: _, session: _ } = move p
     conn.close()
 }
 

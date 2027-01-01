@@ -1,0 +1,1218 @@
+/// Groups in the old way. Broker 1 is the coordinator of group "g", and the leader of all partitions of topic "t".
+namespace kafka
+
+/// An open consumer that is not in the group yet. Kafka does not have the new way.
+priv fn classic(epoch: i32, owned: [i32]) -> Consumer needs { std.sys.Clock } {
+    let c = sharing(.Earliest, owned)
+    c.only_classic = true
+    c.member.is_classic = true
+    c.member.epoch = epoch
+    c.member.named = parts_of(owned)
+    if epoch == JOIN { c.member.heartbeat_at = 0 }
+    c
+}
+
+priv fn parts_of(partitions: [i32]) -> Vec<MemberTopic> {
+    if partitions.is_empty() { [] } else { [MemberTopic { topic: "t", partitions: partitions.to_vec() }] }
+}
+
+priv fn join_request(id: str) -> (i16, Vec<u8>) {
+    let w = std.bytes.Bytes.new()
+    write_join_group(mut w, "g", id, ["t"])
+    (JOIN_GROUP, w.into_vec())
+}
+
+priv fn sync_request(generation: i32, all: [(str, Vec<MemberTopic>)]) -> (i16, Vec<u8>) {
+    let w = std.bytes.Bytes.new()
+    write_sync_group(mut w, "g", generation, "member-a", all)
+    (SYNC_GROUP, w.into_vec())
+}
+
+priv fn classic_heartbeat_of(generation: i32) -> (i16, Vec<u8>) {
+    let w = std.bytes.Bytes.new()
+    write_classic_heartbeat(mut w, "g", Member { id: "member-a", epoch: generation })
+    (CLASSIC_HEARTBEAT, w.into_vec())
+}
+
+priv fn leave_request() -> (i16, Vec<u8>) {
+    let w = std.bytes.Bytes.new()
+    write_leave_group(mut w, "g", "member-a")
+    (LEAVE_GROUP, w.into_vec())
+}
+
+/// The members and their topics are only for the leader.
+priv fn join_answer(code: i16, generation: i32, leader: str, id: str, members: [(str, Vec<str>)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00") // tags, throttle
+    write_i16(mut w, code)
+    write_i32(mut w, generation)
+    write_bytes(mut w, "consumer")
+    write_bytes(mut w, "range")
+    write_bytes(mut w, leader)
+    w.push_byte(0)
+    write_bytes(mut w, id)
+    write_len(mut w, members.len())
+    for (member_id, topics) in members {
+        write_bytes(mut w, member_id)
+        write_null(mut w)
+        write_bytes(mut w, subscription_of(topics))
+        write_no_tags(mut w)
+    }
+    write_no_tags(mut w)
+    w.into_vec()
+}
+
+priv fn join_refused(code: i16, id: str = "") -> Vec<u8> { join_answer(code, -1, "", id, []) }
+
+/// Another member is the leader.
+priv fn follows(generation: i32) -> Vec<u8> { join_answer(0, generation, "member-b", "member-a", []) }
+
+priv fn sync_answer(code: i16, partitions: [i32]) -> Vec<u8> { sync_answer_with(code, parts_of(partitions)) }
+
+priv fn sync_answer_with(code: i16, topics: [MemberTopic]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00")
+    write_i16(mut w, code)
+    write_null(mut w)
+    write_null(mut w)
+    if code == 0 { write_bytes(mut w, assignment_of(topics)) } else { write_len(mut w, 0) }
+    write_no_tags(mut w)
+    w.into_vec()
+}
+
+/// Heartbeat v4, or LeaveGroup v5 without members.
+priv fn classic_code(code: i16, api_key: i16 = CLASSIC_HEARTBEAT) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00")
+    write_i16(mut w, code)
+    if api_key == LEAVE_GROUP { write_len(mut w, 0) }
+    write_no_tags(mut w)
+    w.into_vec()
+}
+
+/// Everything after the answer to JoinGroup, for a member that is not the leader.
+priv fn answer_sync(mut b: FakeBroker, partitions: [i32]) needs { std.sys.Net } {
+    b.answer(sync_answer(0, partitions))
+    b.answer(metadata_with(TOPIC_ID, [1, 1]))
+    let saved: Vec<(i32, i16, i64)> = []
+    for p in partitions { saved.push((p, 0, 5)) }
+    b.answer(offsets_answer(OFFSET_FETCH, saved))
+}
+
+/// The API key of each request.
+priv fn keys_of(b: FakeBroker) -> Vec<i16> needs { std.sys.Net } fails { std.sys.IoError } {
+    let all: Vec<i16> = []
+    for (key, _) in b.requests()? { all.push(key) }
+    all
+}
+
+test "the requests of a member in the old way" {
+    let (_, join) = join_request("me")
+    // Session 45000, rebalance 300000, no instance ID, and one way to share: "range", with the topics as classic strings.
+    assert join == b"\x02g\x00\x00\xaf\xc8\x00\x04\x93\xe0\x03me\x00\x09consumer\x02\x06range\x0e\x00\x00\x00\x00\x00\x01\x00\x01t\xff\xff\xff\xff\x00\x00\x00"
+    let all = [("me", parts_of([0, 1])), ("you", parts_of([]))]
+    let w = std.bytes.Bytes.new()
+    write_sync_group(mut w, "g", 3, "me", all)
+    assert w.view_of()
+        == b"\x02g\x00\x00\x00\x03\x03me\x00\x09consumer\x06range\x03\x03me\x1a\x00\x00\x00\x00\x00\x01\x00\x01t\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x01\xff\xff\xff\xff\x00\x04you\x0b\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\x00\x00"
+    let (_, heartbeat) = classic_heartbeat_of(3)
+    assert heartbeat == b"\x02g\x00\x00\x00\x03\x09member-a\x00\x00"
+    let (_, leave) = leave_request()
+    assert leave == b"\x02g\x02\x09member-a\x00\x00\x00\x00"
+}
+
+priv fn join_result(body: [u8]) -> Result<Joined, Error> { try { .Ok(decode_join_group(response(1, body)[4..])?) } catch { e => .Err(e) } }
+
+priv fn sync_result(body: [u8]) -> Result<Vec<MemberTopic>, Error> {
+    try { .Ok(decode_sync_group(response(1, body)[4..])?) } catch { e => .Err(e) }
+}
+
+test "the answer to JoinGroup" {
+    let b = ("member-b", ["u", "t"].to_vec())
+    let leader = join_answer(0, 4, "member-a", "member-a", [("member-a", ["t"].to_vec()), b.clone()])
+    let members = [
+        Subscription { id: "member-a", instance_id: .None, topics: ["t"] },
+        Subscription { id: "member-b", instance_id: .None, topics: ["u", "t"] },
+    ]
+    assert join_result(leader) == .Ok(Joined { error_code: 0, generation: 4, id: "member-a", members: members.to_vec() })
+    assert join_result(follows(4)) == .Ok(Joined { error_code: 0, generation: 4, id: "member-a", members: [] })
+    // A new member gets its ID with an error.
+    let new = join_result(join_refused(MEMBER_ID_REQUIRED, "member-a"))
+    assert new == .Ok(Joined { error_code: MEMBER_ID_REQUIRED, generation: -1, id: "member-a", members: [] })
+
+    for body in [leader.clone(), follows(4), join_refused(25)] {
+        for n in 0..body.len() { assert join_result(body[0..n]) is .Err(_) }
+        let long = body.clone()
+        long.push(0)
+        assert join_result(long) == .Err(.Malformed)
+    }
+    for wrong in [
+        join_answer(0, 0, "member-b", "member-a", []),
+        join_answer(0, 4, "member-b", "", []),
+        // The leader without itself, and members for somebody who is not the leader.
+        join_answer(0, 4, "member-b", "member-a", [b.clone()]),
+        join_answer(0, 4, "member-a", "member-a", [b.clone()]),
+        join_answer(0, 4, "member-a", "member-a", []),
+        join_answer(0, 4, "member-b", "member-a", [("member-a", ["t"].to_vec()), b]),
+    ] { assert join_result(wrong) == .Err(.Malformed) }
+    // Not the way that we asked for.
+    let other = follows(4)
+    let .Some(at) = other.find_index { x => x == b"r"[0] } else { fail Error.Malformed }
+    // The first "r" is in "consumer".
+    other[at + 2] = b"s"[0]
+    assert join_result(other) == .Err(.Malformed)
+}
+
+priv fn topics_in(data: [u8]) -> Result<Vec<str>, Error> { try { .Ok(decode_subscription(data)?) } catch { e => .Err(e) } }
+
+test "the topics of other clients" {
+    // Version 3, with user data, the old partitions, a generation and a rack.
+    let java = b"\x00\x03\x00\x00\x00\x02\x00\x01t\x00\x01u\x00\x00\x00\x01x\x00\x00\x00\x00\x00\x00\x00\x07\x00\x01r"
+    assert topics_in(java) == .Ok(["t", "u"])
+    assert topics_in(subscription_of([])) == .Ok([])
+    for n in 0..12u64 { assert topics_in(java[0..n]) is .Err(_) }
+    assert topics_in(b"\xff\xff\x00\x00\x00\x00") == .Err(.Malformed)
+    assert topics_in(b"\x00\x00\xff\xff\xff\xff") == .Err(.Malformed)
+}
+
+test "the answer to SyncGroup" {
+    let both = [MemberTopic { topic: "t", partitions: [2, 0] }, MemberTopic { topic: "u", partitions: [0] }]
+    assert sync_result(sync_answer_with(0, both)) == .Ok(both.to_vec())
+    // No partitions, and a leader that does not know this member.
+    assert sync_result(sync_answer(0, [])) == .Ok([])
+    assert sync_result(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00") == .Ok([])
+    assert sync_result(sync_answer(REBALANCE_IN_PROGRESS, [])) == .Err(.Broker(REBALANCE_IN_PROGRESS))
+    // A long name is not copied for each partition.
+    let many: Vec<i32> = []
+    for p in 0..100_000i32 { many.push(p) }
+    let long = [MemberTopic { topic: std.text.repeat("t", MAX_STRING), partitions: move many }]
+    assert sync_result(sync_answer_with(0, long)) == .Ok(long.to_vec())
+    for wrong in [parts_of([-1]), parts_of([1, 0, 1]), [both[0].clone(), both[0].clone()].to_vec()] {
+        assert sync_result(sync_answer_with(0, wrong)) == .Err(.Malformed)
+    }
+    let body = sync_answer_with(0, both)
+    for n in 0..body.len() { assert sync_result(body[0..n]) is .Err(_) }
+    body.push(0)
+    assert sync_result(body) == .Err(.Malformed)
+}
+
+priv fn classic_error(api_key: i16, body: [u8]) -> Option<Error> {
+    let frame = response(1, body)[4..].to_vec()
+    try {
+        if api_key == LEAVE_GROUP { decode_leave_group(frame)? } else { decode_classic_heartbeat(frame)? }
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "the answers to Heartbeat and LeaveGroup" {
+    assert classic_error(CLASSIC_HEARTBEAT, classic_code(0)) is .None && classic_error(CLASSIC_HEARTBEAT, classic_code(27)) == .Some(.Broker(27))
+    let body = classic_code(0)
+    for n in 0..body.len() { assert classic_error(CLASSIC_HEARTBEAT, body[0..n]) is .Some(_) }
+    body.push(0)
+    assert classic_error(CLASSIC_HEARTBEAT, body) == .Some(.Malformed)
+    assert classic_error(LEAVE_GROUP, classic_code(0, LEAVE_GROUP)) is .None
+    // The member is not in the group any more.
+    assert classic_error(LEAVE_GROUP, b"\x00\x00\x00\x00\x00\x00\x00\x02\x09member-a\x00\x00\x19\x00\x00") is .None
+    assert classic_error(LEAVE_GROUP, classic_code(16, LEAVE_GROUP)) == .Some(.Broker(16))
+}
+
+/// The topics of a member have spaces between them. Returns the partitions of each member: "a: t0 t1, b: t2".
+priv fn ranges(members: [(str, str, str)], topics: [(str, u64)]) -> str {
+    let all: Vec<Subscription> = []
+    for (id, instance_id, names) in members {
+        let instance: Option<str> = if instance_id.is_empty() { .None } else { .Some(instance_id.clone()) }
+        let wanted: Vec<str> = []
+        for name in std.text.split_whitespace(names) { wanted.push(name.clone()) }
+        all.push(Subscription { id: id.clone(), instance_id: move instance, topics: move wanted })
+    }
+    let sizes: Vec<TopicSize> = []
+    for (topic, size) in topics { sizes.push(TopicSize { topic: topic.clone(), size }) }
+    let text = ""
+    for (id, mine) in assign_ranges(all, sizes) {
+        if !text.is_empty() { text.push(", ") }
+        text.push("${id}:")
+        for t in mine { for p in t.partitions { text.push(" ${t.topic}${p}") } }
+    }
+    text
+}
+
+test "the leader shares the partitions like the Java client" {
+    // The examples in the documentation of RangeAssignor.
+    let two = [("b", "", "t u"), ("a", "", "t u")]
+    assert ranges(two, [("t", 3), ("u", 3)]) == "a: t0 t1 u0 u1, b: t2 u2"
+    assert ranges(two, [("t", 4), ("u", 2)]) == "a: t0 t1 u0, b: t2 t3 u1"
+    // More members than partitions.
+    assert ranges([("c", "", "t"), ("a", "", "t"), ("b", "", "t")], [("t", 2)]) == "a: t0, b: t1, c:"
+    assert ranges([("c", "", "t"), ("a", "", "t"), ("b", "", "t")], [("t", 8)]) == "a: t0 t1 t2, b: t3 t4 t5, c: t6 t7"
+    // Each topic is only for the members that want it.
+    assert ranges([("a", "", "t"), ("b", "", "t u"), ("c", "", "u")], [("t", 3), ("u", 3)]) == "a: t0 t1, b: t2 u0 u1, c: u2"
+    // A topic that does not exist, and a member without topics.
+    assert ranges([("a", "", "t u"), ("b", "", "")], [("t", 0), ("u", 1)]) == "a: u0, b:"
+    // Members with an instance ID are first, and it is more important than the member ID.
+    let fixed = [("a", "", "t"), ("b", "y", "t"), ("c", "x", "t")]
+    assert ranges(fixed, [("t", 3)]) == "c: t0, b: t1, a: t2"
+}
+
+test "topics_of has each topic one time" {
+    let one = Subscription { id: "a", instance_id: .None, topics: ["u", "t"] }
+    let two = Subscription { id: "b", instance_id: .None, topics: ["s", "t"] }
+    assert topics_of([one, two]) == ["s", "t", "u"]
+    assert topics_of([]).is_empty()
+}
+
+test "open sends the join, and poll gets the partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [])
+        defer c.close()
+        c.member = member(JOIN, [], [])
+        c.first_partitions = []
+        c.coordinator = .None
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // Kafka 3.8 has only the first version of the new way, and we cannot use it.
+        for api in mut c.cluster.peers[0].conn.apis { if api.api_key == CONSUMER_GROUP_HEARTBEAT { api.max_version = 0 } }
+
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(coordinator_is(1))
+        one.answer(join_refused(MEMBER_ID_REQUIRED, "member-a"))
+        let before = std.sys.Clock.now()
+        c.prepare()?
+        assert std.sys.Clock.now() == before
+        assert c.member.is_classic && c.member.id == "member-a" && c.member.epoch == JOIN && c.joining is .Some(_)
+        let sent = one.requests()?
+        assert sent.len() == 4 && sent[2] == join_request("") && sent[3] == join_request("member-a")
+
+        // The other members need some time.
+        for _ in 0..3 { assert poll_summary(mut c) == .Ok([]) }
+        assert std.sys.Clock.now() - before == 1_500_000_000
+        // `commit` and `keep_alive` have nothing to do.
+        assert commit_error(mut c) is .None && keep_alive_error(mut c) is .None
+        assert one.requests()?.is_empty()
+
+        // This one is the leader. It needs the topics of all members.
+        let members = [("member-b", ["t"].to_vec()), ("member-a", ["t"].to_vec())]
+        one.answer(join_answer(0, 3, "member-a", "member-a", members))
+        one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+        one.answer(sync_answer(0, [0, 1]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+        one.answer(offsets_answer(OFFSET_FETCH, [(0, 0, 7), (1, 0, 8)]))
+        one.answer(fetched([(0, 0, records_from(7, 1)?), (1, 0, [])]))
+        assert poll_summary(mut c) == .Ok([(0, 7, 1)])
+        assert positions_of(c) == [(0, 8), (1, 8)] && c.member.epoch == 3 && c.joining is .None
+        let shared = [("member-a", parts_of([0, 1])), ("member-b", parts_of([2]))]
+        let want = [
+            metadata_request(), sync_request(3, shared), metadata_request(), (OFFSET_FETCH, saved_of([0, 1])),
+            (FETCH, fetch_of([(0, 7), (1, 8)], 500)),
+        ]
+        assert one.requests()? == want
+        assert c.stats.problems == 0 && c.cluster.peers.len() == 1
+
+        // The next heartbeat is 3 seconds after the request.
+        assert c.member.heartbeat_at == deadline_after(3_000)
+        c.member.heartbeat_at -= 1
+        one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+        let w = std.bytes.Bytes.new()
+        write_offset_commit(mut w, 10, "g", .Some(Member { id: "member-a", epoch: 3 }), offsets_of([(0, 8)]))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0)]))
+        assert commit_error(mut c) is .None
+        assert one.requests()? == [metadata_request(), (OFFSET_COMMIT, w.into_vec())]
+        one.answer(classic_code(0, LEAVE_GROUP))
+    }
+}
+
+test "poll wakes up when the other members are ready" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        c.limits.max_wait_ms = 10_000
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 2_000_000_000 })
+        one.answer(follows(3))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        answer_sync(mut one, [1])
+        one.answer(fetched([(1, 0, records_from(5, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(1, 5, 1)])
+        assert std.sys.Clock.now() == 2_000_000_000
+        // Only the leader sends the partitions of all members.
+        let sent = one.requests()?
+        assert sent.len() == 5 && sent[0] == join_request("member-a") && sent[1] == sync_request(3, [])
+        one.answer(classic_code(0, LEAVE_GROUP))
+    }
+}
+
+test "the group changes: commit still works, and poll joins again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(2, [0, 1])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        c.positions[0].offset = 11
+        c.positions[0].used = true
+        c.positions[1].used = true
+        c.member.heartbeat_at = 0
+        one.answer(classic_code(REBALANCE_IN_PROGRESS))
+        assert keep_alive_error(mut c) is .None
+        assert one.requests()? == [classic_heartbeat_of(2)]
+        assert c.member.must_join && positions_of(c) == [(0, 11), (1, 10)]
+        assert c.member.heartbeat_at == deadline_after(3_000)
+        // The next heartbeats are also necessary.
+        c.member.heartbeat_at = 0
+        one.answer(classic_code(REBALANCE_IN_PROGRESS))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 0, 0)]))
+        assert commit_error(mut c) is .None
+        assert keys_of(one)? == [CLASSIC_HEARTBEAT, METADATA, OFFSET_COMMIT]
+
+        // `poll` gives all partitions back first.
+        assert poll_summary(mut c) == .Ok([])
+        assert one.requests()? == [join_request("member-a")]
+        assert positions_of(c).is_empty() && !c.lost_progress && c.member.epoch == JOIN && !c.member.must_join
+        one.answer(follows(3))
+        answer_sync(mut one, [1])
+        one.answer(fetched([(1, 0, [])]))
+        assert poll_summary(mut c) == .Ok([])
+        assert positions_of(c) == [(1, 5)] && c.member.epoch == 3
+
+        // Without a commit, others can read the same records again.
+        c.positions[0].used = true
+        c.member.heartbeat_at = 0
+        one.answer(classic_code(REBALANCE_IN_PROGRESS))
+        assert poll_summary(mut c) == .Ok([]) && c.lost_progress
+        assert c.stats.problems == 0
+        // For `close`, which needs a new connection.
+        c.member.id = ""
+    }
+}
+
+test "a member that lost its place joins again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (code, id) in [(UNKNOWN_MEMBER_ID, ""), (GROUP_ID_NOT_FOUND, ""), (ILLEGAL_GENERATION, "member-a")] {
+            // `poll` finds out.
+            let c = classic(2, [0])
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            c.member.heartbeat_at = 0
+            one.answer(classic_code(code))
+            if id.is_empty() { one.answer(join_refused(MEMBER_ID_REQUIRED, "member-a")) }
+            assert poll_summary(mut c) == .Ok([]) && positions_of(c).is_empty() && c.stats.problems == 1
+            let sent = one.requests()?
+            assert sent[1] == join_request(id) && sent[sent.len() - 1] == join_request("member-a")
+            c.member.id = ""
+
+            // `commit` finds out, in a heartbeat or in the answer for the offsets.
+            for late in [false, true] {
+                let d = classic(2, [0])
+                defer d.close()
+                let two = fake_broker(mut d.cluster, 1)?
+                defer two.close()
+                d.positions[0].used = true
+                if late {
+                    two.answer(metadata_with(TOPIC_ID, [1, 1]))
+                    two.answer(offsets_answer(OFFSET_COMMIT, [(0, code, 0)]))
+                } else {
+                    d.member.heartbeat_at = 0
+                    two.answer(classic_code(code))
+                }
+                for _ in 0..2 { assert commit_error(mut d) == .Some(.Broker(code)) }
+                assert keep_alive_error(mut d) == .Some(.Broker(code))
+                assert positions_of(d).is_empty() && d.member.id == id && d.member.epoch == JOIN && d.lost_progress
+                d.member.id = ""
+            }
+        }
+    }
+}
+
+test "the group changes again during the join" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (code, id) in [(REBALANCE_IN_PROGRESS, "member-a"), (ILLEGAL_GENERATION, "member-a"), (UNKNOWN_MEMBER_ID, "")] {
+            let c = classic(JOIN, [])
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(follows(3))
+            one.answer(sync_answer(code, []))
+            if id.is_empty() { one.answer(join_refused(MEMBER_ID_REQUIRED, "member-a")) }
+            one.answer(follows(5))
+            answer_sync(mut one, [0])
+            one.answer(fetched([(0, 0, [])]))
+            assert poll_summary(mut c) == .Ok([])
+            assert positions_of(c) == [(0, 5)] && c.member.epoch == 5
+            let sent = one.requests()?
+            assert sent[1] == sync_request(3, []) && sent[2] == join_request(id)
+            one.answer(classic_code(0, LEAVE_GROUP))
+        }
+        // Kafka forgot the ID before the join.
+        let c = classic(JOIN, [])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(join_refused(UNKNOWN_MEMBER_ID))
+        one.answer(join_refused(MEMBER_ID_REQUIRED, "member-c"))
+        assert poll_summary(mut c) == .Ok([]) && c.member.id == "member-c"
+        assert one.requests()? == [join_request("member-a"), join_request(""), join_request("member-c")]
+        c.member.id = ""
+    }
+}
+
+test "poll fails if Kafka does not let the member join" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The members have no common way, a wrong session timeout, no permission, or the group is full.
+        for code in [23i16, 26, 30, 81, MEMBER_ID_REQUIRED] {
+            let c = classic(JOIN, [])
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(join_refused(code, "member-b"))
+            assert poll_summary(mut c) == .Err(.Broker(code))
+            assert keys_of(one)? == [JOIN_GROUP] && c.joining is .None
+            c.member.id = ""
+        }
+        // An ID that is not there.
+        let c = classic(JOIN, [])
+        defer c.close()
+        c.member.id = ""
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(join_refused(MEMBER_ID_REQUIRED, ""))
+        assert poll_summary(mut c) == .Err(.Malformed)
+    }
+}
+
+test "poll says it if the coordinator has a problem for too long" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        c.limits.max_wait_ms = 5_000
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // Every 100 ms, for 1 second.
+        for n in 0..11u64 {
+            if n > 0 { one.answer(coordinator_is(1)) }
+            one.answer(join_refused(COORDINATOR_LOAD_IN_PROGRESS))
+        }
+        assert poll_summary(mut c) == .Err(.Broker(COORDINATOR_LOAD_IN_PROGRESS))
+        assert std.sys.Clock.now() == 1_000_000_000 && one.requests()?.len() == 21
+        c.member.id = ""
+    }
+}
+
+test "open waits for the ID of a new member" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        c.member.id = ""
+        // This broker does not answer.
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let got: Option<Error> = try {
+            c.follow_group(deadline_after(400))?
+        } catch { e => .Some(e) }
+        assert got == .Some(.TimedOut) && std.sys.Clock.now() == 400_000_000
+        assert c.joining is .None && c.cluster.peers.is_empty()
+        assert one.requests()? == [join_request("")]
+    }
+}
+
+test "a member waits for the leader, and an old problem is not forgotten before the end" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // It was the leader before.
+        c.sizes = [TopicSize { topic: "t", size: 2 }]
+        c.group_fails_at = 900_000_000_000
+        one.answer(follows(3))
+        assert poll_summary(mut c) == .Ok([])
+        assert c.joining is .Some(j) && j.generation == 3 && j.sent.deadline == 305_000_000_000
+        assert c.sizes.is_empty() && c.group_fails_at == 900_000_000_000 && !c.has_slow_error
+        c.has_slow_error = true
+        answer_sync(mut one, [0])
+        one.answer(fetched([(0, 0, [])]))
+        assert poll_summary(mut c) == .Ok([])
+        assert positions_of(c) == [(0, 5)] && c.group_fails_at == NO_LIMIT && !c.has_slow_error
+        one.answer(classic_code(0, LEAVE_GROUP))
+    }
+}
+
+test "the connection breaks during the join, and the member keeps its ID" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        assert poll_summary(mut c) == .Ok([]) && c.joining is .Some(_)
+        std.sys.Net.shutdown_write(one.fd)?
+        // Other requests go to another connection.
+        let two = fake_broker(mut c.cluster, 1)?
+        defer two.close()
+        two.answer(coordinator_is(1))
+        two.answer(follows(4))
+        answer_sync(mut two, [0])
+        two.answer(fetched([(0, 0, [])]))
+        assert poll_summary(mut c) == .Ok([])
+        assert positions_of(c) == [(0, 5)] && c.cluster.peers.len() == 1
+        assert one.requests()? == [join_request("member-a")]
+        assert two.requests()?[1] == join_request("member-a")
+        assert c.stats.problems == 1 && c.stats().network.requests == 7
+        two.answer(classic_code(0, LEAVE_GROUP))
+    }
+}
+
+test "Kafka does not answer the join for too long" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        c.limits.max_wait_ms = 304_000
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        assert poll_summary(mut c) == .Ok([])
+        assert std.sys.Clock.now() == 304_000_000_000 && c.joining is .Some(_)
+        let two = fake_broker(mut c.cluster, 1)?
+        defer two.close()
+        two.answer(coordinator_is(1))
+        two.answer(follows(4))
+        answer_sync(mut two, [0])
+        two.answer(fetched([(0, 0, records_from(5, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 5, 1)])
+        // 305 seconds, and then a new try after 100 ms.
+        assert std.sys.Clock.now() == 305_100_000_000 && c.stats.problems == 1
+        two.answer(classic_code(0, LEAVE_GROUP))
+    }
+}
+
+test "the connection of the join is for other requests again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (second, other, want) in [
+            // Is this the second connection to the broker, is there another one now, and how many stay?
+            (false, false, 1u64), (false, true, 1), (true, false, 1), (true, true, 1),
+        ] {
+            let c = two_brokers()
+            defer c.close()
+            let one = fake_broker(mut c, 1)?
+            defer one.close()
+            c.peers[0].is_second = second
+            c.peers[0].is_waiting = true
+            assert c.waiting() == .Some(0) && c.peer_index(address_of(1), second) is .None
+            assert c.second_peer() is .None
+            let others: Vec<FakeBroker> = Vec.new_linear()
+            defer Vec.drain_with(move others) { move b => b.close() }
+            if other {
+                others.push_linear(fake_broker(mut c, if second { 2 } else { 1 })?)
+                c.peers[1].is_second = second
+            }
+            c.stop_waiting()
+            assert c.waiting() is .None && c.peers.len() == want
+            // The newer one stays.
+            assert c.peers[0].address == address_of(if second && other { 2 } else { 1 })
+            c.stop_waiting()
+            assert c.peers.len() == want
+        }
+        // Without an answer, it is not usable.
+        let c = two_brokers()
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        c.peers[0].is_waiting = true
+        c.peers[0].conn.usable = false
+        c.stop_waiting()
+        assert c.peers.is_empty()
+    }
+}
+
+test "close leaves the group in the old way" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // In the group, with an ID but not in the group, and without an ID.
+        for (epoch, id) in [(2i32, "member-a"), (JOIN, "member-a"), (JOIN, "")] {
+            let one = {
+                let c = classic(epoch, [])
+                defer c.close()
+                c.member.id = id.clone()
+                let b = fake_broker(mut c.cluster, 1)?
+                b.answer(classic_code(0, LEAVE_GROUP))
+                b
+            }
+            defer one.close()
+            let sent = one.requests()?
+            assert if id.is_empty() { sent.is_empty() } else { sent == [leave_request()] }
+        }
+        // During the join, another connection tells Kafka.
+        let (one, two) = {
+            let c = classic(JOIN, [])
+            defer c.close()
+            let first = fake_broker(mut c.cluster, 1)?
+            assert poll_summary(mut c) == .Ok([])
+            let second = fake_broker(mut c.cluster, 1) catch { e => {
+                first.close()
+                fail e
+            } }
+            second.answer(classic_code(0, LEAVE_GROUP))
+            (first, second)
+        }
+        defer one.close()
+        defer two.close()
+        assert one.requests()? == [join_request("member-a")] && two.requests()? == [leave_request()]
+    }
+}
+
+test "a member uses the new way if Kafka has it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (has_new, was_classic, id, refused_before, want) in [
+            (true, false, "member-a", false, false), (false, false, "member-a", false, true),
+            // After an update of the brokers: only without an ID.
+            (true, true, "", false, false), (true, true, "member-a", false, true),
+            (false, true, "", false, true), (true, true, "", true, true),
+        ] {
+            let c = classic(JOIN, [])
+            defer c.close()
+            c.only_classic = refused_before
+            c.member.is_classic = was_classic
+            c.member.id = id.clone()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            for api in mut c.cluster.peers[0].conn.apis {
+                if api.api_key == CONSUMER_GROUP_HEARTBEAT && !has_new { api.max_version = 0 }
+            }
+            c.choose_way(deadline_after(1_000))?
+            assert c.member.is_classic == want
+            // Only a change needs another ID, and in the old way it is from Kafka.
+            if was_classic == want {
+                assert c.member.id == id
+            } else {
+                assert c.member.id.len() == (if want { 0u64 } else { 32 })
+            }
+            c.member.id = ""
+            c.member.epoch = JOIN
+        }
+    }
+}
+
+test "somebody turned off the new way" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // Before the member joined, and after it.
+        for epoch in [JOIN, 2i32] {
+            let c = sharing(.Earliest, [0])
+            defer c.close()
+            c.member.epoch = epoch
+            c.member.heartbeat_at = 0
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(refused(UNSUPPORTED_VERSION))
+            one.answer(join_refused(MEMBER_ID_REQUIRED, "member-a"))
+            assert poll_summary(mut c) == .Ok([])
+            assert keys_of(one)? == [CONSUMER_GROUP_HEARTBEAT, JOIN_GROUP, JOIN_GROUP]
+            assert c.only_classic && c.member.is_classic && positions_of(c).is_empty()
+            c.member.id = ""
+        }
+    }
+}
+
+test "the leader joins again if a topic has more partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (known_size, now_size, wait_ms) in [(2u64, 3u64, 300_000u64), (2, 2, 300_000), (0, 2, 10_000)] {
+            let c = classic(2, [])
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            c.sizes = [TopicSize { topic: "t", size: known_size }]
+            c.look_at_sizes_later()
+            assert c.sizes_valid_until == deadline_after(wait_ms)
+            c.check_sizes(deadline_after(1_000))?
+            assert !c.member.must_join && one.requests()?.is_empty()
+            std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+            one.answer(metadata_with(TOPIC_ID, if now_size == 3 { [1i32, 1, 1].to_vec() } else { [1i32, 1].to_vec() }))
+            c.check_sizes(deadline_after(1_000))?
+            assert c.member.must_join == (known_size != now_size) && one.requests()? == [metadata_request()]
+            assert c.sizes_valid_until == deadline_after(wait_ms)
+            c.member.id = ""
+        }
+        // In `poll`, after the heartbeat.
+        let c = classic(2, [0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        c.sizes = [TopicSize { topic: "t", size: 1 }]
+        c.member.heartbeat_at = 0
+        one.answer(classic_code(0))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        assert poll_summary(mut c) == .Ok([])
+        assert keys_of(one)? == [CLASSIC_HEARTBEAT, METADATA, JOIN_GROUP]
+        c.member.id = ""
+    }
+}
+
+test "a topic of another member does not exist, or the leader may not see it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for code in [UNKNOWN_TOPIC_OR_PARTITION, TOPIC_AUTHORIZATION_FAILED] {
+            let c = classic(2, [])
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let m = metadata_with(TOPIC_ID, [])
+            // The error code is before the length and the name of the topic.
+            let .Some(name) = m.find_index { x => x == b"t"[0] } else { fail Error.Malformed }
+            m[name - 2] = code.to_u8()
+            one.answer(m)
+            let got: Result<Vec<TopicSize>, Error> = try { .Ok(c.topic_sizes(["t"], deadline_after(1_000))?) } catch { e => .Err(e) }
+            if code == TOPIC_AUTHORIZATION_FAILED {
+                assert got == .Err(.Broker(code))
+            } else {
+                assert got == .Ok([TopicSize { topic: "t", size: 0 }])
+            }
+            // No names would mean all topics of the cluster.
+            assert c.topic_sizes([], deadline_after(1_000))?.is_empty()
+            c.member.id = ""
+        }
+    }
+}
+
+test "a topic is created again, and the member finds its new ID" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(2, [0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let new: [u8; 16] = b"fedcba9876543210"
+        c.valid_until = 0
+        // It looked for the partitions a moment ago.
+        c.member.find_ids_at = deadline_after(1_000)
+        one.answer(fetched([(0, 0, [])]))
+        one.answer(metadata_with(new, [1, 1]))
+        // Without a wait.
+        one.answer(classic_code(0))
+        one.answer(metadata_with(new, [1, 1]))
+        one.answer(offsets_answer(OFFSET_FETCH, [(0, 0, -1)]))
+        // All its records are new.
+        let none = fetched([(0, 0, [])])
+        let .Some(at) = none.find_index { x => x == TOPIC_ID[0] } else { fail Error.Malformed }
+        for i in 0..16u64 { none[at + i] = new[i] }
+        one.answer(none)
+        assert poll_summary(mut c) == .Ok([])
+        assert c.member.owned == [GroupPartition { topic_id: new, partition: 0 }] && c.positions[0].offset == 0
+        assert !c.member.misses_ids() && std.sys.Clock.now() < 1_000_000_000
+        c.member.id = ""
+    }
+}
+
+priv fn topic_with(leaders: [i32]) -> Metadata fails { Error } {
+    Metadata.decode(13, response(1, metadata_with(TOPIC_ID, leaders))[4..])?
+}
+
+test "find_ids keeps the partitions that the member reads" {
+    let m = member(2, [1], [1])
+    m.is_classic = true
+    m.named = [MemberTopic { topic: "t", partitions: [0, 1, 2] }, MemberTopic { topic: "u", partitions: [3] }]
+    assert m.misses_ids()
+    // This broker does not know all partitions yet.
+    m.find_ids(topic_with([])?)
+    assert m.assigned == [part(1)] && m.misses_ids()
+    m.find_ids(topic_with([1, 1])?)
+    assert m.assigned == [part(1), part(0)] && m.misses_ids()
+    m.find_ids(topic_with([1, 1, 1, 1])?)
+    // Partition 3 is of another topic.
+    assert m.assigned == [part(1), part(0), part(2)] && m.misses_ids()
+    m.named = parts_of([0, 1, 2])
+    assert !m.misses_ids()
+}
+
+test "partitions of other topics are not for this member" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        let all = [MemberTopic { topic: "x", partitions: [0] }, MemberTopic { topic: "t", partitions: [1] }]
+        let sent = Sent { id: 1, api_key: SYNC_GROUP, deadline: 0 }
+        c.member.find_ids_at = 900
+        c.use_sync(response(1, sync_answer_with(0, all))[4..], Joining { sent, sent_at: 5_000, generation: 7 })?
+        assert c.member.named == parts_of([1]) && c.member.epoch == 7
+        assert c.member.heartbeat_at == 3_000_005_000 && c.member.find_ids_at == 0
+        c.member.id = ""
+    }
+}
+
+test "receive_until continues with the first bytes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let cluster = two_brokers()
+        defer cluster.close()
+        let one = fake_broker(mut cluster, 1)?
+        defer one.close()
+        let answer = response(0, classic_code(0))
+        let sent = cluster.peers[0].conn.send_question(CLASSIC_HEARTBEAT, 4, [])?
+        sent.deadline = deadline_after(60_000)
+        for n in 0..3u64 {
+            assert cluster.peers[0].conn.receive_until(sent, deadline_after(100), deadline_after(900))? is .None
+            answer_with(one.fd, answer[n..n + 1])
+        }
+        assert cluster.peers[0].conn.receive_until(sent, std.sys.Clock.now(), deadline_after(900))? is .None
+        assert !cluster.peers[0].conn.usable
+        answer_with(one.fd, answer[3..])
+        let got = cluster.peers[0].conn.receive_until(sent, std.sys.Clock.now(), deadline_after(900))?
+        assert got == .Some(answer[4..].to_vec())
+        assert cluster.peers[0].conn.usable
+
+        // After the length, the rest must come before the second time.
+        let next = cluster.peers[0].conn.send_question(CLASSIC_HEARTBEAT, 4, [])?
+        next.deadline = deadline_after(60_000)
+        answer_with(one.fd, answer[0..6])
+        let before = std.sys.Clock.now()
+        let got: Option<Error> = try {
+            let _ = cluster.peers[0].conn.receive_until(next, deadline_after(500), deadline_after(700))?
+            .None
+        } catch { e => .Some(e) }
+        assert got == .Some(.TimedOut) && std.sys.Clock.now() - before == 700_000_000
+        assert !cluster.peers[0].conn.usable
+    }
+}
+
+test "receive_until continues with TLS" {
+    let certs = provide { std.sys.SystemFs } { certificates()? }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        let (broker, _) = accept_tls(server, certs)
+        defer broker.abort()
+        send_record(mut broker, server, response(0, APIS))
+        let c = open_connection(move client, "localhost", config(certs.trusted))?
+        defer c.close()
+        let sent = c.send_question(METADATA, 13, [])?
+        sent.deadline = deadline_after(60_000)
+        let answer = response(sent.id, classic_code(0))
+        send_record(mut broker, server, answer[0..2])
+        // One half of a TLS record.
+        let out = std.bytes.Bytes.with_capacity(tls.sealed_len(answer.len() - 2))
+        assert broker.seal(answer[2..], mut out) is .Ok(_)
+        for part in [out.view_of()[0..9].to_vec(), out.view_of()[9..].to_vec()] {
+            assert c.receive_until(sent, deadline_after(100), deadline_after(900))? is .None
+            answer_with(server, part)
+        }
+        assert c.receive_until(sent, std.sys.Clock.now(), deadline_after(900))? == .Some(answer[4..].to_vec())
+        assert c.usable
+    }
+}
+
+test "TLS answers the broker during the wait, or the connection is not used again" {
+    let certs = provide { std.sys.SystemFs } { certificates()? }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let (good, closed): (u64, u64) = (0, 0)
+        for seed in 0..30u64 {
+            std.sim.TapeCtrl.seed(seed)
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move server)
+            let (broker, handshake) = accept_tls(server, certs)
+            defer broker.abort()
+            send_record(mut broker, server, response(0, APIS))
+            let c = open_connection(move client, "localhost", config(certs.trusted))?
+            defer c.close()
+            let sent = c.send_question(METADATA, 13, [])?
+            sent.deadline = deadline_after(60_000)
+            // The client gets new keys, and must send a message before it uses them.
+            let out = std.bytes.Bytes.new()
+            assert broker.update_keys(.Requested, mut out) is .Ok(_)
+            answer_with(server, out.view_of())
+            send_record(mut broker, server, response(sent.id, EMPTY_METADATA))
+            // The socket often cannot send now.
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { eagain_one_in: 2, short_io: true })
+            let got: Option<Error> = try {
+                while c.receive_until(sent, std.sys.Clock.now(), deadline_after(900))? is .None {}
+                .None
+            } catch { e => .Some(e) }
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            if got is .Some(e) {
+                assert e == .Closed && !c.usable
+                closed += 1
+                continue
+            }
+            good += 1
+            let _ = c.send_question(METADATA, 13, [])?
+            let all = std.bytes.Bytes.from_vec(received(server)?)
+            all.consume(handshake)
+            let plain = std.bytes.Bytes.new()
+            let nothing = std.bytes.Bytes.new()
+            let last = try broker.open(mut all, mut plain, mut nothing)
+            while last is .Ok(.Data | .Handled) { last = try broker.open(mut all, mut plain, mut nothing) }
+            assert last is .Ok(.NeedMore)
+            // The broker can read all three requests.
+            assert all.is_empty() && plain.len() == 36 + 2 * 17
+        }
+        assert good > 0 && closed > 0
+    }
+}
+
+test "poll does not ask again and again if the member always loses its place" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for in_sync in [false, true] {
+            let c = classic(JOIN, [])
+            defer c.close()
+            c.limits.max_wait_ms = 0
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            for n in 0..11u64 {
+                // Two tries, and then a pause.
+                for _ in 0..2 {
+                    if in_sync { one.answer(follows(3)) }
+                    let code = REBALANCE_IN_PROGRESS
+                    one.answer(if in_sync { sync_answer(code, []) } else { join_refused(code) })
+                }
+                let got = poll_summary(mut c)
+                assert if n < 10 { got == .Ok([]) } else { got == .Err(.Broker(REBALANCE_IN_PROGRESS)) }
+                assert one.requests()?.len() == (if in_sync { 4u64 } else { 2 })
+                // Before the end of the pause, it sends nothing.
+                assert n == 10 || poll_summary(mut c) == .Ok([])
+                assert one.requests()?.is_empty() && std.sys.Clock.now() % 1_000_000_000 == n % 10 * 100_000_000
+                if n < 10 { std.sys.Clock.sleep(std.time.millis(100)) }
+            }
+            c.member.id = ""
+        }
+    }
+}
+
+test "a slow member is not a problem of Kafka" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(join_refused(NOT_COORDINATOR))
+        one.answer(coordinator_is(1))
+        // One problem, and then the join waits longer than `timeout_ms`.
+        for _ in 0..10 { assert poll_summary(mut c) == .Ok([]) }
+        assert c.joining is .Some(_) && c.group_fails_at == 1_000_000_000 && std.sys.Clock.now() == 5_000_000_000
+        one.answer(follows(3))
+        one.answer(sync_answer(NOT_COORDINATOR, []))
+        one.answer(coordinator_is(1))
+        assert poll_summary(mut c) == .Ok([])
+        assert keys_of(one)? == [JOIN_GROUP, FIND_COORDINATOR, JOIN_GROUP, SYNC_GROUP, FIND_COORDINATOR, JOIN_GROUP]
+        // The wait for a good answer does not count as the slow error.
+        assert c.stats.problems == 2 && !c.has_slow_error
+        c.member.id = ""
+    }
+}
+
+test "a topic is created again with fewer partitions, and poll does not ask each time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(2, [0])
+        defer c.close()
+        c.limits.max_wait_ms = 0
+        c.member.named = parts_of([0, 1])
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        for n in 0..3u64 {
+            if n != 1 { one.answer(metadata_with(TOPIC_ID, [1])) }
+            one.answer(fetched([(0, 0, [])]))
+            assert poll_summary(mut c) == .Ok([])
+            assert keys_of(one)? == (if n == 1 { [FETCH].to_vec() } else { [METADATA, FETCH].to_vec() })
+            if n == 1 { std.sys.Clock.sleep(std.time.millis(1_000)) }
+        }
+        assert positions_of(c) == [(0, 10)]
+        c.member.id = ""
+    }
+}
+
+test "the coordinator moves before the leader shares the partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let leads = join_answer(0, 3, "member-a", "member-a", [("member-a", ["t"].to_vec())])
+        one.answer(leads)
+        let m = metadata_with(TOPIC_ID, [1, 1])
+        one.answer(m)
+        one.answer(sync_answer(NOT_COORDINATOR, []))
+        one.answer(coordinator_is(1))
+        one.answer(leads)
+        one.answer(m)
+        answer_sync(mut one, [0])
+        one.answer(fetched([(0, 0, [])]))
+        assert poll_summary(mut c) == .Ok([]) && positions_of(c) == [(0, 5)]
+        let sent = one.requests()?
+        assert sent[0] == join_request("member-a") && sent[4] == join_request("member-a")
+        one.answer(classic_code(0, LEAVE_GROUP))
+    }
+}
+
+test "a cancelled task does not wait for the other members" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        c.limits.max_wait_ms = 10_000
+        let one = fake_broker(mut c.cluster, 1) catch { e => { c.close(); fail e } }
+        defer one.close()
+        let error: Option<Error> = .None
+        provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+            let before = std.sys.Clock.now()
+            scope {
+                let token = std.tasks.scope_token()
+                scope {
+                    let waiting = fork {
+                        let _ = token.wait_timeout(20_000_000)
+                        token.cancel()
+                    }
+                    try { let _ = c.poll()? } catch { e => error = .Some(e.error) }
+                    waiting.join_ok()
+                }
+                c.close()
+            }
+            assert ms_since(before) < 5000
+        }
+        assert error == .Some(.Closed) && one.requests()? == [join_request("member-a")]
+    }
+}
+
+test "the answer to the join starts, and poll waits for the rest of it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        c.limits.max_wait_ms = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        answer_with(one.fd, [0, 0, 1, 0])
+        assert poll_summary(mut c) == .Ok([])
+        // One try has a third of `timeout_ms`.
+        assert c.stats.problems == 1 && c.joining is .None && std.sys.Clock.now() == 333_333_333
+        c.member.id = ""
+    }
+}
+
+test "the leader does not look at the topics if the group changes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(2, [0, 1])
+        defer c.close()
+        c.limits.max_wait_ms = 0
+        c.sizes = [TopicSize { topic: "t", size: 2 }]
+        c.sizes_valid_until = 0
+        c.member.heartbeat_at = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(classic_code(REBALANCE_IN_PROGRESS))
+        assert poll_summary(mut c) == .Ok([])
+        assert keys_of(one)? == [CLASSIC_HEARTBEAT, JOIN_GROUP] && c.stats.problems == 0
+        c.member.id = ""
+    }
+}
+
+test "the coordinator closes the connection after a long wait, and poll tries again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        for code in [NOT_COORDINATOR, COORDINATOR_LOAD_IN_PROGRESS] {
+            one.answer(join_refused(code))
+            one.answer(coordinator_is(1))
+        }
+        for _ in 0..10 { assert poll_summary(mut c) == .Ok([]) }
+        // The fast errors do not count as the slow one.
+        assert c.joining is .Some(_) && std.sys.Clock.now() == 5_000_000_000 && !c.has_slow_error
+        std.sys.Net.shutdown_write(one.fd)?
+        let two = fake_broker(mut c.cluster, 1)?
+        defer two.close()
+        two.answer(coordinator_is(1))
+        assert poll_summary(mut c) == .Ok([])
+        assert keys_of(two)? == [FIND_COORDINATOR, JOIN_GROUP] && c.has_slow_error
+        // The second time, it is a problem.
+        std.sys.Clock.sleep(std.time.millis(2_000))
+        two.answer(join_refused(NOT_COORDINATOR))
+        assert poll_summary(mut c) == .Err(.Broker(NOT_COORDINATOR))
+        c.member.id = ""
+    }
+}
+
+test "poll reports a coordinator that is slow and always has a problem" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        c.limits.max_wait_ms = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let tries: u64 = 0
+        loop {
+            assert poll_summary(mut c) == .Ok([]) && c.joining is .Some(_)
+            std.sys.Clock.sleep(std.time.millis(500))
+            one.answer(join_refused(NOT_COORDINATOR))
+            tries += 1
+            if poll_summary(mut c) is .Err(e) {
+                assert e == .Broker(NOT_COORDINATOR)
+                break
+            }
+            one.answer(coordinator_is(1))
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        // One wait is not a part of `timeout_ms`, but the others are.
+        assert tries == 4 && std.sys.Clock.now() == 2_300_000_000
+        c.member.id = ""
+    }
+}
+
+test "poll looks again for a partition that no broker knows yet" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(2, [])
+        defer c.close()
+        c.limits.max_wait_ms = 2_500
+        c.member.named = parts_of([0])
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        for _ in 0..3 { one.answer(metadata_with(TOPIC_ID, [])) }
+        assert poll_summary(mut c) == .Ok([])
+        // At the start, after 1 second and after 2 seconds.
+        assert keys_of(one)? == [METADATA, METADATA, METADATA]
+        c.member.id = ""
+    }
+}
+
+test "only the first wait with an error is forgiven" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(2, [])
+        defer c.close()
+        let joining = Joining { sent: Sent { id: 1, api_key: SYNC_GROUP, deadline: 0 }, sent_at: 100, generation: 3 }
+        std.sys.Clock.sleep(std.time.millis(1))
+        c.forgive_wait(joining, false)
+        assert c.group_fails_at == NO_LIMIT && !c.has_slow_error
+        // There is still time.
+        c.group_fails_at = 1_000_001
+        c.forgive_wait(joining, false)
+        assert c.group_fails_at == 1_000_001 && !c.has_slow_error
+        c.group_fails_at = 200
+        for (is_done, fails_at) in [(false, 1_000_100u64), (false, 1_000_100), (true, 2_000_000)] {
+            c.forgive_wait(joining, is_done)
+            assert c.group_fails_at == fails_at
+        }
+        // Between two heartbeats, it looks for a partition that it did not find. But the heartbeat can be earlier.
+        c.group_fails_at = NO_LIMIT
+        c.member.named = parts_of([0])
+        c.member.heartbeat_at = 7
+        for (find_ids_at, at) in [(5u64, 5u64), (9, 7)] {
+            c.member.find_ids_at = find_ids_at
+            assert c.group_at() == at
+        }
+        c.member.id = ""
+    }
+}
+
+test "the leader is slow, and then the coordinator has a problem" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for problem in 0..4u64 {
+            let c = classic(JOIN, [])
+            defer c.close()
+            c.limits.max_wait_ms = 0
+            c.group_fails_at = deadline_after(1_000)
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(follows(3))
+            assert poll_summary(mut c) == .Ok([]) && c.joining is .Some(j) && j.generation == 3
+            // No answer at all until the end is a problem with Kafka.
+            std.sys.Clock.sleep(std.time.millis(if problem == 3 { 305_000 } else { 5_000 }))
+            if problem == 0 { one.answer(sync_answer(NOT_COORDINATOR, [])) }
+            if problem == 1 {
+                // The next request, a heartbeat, has the problem.
+                one.answer(sync_answer(0, [0]))
+                one.answer(classic_code(NOT_COORDINATOR))
+            }
+            // Only the start of the answer comes.
+            if problem == 2 { answer_with(one.fd, [0, 0, 1, 0]) }
+            assert poll_summary(mut c) == (if problem == 3 { .Err(.TimedOut) } else { .Ok([]) })
+            assert c.stats.problems == 1
+            c.member.id = ""
+        }
+    }
+}

@@ -16,7 +16,7 @@ without C libraries. It has a producer, a consumer and an admin client.
 - **Exactly once**: a program can read records, write its results, and save its position in one
   transaction.
 - **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. Kafka can share the
-  partitions between the consumers of a group (Kafka 4.0 or newer), or you choose them.
+  partitions between the consumers of a group, or you choose them.
 - **Share groups**: Kafka gives single records to the consumers of a group, as in a queue of jobs (Kafka 4.2 or newer).
 - **Admin client**: creates and deletes topics, adds partitions, reads and changes the settings of topics and brokers,
   deletes old records, and lists, describes and deletes groups. It also changes the offsets of groups, the access
@@ -29,7 +29,7 @@ without C libraries. It has a producer, a consumer and an admin client.
 - **Kafka versions**: CI tests it with Kafka 3.8.1, 4.0.0 and 4.4.0, all with KRaft. Clusters with ZooKeeper are not
   tested.
 
-Not supported: the old group protocol of Kafka 3, TLS 1.2, client certificates, OAuth and Kerberos.
+Not supported: TLS 1.2, client certificates, OAuth and Kerberos.
 
 ## Install
 
@@ -260,8 +260,7 @@ pub fn main()
 ## Share the partitions of a group
 
 With `share_partitions: true`, Kafka shares all partitions of the topics between the consumers of the
-group. If a consumer comes or goes, Kafka moves some partitions. This needs Kafka 4.0 or newer, and
-`open` fails with `UnsupportedVersion` on older versions.
+group. If a consumer comes or goes, Kafka moves some partitions.
 
 ```blood
 let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
@@ -280,13 +279,29 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
   Kafka that the consumer works. If you need longer for the records of one `poll`, call
   `consumer.keep_alive()?` during this work, for example after each record. But if Kafka wants to move
   partitions, it waits only 5 minutes for the next `poll`, and then it removes the consumer.
-- If `commit` or `keep_alive` fails with `Broker(25)`, `Broker(69)` or `Broker(110)`, the consumer lost
-  its place in the group. Other consumers get the records since the last `commit` again. Both functions
+- If `commit` or `keep_alive` fails with `Broker(22)`, `Broker(25)`, `Broker(27)`, `Broker(69)` or `Broker(110)`, the
+  consumer lost its place in the group. Other consumers get the records since the last `commit` again. Both functions
   fail until you call `poll`, which joins the group again.
 - `close` leaves the group, and the other consumers get the partitions soon. After a crash, this takes
   as long as Kafka waits for a silent consumer.
-- Consumers with and without `share_partitions` cannot use the same group at the same time. Java
-  consumers can be in the group if they use `group.protocol=consumer`.
+- Consumers with and without `share_partitions` cannot use the same group at the same time. Java consumers can be in
+  the group, also with their default settings. But if somebody changed their `partition.assignment.strategy` and it does
+  not have the `RangeAssignor`, `open` or `poll` can fail with `Broker(23)`.
+
+Kafka 4.0 has a new way to share partitions (KIP-848), and the consumer uses it if the cluster has it. With older
+versions, and if the feature `group.version` is 0, it uses the old way, which Java calls `classic`. Your code is the same,
+but the old way has some differences:
+
+- If a consumer comes or goes, all consumers of the group give back all partitions, and get new ones after all of them
+  called `poll`. So one slow consumer stops the others, for at most 5 minutes. In the new way, only the partitions that
+  move stop.
+- `open` returns before the consumer has partitions. Then `poll` returns nothing until they come. For the first consumer
+  of a group, this takes 3 seconds by default.
+- If a topic gets more partitions, the group finds them after at most 5 minutes.
+- After an update from Kafka 3 to Kafka 4, a consumer that is already in a group stays in the old way until it opens
+  again or loses its place in the group. Consumers of both ways can be in the same group, so you can restart them one
+  after the other. Only if somebody set `group.consumer.migration.policy` of the brokers to another value than
+  `bidirectional` or `upgrade`, first stop all of them.
 
 ## Share groups
 
@@ -406,7 +421,7 @@ pub fn main()
 - This is only for results in Kafka. For example, an email or a row in a database is not in the transaction.
 - Consumers of the results must read only committed records, as for all transactions.
 - With `share_partitions`, some programs can share the work. Each one needs its own `transactional_id`.
-  `commit_with_offsets` fails with `Broker(22)`, `Broker(25)`, `Broker(69)` or `Broker(110)` if another program
+  `commit_with_offsets` fails with `Broker(22)`, `Broker(25)`, `Broker(27)`, `Broker(69)` or `Broker(110)` if another program
   has some of the partitions now. Then `abort` and go on as in the example.
 - If a program stops in the middle of `commit_with_offsets`, the next consumer of its partitions waits until
   the transaction ends. A new producer with the same `transactional_id` ends it at once. If there is none,
@@ -567,8 +582,8 @@ for s in admin.group_settings("billing")? {
 ```
 
 - The settings with `consumer.` are for consumers with `share_partitions`, and for Java consumers with
-  `group.protocol=consumer`. Kafka does not use them for other consumers. Those with `share.` are for
-  [share groups](#share-groups).
+  `group.protocol=consumer`. Kafka does not use them for other consumers, or in the old way to share partitions. Those
+  with `share.` are for [share groups](#share-groups).
 - `group_settings` returns all settings. Those without `is_own` have the default of the brokers.
 - The group does not need to exist, and its settings stay if you delete the group. To remove them, use `reset`.
 - The result is an error if Kafka refuses the change, for example with 40 for an unknown name or a wrong value. The

@@ -6,7 +6,7 @@ priv const GROUP_ID_NOT_FOUND: i16 = 69
 
 /// Three groups that read one topic: one only saves offsets, one has a Java consumer, and one has our consumer. The
 /// last two also have offsets for a topic that they do not read any more.
-priv fn test_groups(can_share: bool)
+priv fn test_groups(new_groups: bool)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
@@ -45,24 +45,22 @@ priv fn test_groups(can_share: bool)
     assert all[2] == d
     test_group_offsets(mut a)?
 
-    let names = ["admin-java", "admin-saved"].to_vec()
-    if can_share {
-        our_group(mut a)?
-        let _ = group_after(mut a, "admin-new", 0)?
-        // Also in a group of the new kind, if it has no members.
-        let start = [kafka.GroupOffset { topic: "admin-h", partition: 2, offset: 4 }]
-        check_offsets(a.set_group_offsets("admin-new", start)?, [0])
-        let now = a.group_offsets("admin-new")?
-        assert now.len() == 3 && now[2] == start[0]
-        names = ["admin-java", "admin-new", "admin-saved"].to_vec()
-    }
+    our_group(mut a)?
+    let _ = group_after(mut a, "admin-new", 0)?
+    // Also in a group of the new kind, if it has no members.
+    let start = [kafka.GroupOffset { topic: "admin-h", partition: 2, offset: 4 }]
+    check_offsets(a.set_group_offsets("admin-new", start)?, [0])
+    let now = a.group_offsets("admin-new")?
+    assert now.len() == 3 && now[2] == start[0]
+    let names = ["admin-java", "admin-new", "admin-saved"]
+    let kind = if new_groups { "consumer" } else { "classic" }
     let listed: Vec<str> = []
     for g in a.groups()? {
         if !std.text.starts_with(g.name, "admin-") { continue }
         listed.push(g.name.clone())
         // Our consumer left its group.
         let want = if g.name == "admin-java" { "classic consumer Stable" } else if g.name == "admin-new" {
-            "consumer consumer Empty"
+            "${kind} consumer Empty"
         } else {
             "classic  Empty"
         }
@@ -70,7 +68,7 @@ priv fn test_groups(can_share: bool)
         if got != want { std.sys.Stdio.eprintln("${g}") }
         assert got == want
     }
-    assert listed == names
+    assert listed == names.to_vec()
 
     let want = [(NON_EMPTY_GROUP, "admin-java"), (GROUP_ID_NOT_FOUND, "admin-x"), (0i16, "admin-saved")]
     check_groups(a.delete_groups(["admin-java", "admin-x", "admin-saved"]), want)
@@ -78,14 +76,14 @@ priv fn test_groups(can_share: bool)
     let _ = in_container("kill $$(cat /tmp/admin-java)")?
     let _ = group_after(mut a, "admin-java", 0)?
     check_groups(a.delete_groups(["admin-java"]), [(0, "admin-java")])
-    if can_share { check_groups(a.delete_groups(["admin-new"]), [(0, "admin-new")]) }
+    check_groups(a.delete_groups(["admin-new"]), [(0, "admin-new")])
     for d in a.describe_groups(names)? { assert d.error is .Some(e) && e.code == GROUP_ID_NOT_FOUND }
     for g in a.groups()? { assert !std.text.starts_with(g.name, "admin-") }
     check_results(a.delete_topics(["admin-h", "admin-old"])?, [(0, "admin-h"), (0, "admin-old")])
 }
 
 /// A group gets its own settings, also before it exists and after somebody deleted it.
-priv fn test_group_settings(can_share: bool)
+priv fn test_group_settings(new_groups: bool)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
 {
@@ -94,7 +92,7 @@ priv fn test_group_settings(can_share: bool)
     let group = "admin-own"
     let name = "consumer.session.timeout.ms"
     let change = kafka.GroupChange { group: group.clone(), set: [(name.clone(), "9000")] }
-    if !can_share {
+    if !new_groups {
         // Kafka 3.8 does not know these settings.
         let error: Option<kafka.Error> = try {
             let _ = a.group_settings(group)?
@@ -272,6 +270,9 @@ priv fn our_group(mut a: kafka.Admin)
         connection: kafka.Config { client_id: "our consumer" },
     })?
     defer c.close()
+    // In the old way, only `poll` gets the partitions.
+    while c.partitions().is_empty() { let _ = c.poll()? }
+    c.seek_to_last_commit()
     let ours = group_after(mut a, "admin-new", 3)?
     // Kafka removes a silent consumer after 8 seconds.
     c.keep_alive()?

@@ -11,7 +11,7 @@ linear struct Worker {
     consumer: kafka.Consumer,
 }
 
-priv fn test_exactly_once(can_share: bool)
+priv fn test_exactly_once()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
@@ -19,7 +19,6 @@ priv fn test_exactly_once(can_share: bool)
     passed("a worker aborts, stops and starts again, and the results are in Kafka exactly one time")
     stop_in_commit()?
     passed("a program stops in the middle of a commit, and the next one waits for the end of the transaction")
-    if !can_share { return }
     two_workers()?
     passed("two workers share the partitions, one freezes, and the results are in Kafka exactly one time")
 }
@@ -140,7 +139,7 @@ priv fn one_worker()
     for (offset, end) in saved { assert offset == end && offset != "0" }
 }
 
-/// `b` freezes for longer than 8 seconds, with records in an open transaction.
+/// `b` freezes until Kafka removes it, with records in an open transaction.
 priv fn two_workers()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error, kafka.PollError }
@@ -152,7 +151,7 @@ priv fn two_workers()
     let b = open_worker("once-b", "once-shared-in", "once-shared", true)?
     defer b.close()
     let (sent, from_a, from_b): (u64, u64, u64) = (0, 0, 0)
-    let end = std.sys.Clock.now() + 60 * SECOND
+    let end = std.sys.Clock.now() + 120 * SECOND
     // Until both have partitions. In this time, Kafka moves some of them from one to the other.
     while from_a == 0 || from_b == 0 {
         assert std.sys.Clock.now() < end
