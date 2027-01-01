@@ -386,9 +386,9 @@ priv fn leader_stops(mut writer: kafka.Connection)
     // Two messages, so that it has a connection to each broker.
     let _ = send_numbers(mut p, "idle", 21, 22)?
 
+    let problems = c.stats().problems
     let _ = docker(["compose", "kill", "kafka2"])?
     let end = std.sys.Clock.now() + 20 * SECOND
-    let errors: u64 = 0
     while true {
         let works = try { c.poll()?.is_empty() } catch {
             e => {
@@ -398,10 +398,10 @@ priv fn leader_stops(mut writer: kafka.Connection)
         }
         if works { break }
         assert std.sys.Clock.now() < end
-        errors += 1
         std.sys.Clock.sleep(std.time.millis(100))
     }
-    assert errors > 0
+    // On a slow computer, Kafka can have a new leader so soon that no `poll` fails.
+    assert c.stats().problems > problems
     c.commit()?
     broker_2_is_down()?
 

@@ -137,6 +137,7 @@ priv fn Member.lost_generation(mut m: Member, e: Error) -> bool {
         .Broker(ILLEGAL_GENERATION | REBALANCE_IN_PROGRESS) => {}
         .Broker(FENCED_INSTANCE_ID) => {
             m.id = ""
+            m.is_joining = false
             m.is_fenced = true
         }
         _ => return false,

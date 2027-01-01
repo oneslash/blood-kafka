@@ -45,7 +45,7 @@ struct TopicSize {
 @derive(Eq, Show)
 struct Subscription {
     id: str,
-    /// Only other clients have it.
+    /// The name that stays the same after a restart.
     instance_id: Option<str>,
     topics: Vec<str>,
 }
@@ -69,6 +69,8 @@ struct Joining {
     sent_at: u64,
     /// From the answer to JoinGroup. `JOIN` if this is the JoinGroup request.
     generation: i32,
+    /// `Member.is_joining` before this request.
+    was_joining: bool = false,
 }
 
 /// Request body of JoinGroup, v9. It must be the same each time. Then Kafka gives the same answer if the first one was
@@ -296,13 +298,13 @@ priv fn topics_of(members: [Subscription]) -> Vec<str> {
     all
 }
 
-/// Chooses between the old and the new way. A member with an ID stays in the old way, also after an update of the
-/// brokers.
+/// Chooses between the old and the new way. A member that Kafka can have stays in the old way, also after an update of
+/// the brokers.
 fn Consumer.choose_way(mut c: Consumer, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    if c.member.is_classic && (c.only_classic || !c.member.id.is_empty()) { return }
+    if c.member.is_classic && (c.only_classic || !c.member.id.is_empty() || c.member.is_joining) { return }
     let i = c.member_peer(until)?
     let is_classic = !c.cluster.peers[i].conn.has_new_groups()
     if is_classic == c.member.is_classic { return }
@@ -390,7 +392,9 @@ priv fn Consumer.send_and_wait(
     let sent = c.cluster.peers[i].conn.send_question(api_key, version, body.view_of())?
     if !c.member.waits_for_id() { sent.deadline = deadline_after(JOIN_MS) }
     c.cluster.peers[i].is_waiting = true
-    c.joining = .Some(Joining { sent, sent_at: std.sys.Clock.now(), generation })
+    c.joining = .Some(Joining {
+        sent, sent_at: std.sys.Clock.now(), generation, was_joining: c.member.is_joining,
+    })
 }
 
 priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until: u64)
@@ -398,7 +402,8 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until:
     fails { Error }
 {
     let joined = decode_join_group(frame)?
-    c.member.is_joining = false
+    // If the group moves, this answer says nothing about a join before it that has no answer.
+    c.member.is_joining = joining.was_joining && is_group_moving(.Broker(joined.error_code))
     if joined.error_code == MEMBER_ID_REQUIRED && c.member.id.is_empty() {
         if joined.id.is_empty() { fail .Malformed }
         // The next step joins with this ID.
