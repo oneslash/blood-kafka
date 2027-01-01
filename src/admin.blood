@@ -1,6 +1,6 @@
 /// Creates, changes and deletes topics, and reads their settings. The groups are in
 /// `admin_groups`, their offsets in `admin_offsets`, the access rules in `admin_access`, the brokers in
-/// `admin_brokers`, the controllers in `admin_cluster`, the features in `admin_features`, the limits
+/// `admin_brokers`, the controllers in `admin_cluster` and `admin_voters`, the features in `admin_features`, the limits
 /// for clients in `admin_quotas`, the SCRAM passwords in `admin_scram`, the moves of partitions in `admin_moves`, the
 /// transactions in `admin_transactions`, and `admin_records` deletes records.
 namespace kafka
@@ -254,8 +254,10 @@ fn Admin.ask_once(mut a: Admin, api_key: i16, min: i16, max: i16, body: [u8]) ->
     a.cluster.peers[i].conn.ask(api_key, min, max, body)?
 }
 
-/// The index of an open connection to any broker, for a request that is sent only one time. It has all the time that
-/// is left.
+/// The index of an open connection for a request that is sent only one time. It has all the time that is left.
+///
+/// This is any broker, because a broker sends the request to the active controller. A controller does not do this. So if
+/// the `hosts` are controllers, this first finds the active one.
 fn Admin.peer_for_change(mut a: Admin) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -264,7 +266,10 @@ fn Admin.peer_for_change(mut a: Admin) -> u64
     let last: Option<Error> = .None
     loop {
         // Kafka did nothing until now, so all errors here are safe for a new try.
-        let found: Result<u64, Error> = try { .Ok(a.open_peer(until)?) } catch { e => .Err(e) }
+        let found: Result<u64, Error> = try {
+            let i = a.open_peer(until)?
+            .Ok(if a.cluster.peers[i].conn.is_controller() { a.find_quorum(until)?.0 } else { i })
+        } catch { e => .Err(e) }
         match found {
             .Ok(i) => {
                 a.cluster.peers[i].conn.until = until

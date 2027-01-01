@@ -96,12 +96,14 @@ services:
       KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/kafka2.pem
 
   # A cluster where the list of voters can change, which needs Kafka 3.9. v1 is a broker and the first voter. v2 is a
-  # controller that is not a voter.
+  # controller that is not a voter. `voters.blood` starts and stops them.
   v1: &voter
     image: apache/kafka:${KAFKA_VERSION:-4.4.0}
     profiles: [voters]
     ports:
       - "127.0.0.1:19090:19090"
+      # The controller.
+      - "127.0.0.1:19091:9093"
     environment: &voter-environment
       KAFKA_HEAP_OPTS: -Xms128m -Xmx256m
       FORMAT: --standalone
@@ -118,14 +120,23 @@ services:
     entrypoint: [sh, -c]
     command:
       - |
+        set -e
         echo "$$SETTINGS" > /tmp/server.properties
         cd /opt/kafka/bin
         ./kafka-storage.sh format $$FORMAT --cluster-id 5L6g3nShT-eMCtK--X86sw --config /tmp/server.properties
         exec ./kafka-server-start.sh /tmp/server.properties
+    healthcheck:
+      test: /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+      interval: 1s
+      timeout: 10s
+      retries: 60
 
   v2:
     <<: *voter
-    ports: []
+    ports:
+      - "127.0.0.1:19098:9093"
+    healthcheck:
+      disable: true
     environment:
       <<: *voter-environment
       FORMAT: --no-initial-controllers

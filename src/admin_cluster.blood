@@ -68,7 +68,14 @@ pub fn Admin.quorum(mut a: Admin) -> Quorum
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let until = a.until()
+    a.find_quorum(a.until())?.1
+}
+
+/// Also returns the index of the connection to the server that answered: a broker, or the active controller.
+fn Admin.find_quorum(mut a: Admin, until: u64) -> (u64, Quorum)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
     let last: Option<Error> = .None
     loop {
         let problem: Option<Error> = .None
@@ -80,7 +87,7 @@ pub fn Admin.quorum(mut a: Admin) -> Quorum
             try {
                 let i = a.cluster.peer(all[n], share(end, all.len() - n))?
                 asked = true
-                return a.cluster.peers[i].conn.quorum()?
+                return (i, a.cluster.peers[i].conn.quorum()?)
             } catch { e => {
                 // All others say the same.
                 if asked && e is .Broker(_) && !is_leader_moving(e) { fail e }
@@ -127,6 +134,9 @@ pub fn Admin.unregister_broker(mut a: Admin, node_id: i32) -> Option<AdminError>
     write_no_tags(mut w)
     decode_one_error(a.ask_once(UNREGISTER_BROKER, 0, 0, w.view_of())?)?
 }
+
+/// Only brokers have the metadata of topics for clients.
+fn Connection.is_controller(c: Connection) -> bool { c.apis.find_index({ api => api.api_key == METADATA }) is .None }
 
 fn Connection.quorum(mut c: Connection) -> Quorum
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }

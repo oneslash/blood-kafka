@@ -10,19 +10,22 @@ priv const REMOVE_RAFT_VOTER: i16 = 81
 /// `listeners` are the addresses where the other controllers reach it, with the same names as for the other voters in
 /// `quorum`. Kafka does not take them from the new controller.
 ///
-/// This needs Kafka 3.9 or newer, and a cluster without a fixed list of voters (`controller.quorum.voters`). Add and
-/// remove only one voter at a time.
+/// This needs Kafka 3.9 or newer, and the feature `kraft.version` 1, as in a cluster that started without a fixed list
+/// of voters (`controller.quorum.voters`). Add and remove only one voter at a time.
+///
+/// The `hosts` of the config can also be the controllers, for example if all brokers are down.
 ///
 /// Returns `.None` if the controller is a voter now. If not, it returns the error of Kafka, for example:
 /// - 126 if there is a voter with this `node_id`, also if it has another `directory_id`. Then first remove that one.
-/// - 35 if the cluster has a fixed list of voters, or if its feature `kraft.version` is 0.
+/// - 35 if the feature `kraft.version` is 0.
 /// - 42 if an address is missing or wrong, and 31 if you may not do this.
 /// - 7 if Kafka cannot do it now, for example because the controller is down or does not have all metadata, or because
 ///   another change is not ready.
 ///
 /// After the codes 6, 7, 41 and -1, Kafka can have made the change, or still make it. If this fails with an error, for
-/// example `TimedOut` or `Closed`, this is also possible, because this function sends the request only one time. Look
-/// at `quorum`, or make the same call again: after a change that worked, you get 126.
+/// example `TimedOut` or `Closed`, this is also possible, because this function sends the request only one time. Then
+/// look if `quorum` has a voter with this `node_id` and this `directory_id`. You can also make the same call again, but
+/// then 126 does not say which `directory_id` the voter has.
 ///
 /// An empty or wrong `directory_id`, and no `listeners`, are `InvalidInput`.
 pub fn Admin.add_voter(
@@ -57,14 +60,16 @@ pub fn Admin.add_voter(
 /// `directory_id` is in the `voters` of `quorum`. If the controller still runs, it only reads the metadata from now on.
 ///
 /// Remove a controller that is broken before you add a new one: as long as it is a voter, it counts for "more than
-/// half". If the controller is the leader, the others elect a new one.
+/// half". But if the controller works, first add the new one. If the controller is the leader, the others elect a new
+/// one.
 ///
-/// Since Kafka 4.2, a controller with the setting `controller.quorum.auto.join.enable` adds itself again. So first stop
-/// it.
+/// Since Kafka 4.2, a controller that runs with the setting `controller.quorum.auto.join.enable` adds itself again. So
+/// turn this setting off in its file, and restart it, before you remove it. You can also stop it first, but **only** if
+/// more than half of the voters still work without it. If not, the cluster has no leader, and cannot remove it.
 ///
 /// This needs the same as `add_voter`, and the result is the same too, but with 127 if there is no voter with this
-/// `node_id` and `directory_id`, or if it is the last voter. If you make the call again after a change that worked, you
-/// get 127.
+/// `node_id` and `directory_id`, or if it is the last voter. So a 127 after an unclear result does not say that the
+/// change worked. Look at `quorum`.
 pub fn Admin.remove_voter(mut a: Admin, node_id: i32, directory_id: str) -> Option<AdminError>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }

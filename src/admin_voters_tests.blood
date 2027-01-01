@@ -154,3 +154,97 @@ test "wrong input for a voter" {
         assert one.requests()?.is_empty()
     }
 }
+
+/// Makes this server a controller, as if it came from the `hosts`.
+priv fn becomes_controller(mut a: Admin, peer: u64) {
+    a.cluster.peers[peer].conn.apis.retain { api => api.api_key != METADATA }
+}
+
+/// The API keys of the requests since the last call.
+priv fn asked_for(b: FakeBroker) -> Vec<i16> needs { std.sys.Net } fails { std.sys.IoError } {
+    let all: Vec<i16> = []
+    for (api_key, _) in b.requests()? { all.push(api_key) }
+    all
+}
+
+test "a change goes to the active controller" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        becomes_controller(mut a, 0)
+        becomes_controller(mut a, 1)
+        let listeners = [voter_listener("C", "h", 1)]
+        // The first one is not the leader, and it would answer the change with an error.
+        one.answer(quorum_answer(2, 0, NOT_LEADER))
+        two.answer(quorum_answer(2, 0, 0))
+        two.answer(VOTER_CHANGED)
+        assert add_voter_result(mut a, 1, DIRECTORY, listeners) == .Ok(.None)
+        assert asked_for(one)? == [DESCRIBE_QUORUM] && asked_for(two)? == [DESCRIBE_QUORUM, ADD_RAFT_VOTER]
+        // The leader can be another one the next time.
+        one.answer(quorum_answer(2, 0, 0))
+        one.answer(VOTER_CHANGED)
+        assert remove_voter_result(mut a, 1, DIRECTORY) == .Ok(.None)
+        assert asked_for(one)? == [DESCRIBE_QUORUM, REMOVE_RAFT_VOTER] && asked_for(two)?.is_empty()
+        // It lost its place after the question. Kafka can have made the change, so there is no second one.
+        one.answer(quorum_answer(2, 0, 0))
+        one.answer(b"\x00\x00\x00\x00\x00\x00\x06\x00\x00")
+        let lost: Result<Option<AdminError>, Error> = .Ok(.Some(AdminError { code: NOT_LEADER, message: "" }))
+        assert remove_voter_result(mut a, 1, DIRECTORY) == lost
+        assert asked_for(one)? == [DESCRIBE_QUORUM, REMOVE_RAFT_VOTER] && asked_for(two)?.is_empty()
+        // We may not see the leader.
+        one.answer(quorum_answer(2, 31, 0))
+        assert remove_voter_result(mut a, 1, DIRECTORY) == .Err(.Broker(31))
+        assert asked_for(one)? == [DESCRIBE_QUORUM] && asked_for(two)?.is_empty()
+        // The change has all the time that is left, and not only the time of the question.
+        one.answer(quorum_answer(2, 0, 0))
+        let before = std.sys.Clock.now()
+        assert remove_voter_result(mut a, 1, DIRECTORY) == .Err(.TimedOut)
+        assert std.sys.Clock.now() - before == 1_000_000_000
+        assert asked_for(one)? == [DESCRIBE_QUORUM, REMOVE_RAFT_VOTER] && asked_for(two)?.is_empty()
+    }
+}
+
+test "no active controller for a change" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        becomes_controller(mut a, 0)
+        for _ in 0..20 { one.answer(quorum_answer(2, 0, NOT_LEADER)) }
+        let before = std.sys.Clock.now()
+        assert remove_voter_result(mut a, 1, DIRECTORY) == .Err(.Broker(NOT_LEADER))
+        let time = std.sys.Clock.now() - before
+        assert time > 800_000_000 && time <= 1_000_000_000
+        // It only asked for the leader.
+        for api_key in asked_for(one)? { assert api_key == DESCRIBE_QUORUM }
+    }
+}
+
+test "the connection breaks during a change of the voters" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for adds in [true, false] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            // Broker 1 gets the request, and then it closes the connection.
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 50_000_000 })
+            std.sys.Net.shutdown_write(one.fd)?
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            let result = if adds {
+                add_voter_result(mut a, 1, DIRECTORY, [voter_listener("C", "h", 1)])
+            } else {
+                remove_voter_result(mut a, 1, DIRECTORY)
+            }
+            assert result == .Err(.Closed)
+            assert one.requests()?.len() == 1 && two.requests()?.is_empty()
+        }
+    }
+}

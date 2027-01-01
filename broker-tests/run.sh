@@ -49,8 +49,8 @@ clean_up() {
             sleep 1
         done
     fi
-    if [ "$status" -ne 0 ]; then docker compose logs --tail 50; fi
-    docker compose down --timeout 0
+    if [ "$status" -ne 0 ]; then docker compose --profile voters logs --tail 50; fi
+    docker compose --profile voters down --timeout 0
     exit "$status"
 }
 
@@ -68,12 +68,6 @@ trap clean_up EXIT
 # Without these two, some shells do not run `clean_up` after a signal.
 trap 'exit 130' INT
 trap 'exit 143' TERM
-
-# The other cluster of compose.yml. Kafka 3.8 cannot change its voters.
-case "${1:-all} ${KAFKA_VERSION:-}" in
-    "all 3.8."*) ;;
-    "all "*) export COMPOSE_PROFILES=voters ;;
-esac
 
 docker compose up --detach --wait
 case "${1:-all}" in

@@ -649,8 +649,13 @@ for v in quorum.voters {
 ### Add and remove controllers
 
 Since Kafka 3.9, the list of voters can change. For example, replace controller 3 because its computer is broken. First
-start the new controller 4 (format its disk with `kafka-storage.sh format --no-initial-controllers`). Then, with an open
-`kafka.Admin`:
+format the disk of the new controller 4, with the ID of your cluster (the `id` of `cluster_info`), and start it:
+
+```sh
+kafka-storage.sh format --cluster-id <ID> --config controller.properties --no-initial-controllers
+```
+
+Then, with an open `kafka.Admin`:
 
 ```blood
 let quorum = admin.quorum()?
@@ -670,18 +675,28 @@ for new in quorum.observers {
 }
 ```
 
-- The cluster must not have a fixed list of voters: use the setting `controller.quorum.bootstrap.servers`, and not
-  `controller.quorum.voters`. If not, you get the code 35. Write all controllers in this setting, so that each server
-  finds the leader after a change.
-- Change one voter at a time. Remove a broken controller before you add the new one, because it counts as a voter that
-  does not work.
+- The feature `kraft.version` must be 1. If it is 0, the cluster has a fixed list of voters, and you get the code 35. A
+  new cluster has 1 if you format it without `controller.quorum.voters`, and with `--standalone` or
+  `--initial-controllers`. Since Kafka 4.1, an old cluster can change: **first** call
+  `upgrade_feature("kraft.version", 1)`, and only after that replace the setting `controller.quorum.voters` by
+  `controller.quorum.bootstrap.servers` on all servers. In the other order, the controllers do not find each other.
+- `controller.quorum.bootstrap.servers` is in the file of each server, and these functions do not change it. Write all
+  controllers there, and update it after a change, so that each server finds the leader, also after a restart.
+- Change one voter at a time. Remove a **broken** controller before you add the new one, because it counts as a voter
+  that does not work. If the old controller still **works**, add the new one first. Then one controller can fail during
+  the change.
+- Since Kafka 4.2, controllers can have the setting `controller.quorum.auto.join.enable`. Then a new controller adds
+  itself when it starts, so start it after you removed the broken one. A controller that still runs adds itself again
+  after you removed it, so first turn the setting off and restart it. Do not stop it before you remove it, unless more
+  than half of the voters still work without it.
+- The `hosts` of the config can also be the controllers, for example if all brokers are down.
 - `add_voter` returns 7 if the new controller is down, or if it does not have all metadata yet. Wait a moment, and make
   the call again.
-- Other codes are 126 (there is a voter with this `node_id`), 127 (there is no such voter, or it is the last one), and
-  31 (you may not do this).
+- Other codes are 126 (there is a voter with this `node_id`), 127 (there is no such voter, or it is the last one), 42 (an
+  address is missing or wrong), and 31 (you may not do this).
 - If the call fails with an error like `TimedOut` or `Closed`, or its result has the code 6, 7, 41 or -1, Kafka can have
-  made the change. Look at `quorum`, or make the same call again. Then 126 from `add_voter` and 127 from `remove_voter`
-  mean that it worked before.
+  made the change. Look if `quorum` has a voter with this `node_id` and this `directory_id`. The codes 126 and 127 after
+  a second call are not enough to know it.
 
 ### Remove a broker
 

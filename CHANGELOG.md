@@ -10,6 +10,10 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 - **Add and remove controllers:** `Admin.add_voter` makes a controller a voter of the cluster, and `Admin.remove_voter` removes one, for example because its computer is broken. This needs Kafka 3.9 or newer. See "Add and remove controllers" in the README.
 
+### Fixed
+
+- **Controllers as `hosts`:** if the `hosts` of an `Admin` are controllers, a change like `Admin.unregister_broker` now goes to the active controller. Before, it could go to another one, which refuses it each time.
+
 ## [0.5.0] - 2027-01-01
 
 Needs Blood 0.0.28.
