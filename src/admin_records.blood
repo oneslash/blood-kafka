@@ -7,8 +7,8 @@ priv const DELETE_RECORDS: i16 = 21
 pub struct RecordsBefore {
     pub topic: str,
     pub partition: i32,
-    /// The first record that stays. `.None` deletes all records that the partition has now. If the leader moves
-    /// during the call, this can include records that arrive during the call.
+    /// The first record that stays. `.None` deletes all records that the partition has when its leader gets the
+    /// request.
     pub offset: Option<i64>,
 }
 
@@ -157,7 +157,8 @@ priv fn Admin.delete_from(
                     // This broker is not the leader any more.
                     UNKNOWN_TOPIC_OR_PARTITION | LEADER_NOT_AVAILABLE | NOT_LEADER => {
                         results[i].error = .Some(.Broker(answers[n].error_code))
-                        next.push(i)
+                        // It can have deleted the records before. Then the end is another one for the new leader.
+                        if partitions[i].offset is .Some(_) { next.push(i) }
                     }
                     code => results[i].error = .Some(.Broker(code)),
                 }

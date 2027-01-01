@@ -10,8 +10,15 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 - **Add and remove controllers:** `Admin.add_voter` makes a controller a voter of the cluster, and `Admin.remove_voter` removes one, for example because its computer is broken. This needs Kafka 3.9 or newer. See "Add and remove controllers" in the README.
 
+### Changed
+
+- `Admin.set_group_offsets` and `Admin.delete_group_offsets` do not send a change again after `Broker(16)`. Before, a new try could replace or delete an offset that a consumer saved after the first one. Now you get this error if the group moves to another broker at this moment.
+- `Admin.delete_records` with `offset: .None` does not send the request again after an answer from the leader. Before, a new try could also delete records that came later. Now you can get `Broker(6)` if the leader moves at this moment. With an offset, nothing changes.
+
 ### Fixed
 
+- **Errors of `send`:** the docs of `SendResult.offset` say after which errors Kafka can have the records, for example after `Broker(-1)`. Before, they named only errors like `Closed` and `TimedOut`, so a program could send the same records again after another code.
+- `send` and `SendQueue` refuse an answer that has the same partition two times with `Malformed`. Before, they used the first result.
 - **Controllers as `hosts`:** if the `hosts` of an `Admin` are controllers, a change like `Admin.unregister_broker` now goes to the active controller. Before, it could go to another one, which refuses it each time.
 
 ## [0.5.0] - 2027-01-01

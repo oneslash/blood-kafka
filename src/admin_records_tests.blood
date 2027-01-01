@@ -163,6 +163,12 @@ test "the leader moves before it deletes records" {
         let sent = two.requests()?
         assert sent.len() == 2 && sent[1].1 == asked_to_delete([(0, 5)], 400).2
 
+        // For the end of the partition, a new leader can have newer records.
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(records_deleted([(0, -1, NOT_LEADER)]))
+        assert a.delete_records([before(0, .None)])? == [refused_records(0, NOT_LEADER)]
+        assert one.requests()?.len() == 2
+
         // At the end of the time limit, the error code says why.
         for _ in 0..20 { one.answer(metadata_with(TOPIC_ID, [-1])) }
         assert a.delete_records([before(0, .None)])? == [refused_records(0, LEADER_NOT_AVAILABLE)]
@@ -450,7 +456,7 @@ test "the last error says why the records are not deleted" {
             assert one.requests()?.len() == 2
         }
         // The new metadata does not have the topic.
-        let u = RecordsBefore { topic: "u", partition: 0, offset: .None }
+        let u = RecordsBefore { topic: "u", partition: 0, offset: .Some(5) }
         one.answer(metadata_of_two_topics())
         one.answer(b"\x00\x00\x00\x00\x00\x02\x02u\x02\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x00\x06\x00\x00\x00")
         one.answer(metadata_with(TOPIC_ID, [1]))
@@ -461,14 +467,14 @@ test "the last error says why the records are not deleted" {
         one.answer(metadata_with(TOPIC_ID, [1]))
         one.answer(records_deleted([(0, -1, NOT_LEADER)]))
         for _ in 0..9 { one.answer(metadata_with(TOPIC_ID, [-1])) }
-        assert a.delete_records([before(0, .None)])? == [refused_records(0, LEADER_NOT_AVAILABLE)]
+        assert a.delete_records([before(0, .Some(5))])? == [refused_records(0, LEADER_NOT_AVAILABLE)]
         let _ = one.requests()?
 
         // The new leader does not answer, so it can have deleted the records.
         one.answer(metadata_with(TOPIC_ID, [1]))
         one.answer(records_deleted([(0, -1, NOT_LEADER)]))
         one.answer(metadata_with(TOPIC_ID, [1]))
-        assert a.delete_records([before(0, .None)])? == [no_answer(0, .TimedOut)]
+        assert a.delete_records([before(0, .Some(5))])? == [no_answer(0, .TimedOut)]
         assert one.requests()?.len() == 4
     }
 }

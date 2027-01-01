@@ -416,6 +416,7 @@ test "send does not try again if Kafka could store the records two times, or if 
         let answers = [
             (NOT_LEADER, 100i64), (UNKNOWN_TOPIC_OR_PARTITION, 100), (REQUEST_TIMED_OUT, 100), (REQUEST_TIMED_OUT, -1),
             (NOT_ENOUGH_REPLICAS_AFTER_APPEND, -1), (KAFKA_STORAGE_ERROR, -1), (MESSAGE_TOO_LARGE, -1),
+            (UNKNOWN_SERVER_ERROR, -1), (DUPLICATE_SEQUENCE_NUMBER, -1),
         ]
         for (code, offset) in answers {
             p.topics[0].turn = 1
@@ -436,6 +437,30 @@ test "send does not try again if Kafka could store the records two times, or if 
             p.topics[0].valid_until = std.u64.MAX
             one.answer(produced(id, [(partition, 0, 100)]))
             assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Malformed))])
+        }
+        // The same partition two times.
+        for second in [(0i32, 0i16, 100i64), (0, MESSAGE_TOO_LARGE, -1)] {
+            p.first_sequence = .Some(Sequence { producer_id: 7000, epoch: 0, number: 0 })
+            p.topics[0].turn = 1
+            p.topics[0].valid_until = std.u64.MAX
+            one.answer(produced(TOPIC_ID, [(0, 0, 100), second]))
+            assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Malformed))])
+        }
+    }
+}
+
+test "after these errors, Kafka can have the records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        for (code, offset, unknown) in [
+            (UNKNOWN_SERVER_ERROR, -1i64, true), (DUPLICATE_SEQUENCE_NUMBER, -1, true), (REQUEST_TIMED_OUT, -1, true),
+            (NOT_ENOUGH_REPLICAS_AFTER_APPEND, -1, true), (KAFKA_STORAGE_ERROR, -1, true), (NOT_LEADER, 5, true),
+            (NOT_LEADER, -1, false), (MESSAGE_TOO_LARGE, -1, false), (NOT_ENOUGH_REPLICAS, -1, false),
+        ] {
+            let b = p.new_batch(0, PartitionLeader { partition: 0, leader: 1 })
+            b.use_answer(ProduceResponse.decode(13, response(1, produced(TOPIC_ID, [(0, code, offset)]))[4..])?)
+            assert b.unknown == unknown && b.result == .Err(.Broker(code))
         }
     }
 }

@@ -93,8 +93,8 @@ pub fn main()
   longer.
 - After a temporary problem, for example if a broker stops, `send` tries again until this time ends.
   Kafka does not store the records two times. This needs `acks: .All`, which is the default.
-- After an error like `Closed` or `TimedOut`, Kafka can have the records. If you call `send` with them
-  again, Kafka can have them two times.
+- After an error like `Closed`, `TimedOut` or `Broker(-1)`, Kafka can have the records. If you call `send` with them
+  again, Kafka can have them two times. The docs of `SendResult.offset` have all these codes.
 
 ## Send in a transaction
 
@@ -348,6 +348,8 @@ fn do_job(job: [u8]) -> bool needs { std.sys.Stdio } {
 - If producers use transactions, a share group also gets the records of transactions that were aborted or are still
   open. If you do not want this, set `share.isolation.level` to `read_committed` for the group.
 - `close` gives all records without a `commit` back to Kafka at once.
+- If your brokers end each login after some time (`connections.max.reauth.ms`), this can happen while you work on
+  records. Then `commit` fails with `Closed`, and the group gets these records again.
 - The admin client shows [how much work is left](#offsets-of-a-share-group), and can make the group read records again.
 
 ## Read, process and write exactly once
@@ -513,8 +515,8 @@ for r in admin.set_group_offsets("billing", start)? {
   But Kafka does not know the consumers without `share_partitions`, and their next commit replaces your change.
 - For one partition, use `[kafka.GroupOffset { topic: "orders", partition: 0, offset: 100 }]`. The other partitions stay
   as they are. A group that does not exist is created.
-- After an error like `TimedOut` or `Closed`, Kafka can have saved or deleted the offsets. Look at `group_offsets`
-  to see it.
+- After an error like `TimedOut` or `Closed`, or if a result has the code -1, 7, 15 or 16, Kafka can have saved or
+  deleted the offsets. Look at `group_offsets` to see it.
 - `delete_group_offsets("billing", ["old-orders"])` deletes the saved offsets of a topic that the group does not read any
   more. This cannot be undone. Each partition has its own result. The error is `Broker(86)` if a member of the group
   still reads the topic, and `Broker(68)` for all topics if the members are not consumers, for example in Kafka Connect.

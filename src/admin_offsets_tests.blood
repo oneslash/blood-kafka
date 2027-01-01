@@ -198,19 +198,17 @@ test "new tries for the offsets of a group" {
         defer one.close()
         let two = fake_broker(mut a.cluster, 2)?
         defer two.close()
-        for code in [COORDINATOR_LOAD_IN_PROGRESS, NOT_COORDINATOR] {
-            one.answer(coordinators([("g", 1, 0)]))
-            // Kafka finds the wrong topic before it asks the coordinator.
-            one.answer(offsets_set([("x", 0, 3), ("t", 0, code)]))
-            one.answer(coordinators([("g", 2, 0)]))
-            two.answer(offsets_set([("x", 0, 3), ("t", 0, 0)]))
-            let start = std.sys.Clock.now()
-            assert a.set_group_offsets("g", [at("t", 0, 5), at("x", 0, 5)])? == [change("t", 0, 0), change("x", 0, 3)]
-            assert std.sys.Clock.now() - start >= 100_000_000
-            assert one.requests()?.len() == 3 && two.requests()?.len() == 1
-        }
-        // Kafka uses these codes if it needed too much time, and it can still save the offsets.
-        for code in [REQUEST_TIMED_OUT, COORDINATOR_NOT_AVAILABLE] {
+        one.answer(coordinators([("g", 1, 0)]))
+        // Kafka finds the wrong topic before it asks the coordinator.
+        one.answer(offsets_set([("x", 0, 3), ("t", 0, COORDINATOR_LOAD_IN_PROGRESS)]))
+        one.answer(coordinators([("g", 2, 0)]))
+        two.answer(offsets_set([("x", 0, 3), ("t", 0, 0)]))
+        let start = std.sys.Clock.now()
+        assert a.set_group_offsets("g", [at("t", 0, 5), at("x", 0, 5)])? == [change("t", 0, 0), change("x", 0, 3)]
+        assert std.sys.Clock.now() - start >= 100_000_000
+        assert one.requests()?.len() == 3 && two.requests()?.len() == 1
+        // With these codes, Kafka can have saved the offsets, or still save them.
+        for code in [REQUEST_TIMED_OUT, COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR] {
             one.answer(coordinators([("g", 1, 0)]))
             one.answer(offsets_set([("t", 0, code)]))
             assert a.set_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, code)]
@@ -236,8 +234,8 @@ test "new tries for the offsets of a group" {
         // Without time for a new try, the results say why.
         a.cluster.config.timeout_ms = 90
         one.answer(coordinators([("g", 1, 0)]))
-        one.answer(offsets_set([("t", 0, NOT_COORDINATOR)]))
-        assert a.set_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, NOT_COORDINATOR)]
+        one.answer(offsets_set([("t", 0, COORDINATOR_LOAD_IN_PROGRESS)]))
+        assert a.set_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, COORDINATOR_LOAD_IN_PROGRESS)]
         assert one.requests()?.len() == 2
     }
 }
@@ -433,8 +431,8 @@ test "errors when offsets are deleted" {
         one.answer(all_saved([], 30))
         assert delete_error_of(mut a, ["t"]) == .Some(.Broker(30))
         assert one.requests()?.len() == 2
-        // Errors for the group. With 68, its members are not consumers. After 7 and 15, Kafka can still do it.
-        for code in [30i16, 68, 69, REQUEST_TIMED_OUT, COORDINATOR_NOT_AVAILABLE] {
+        // Errors for the group. With 68, its members are not consumers. After 7, 15 and 16, it can be done.
+        for code in [30i16, 68, 69, REQUEST_TIMED_OUT, COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR] {
             one.answer(coordinators([("g", 1, 0)]))
             one.answer(all_saved([("t", 0, 5, 0), ("t", 1, 5, 0)], 0))
             one.answer(coordinators([("g", 1, 0)]))
@@ -473,16 +471,14 @@ test "new tries when offsets are deleted" {
         defer one.close()
         let two = fake_broker(mut a.cluster, 2)?
         defer two.close()
-        for code in [COORDINATOR_LOAD_IN_PROGRESS, NOT_COORDINATOR] {
-            one.answer(coordinators([("g", 1, 0)]))
-            one.answer(all_saved([("t", 0, 5, 0)], 0))
-            one.answer(coordinators([("g", 1, 0)]))
-            one.answer(offsets_deleted(code, []))
-            one.answer(coordinators([("g", 2, 0)]))
-            two.answer(offsets_deleted(0, [("t", 0, 0)]))
-            assert a.delete_group_offsets("g", ["t"])? == [change("t", 0, 0)]
-            assert one.requests()?.len() == 5 && two.requests()?.len() == 1
-        }
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(all_saved([("t", 0, 5, 0)], 0))
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(offsets_deleted(COORDINATOR_LOAD_IN_PROGRESS, []))
+        one.answer(coordinators([("g", 2, 0)]))
+        two.answer(offsets_deleted(0, [("t", 0, 0)]))
+        assert a.delete_group_offsets("g", ["t"])? == [change("t", 0, 0)]
+        assert one.requests()?.len() == 5 && two.requests()?.len() == 1
         // Problems before the request to delete.
         let unknown = coordinators([("g", 0, COORDINATOR_NOT_AVAILABLE)])
         one.answer(coordinators([("g", 1, 0)]))
@@ -500,8 +496,8 @@ test "new tries when offsets are deleted" {
         one.answer(coordinators([("g", 1, 0)]))
         one.answer(all_saved([("t", 0, 5, 0)], 0))
         one.answer(coordinators([("g", 1, 0)]))
-        one.answer(offsets_deleted(NOT_COORDINATOR, []))
-        assert a.delete_group_offsets("g", ["t"])? == [change("t", 0, NOT_COORDINATOR)]
+        one.answer(offsets_deleted(COORDINATOR_LOAD_IN_PROGRESS, []))
+        assert a.delete_group_offsets("g", ["t"])? == [change("t", 0, COORDINATOR_LOAD_IN_PROGRESS)]
         assert one.requests()?.len() == 4
     }
 }
