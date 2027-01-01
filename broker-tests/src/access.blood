@@ -138,6 +138,20 @@ priv fn test_access(trusted: kafka.Tls)
         .None
     } catch { e => .Some(e) }
     assert no_quotas == .Some(.Broker(CLUSTER_NOT_ALLOWED))
+    let no_subscriptions: Option<kafka.Error> = try {
+        let _ = bob.metrics_subscriptions()?
+        .None
+    } catch { e => .Some(e) }
+    assert no_subscriptions == .Some(.Broker(CLUSTER_NOT_ALLOWED))
+    let no_subscription: Option<kafka.Error> = try {
+        let _ = bob.metrics_subscription("bob")?
+        .None
+    } catch { e => .Some(e) }
+    assert no_subscription == .Some(.Broker(CLUSTER_NOT_ALLOWED))
+    let metrics = kafka.MetricsChange { subscription: "bob", set: [("metrics", "*")] }
+    for mode in [kafka.AdminMode.OnlyCheck, .Apply] {
+        assert bob.change_metrics_subscription(metrics, mode)? is .Some(e) && e.code == CLUSTER_NOT_ALLOWED
+    }
     let limit = kafka.QuotaChange { target: .User(.Name("bob")), set: [("producer_byte_rate", 1.0)] }
     for mode in [kafka.AdminMode.OnlyCheck, .Apply] {
         assert bob.change_quotas([limit.clone()], mode)?[0].error is .Some(e) && e.code == CLUSTER_NOT_ALLOWED

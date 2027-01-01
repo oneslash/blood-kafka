@@ -1,0 +1,84 @@
+/// Our admin client says which metrics Kafka asks from its clients.
+namespace broker_tests
+
+priv fn test_client_metrics()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let a = open_admin("localhost:19093")?
+    defer a.close()
+    let other = open_admin("localhost:19092")?
+    defer other.close()
+    assert a.metrics_subscriptions()?.is_empty()
+    for s in a.metrics_subscription("billing")? { assert !s.is_own }
+
+    let set = [("metrics", "org.apache.kafka.producer."), ("interval.ms", "60000"), ("match", "client_id=billing.*")]
+    let billing = kafka.MetricsChange { subscription: "billing", set: set.to_vec() }
+    assert a.change_metrics_subscription(billing, .OnlyCheck)? is .None
+    // Kafka refuses these, and then it does not make the other change either.
+    for (name, value, code) in [
+        ("interval", "60000", INVALID_REQUEST), ("interval.ms", "99", INVALID_REQUEST),
+        ("interval.ms", "3600001", INVALID_REQUEST), ("match", "client=a", INVALID_CONFIG), ("match", "client_id", INVALID_CONFIG),
+    ] {
+        let wrong = kafka.MetricsChange { subscription: "wrong", set: [("metrics", "*"), (name.clone(), value.clone())] }
+        for mode in [kafka.AdminMode.OnlyCheck, .Apply] {
+            assert a.change_metrics_subscription(wrong, mode)? is .Some(e) && e.code == code && !e.message.is_empty()
+        }
+    }
+    let empty = kafka.MetricsChange { subscription: "", set: [("metrics", "*")] }
+    assert a.change_metrics_subscription(empty)? is .Some(e) && e.code == INVALID_REQUEST
+    let error: Option<kafka.Error> = try {
+        let _ = a.metrics_subscription("")?
+        .None
+    } catch { e => .Some(e) }
+    assert error == .Some(.Broker(INVALID_REQUEST))
+
+    // After these newer changes, the brokers would also know the others.
+    let all = kafka.MetricsChange { subscription: "all", set: [("metrics", "*")] }
+    assert a.change_metrics_subscription(all)? is .None
+    assert a.change_metrics_subscription(billing)? is .None
+    subscriptions_after(mut a, ["all", "billing"])?
+    subscriptions_after(mut other, ["all", "billing"])?
+    let own = own_values(a.metrics_subscription("billing")?)
+    assert own.len() == 3
+    for s in set { assert own.contains(s) }
+    let tool = in_container("${TOOLS}/kafka-configs.sh ${SERVER} --describe --entity-type client-metrics --entity-name billing")?
+    for (name, value) in set { assert tool.contains("${name}=${value}") }
+
+    // The other settings stay.
+    let change = kafka.MetricsChange { subscription: "billing", set: [("interval.ms", "1000")], reset: ["match"] }
+    assert a.change_metrics_subscription(change)? is .None
+    let now: Vec<(str, str)> = []
+    for _ in 0..100 {
+        now = own_values(a.metrics_subscription("billing")?)
+        if now.len() == 2 { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    assert now.len() == 2 && now.contains(set[0]) && now.contains(("interval.ms", "1000"))
+
+    // Without own settings, a subscription is gone. This also works for settings that it does not have.
+    for name in ["billing", "all"] {
+        let delete = kafka.MetricsChange { subscription: name.clone(), reset: ["metrics", "interval.ms", "match"] }
+        assert a.change_metrics_subscription(delete)? is .None
+    }
+    subscriptions_after(mut a, [])?
+    assert own_values(a.metrics_subscription("billing")?).is_empty()
+}
+
+priv fn own_values(all: [kafka.Setting]) -> Vec<(str, str)> {
+    let own: Vec<(str, str)> = []
+    for s in all { if s.is_own { own.push((s.name.clone(), s.value.clone() ?? "")) } }
+    own
+}
+
+/// Waits until the broker has these subscriptions.
+priv fn subscriptions_after(mut a: kafka.Admin, want: [str])
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for _ in 0..100 {
+        if a.metrics_subscriptions()? == want.to_vec() { return () }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}
