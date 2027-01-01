@@ -14,6 +14,8 @@ pub struct NetworkStats {
     /// On the network, so with TLS and after compression.
     pub sent_bytes: u64 = 0,
     pub received_bytes: u64 = 0,
+    /// How long Kafka told the connections to wait, all times together, because the client is over a limit (quota).
+    pub throttle_ms: u64 = 0,
 }
 
 /// Each record that you give to the producer is in `records` or in `failed_records`, as soon as it has a result.
@@ -61,4 +63,5 @@ fn NetworkStats.add(mut n: NetworkStats, c: Connection) {
     n.requests += c.requests
     n.sent_bytes += c.sent_bytes
     n.received_bytes += c.received_bytes
+    n.throttle_ms += c.throttle_ms
 }

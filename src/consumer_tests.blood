@@ -1894,7 +1894,7 @@ test "a slow broker makes another connection too old" {
         defer one.close()
         let two = fake_broker(mut c, 2)?
         defer two.close()
-        assert c.addresses()[0] == address_of(1)
+        assert c.addresses(NO_LIMIT)[0] == address_of(1)
         c.peers[0].conn.idle_until = deadline_after(100)
         // Broker 3 does not answer. Then the connection of broker 1 is too old, and there is no new one.
         let connected = c.connect_all([address_of(1), address_of(2), address_of(3)], deadline_after(1000))
@@ -1909,6 +1909,6 @@ test "a slow broker makes another connection too old" {
         let new = fake_broker(mut d, 2)?
         defer new.close()
         d.peers[0].conn.idle_until = std.sys.Clock.now()
-        assert d.addresses()[0] == address_of(2)
+        assert d.addresses(NO_LIMIT)[0] == address_of(2)
     }
 }

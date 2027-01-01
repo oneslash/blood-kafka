@@ -99,6 +99,10 @@ priv struct Batch {
     done: bool,
     /// The next try is a new try.
     tried: bool = false,
+    /// The last try did not send it, because the leader did not read requests then.
+    leader_is_quiet: bool = false,
+    /// After a problem, the new metadata can still have the old leader. This is when to ask again if that one is quiet.
+    ask_at: u64 = NO_LIMIT,
 }
 
 /// An open producer. Close it with `close`.
@@ -138,7 +142,7 @@ fn Producer.connect(mut p: Producer, until: u64)
     fails { Error }
 {
     // This also finds a working broker.
-    if p.transaction.is_used() && !p.cluster.addresses().is_empty() { return p.init_transactions(until)? }
+    if p.transaction.is_used() && !p.cluster.addresses(until).is_empty() { return p.init_transactions(until)? }
     let _ = p.cluster.any(until)?
 }
 
@@ -462,13 +466,20 @@ fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     fails { Error }
 {
     let names: Vec<str> = []
-    for b in batches { if !b.done && !names.contains(b.topic.name) { names.push(b.topic.name.clone()) } }
+    for b in mut batches {
+        if b.done || (b.leader_is_quiet && std.sys.Clock.now() < b.ask_at) { continue }
+        b.ask_at = deadline_after(TRY_AGAIN_MS)
+        if !names.contains(b.topic.name) { names.push(b.topic.name.clone()) }
+    }
+    if names.is_empty() { return }
     let m = p.cluster.metadata(names, until)?
     for i in 0..batches.len() {
-        if batches[i].done { continue }
+        if batches[i].done || !names.contains(batches[i].topic.name) { continue }
         try {
             let t = topic_metadata(m, batches[i].topic.name)?
-            batches[i].leader = leader_of(t, batches[i].partition)?
+            let leader = leader_of(t, batches[i].partition)?
+            if leader != batches[i].leader { batches[i].ask_at = NO_LIMIT }
+            batches[i].leader = leader
             if batches[i].topic != t.topic {
                 // In a transaction, only `abort` can get the new epoch that this needs.
                 if p.transaction.is_used() { batches[i].done = true } else { batches[i].use_new_topic(t.topic) }
@@ -513,18 +524,29 @@ priv fn Batch.failed(mut b: Batch, e: Error, unknown: bool) {
 fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
+    // A leader that does not read requests now must not stop the others for long.
+    let longest = std.num.min(deadline_after(TRY_AGAIN_MS), end_of_try(until))
     let ids: Vec<i32> = []
+    let quiet: Vec<i32> = []
     for b in mut batches {
         if b.done { continue }
+        if !ids.contains(b.leader) && !quiet.contains(b.leader) {
+            if p.cluster.leader_quiet_until(b.leader) < longest { ids.push(b.leader) } else { quiet.push(b.leader) }
+        }
+        b.leader_is_quiet = quiet.contains(b.leader)
+        if b.leader_is_quiet {
+            // The problem of an earlier try says more.
+            if !b.tried { b.failed(if std.tasks.scope_cancelled() { .Closed } else { .TimedOut }, false) }
+            continue
+        }
         if b.tried { p.stats.retries += 1 }
         b.tried = true
-        if !ids.contains(b.leader) { ids.push(b.leader) }
     }
     let (peers, failed) = p.cluster.leaders(ids, until)
     for (id, e) in failed { for n in waiting_for(batches, id) { batches[n].failed(e, false) } }
 
     // All brokers work at the same time.
-    let sent: Vec<(Vec<u64>, u64, i32)> = []
+    let sent: Vec<(Vec<u64>, u64, Sent)> = []
     for n in 0..peers.len() {
         let (id, i) = peers[n]
         let mine = waiting_for(batches, id)
@@ -534,14 +556,14 @@ fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
         try {
             let wait_ms = ms_until(p.answer_until(until))
             let s = p.cluster.peers[i].conn.send_produce(p.transaction.id, p.acks, requests(batches, mine), wait_ms)?
-            sent.push((move mine, i, s.id))
+            sent.push((move mine, i, s))
         } catch { e => for n in waiting_for(batches, id) { batches[n].failed(e, false) } }
     }
     // Each broker has all of this time for its answer.
     let deadline = p.answer_until(until)
-    for (mine, i, id) in sent {
+    for (mine, i, s) in sent {
         try {
-            let r = p.cluster.peers[i].conn.receive_produce(p.transaction.id, Sent { id, deadline })?
+            let r = p.cluster.peers[i].conn.receive_produce(p.transaction.id, Sent { deadline, ..s })?
             for n in mine { batches[n].use_answer(r) }
         } catch { e => for n in mine { batches[n].failed(e, true) } }
     }

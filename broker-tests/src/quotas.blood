@@ -140,11 +140,63 @@ priv fn kafka_slows_down(mut a: kafka.Admin)
             if longest > 1_500_000_000 { break }
         }
         assert (longest > 1_500_000_000) == is_slow
+        // The client knew about each wait.
+        assert if is_slow { p.stats().network.throttle_ms > 1500 } else { p.stats().network.throttle_ms == 0 }
     }
     let none = kafka.QuotaChange { target: slow.target.clone(), reset: ["producer_byte_rate"] }
     quotas_work(a.change_quotas([none.clone()])?, [none.clone()])
     let _ = quotas_after(mut a, kafka.QuotaFilter {}, [])?
+    poll_waits(mut a)?
     check_results(a.delete_topics(["quotas"])?, [(0, "quotas")])
+}
+
+/// `poll` returns no records while Kafka lets the consumer wait, and has no problem. It loses no records.
+priv fn poll_waits(mut a: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { kafka.Error }
+{
+    let slow = kafka.QuotaChange { target: .Client(.Name("slow")), set: [("consumer_byte_rate", 50_000.0)] }
+    quotas_work(a.change_quotas([slow.clone()])?, [slow.clone()])
+    let _ = quotas_after(mut a, kafka.QuotaFilter {}, [slow.clone()])?
+    let end = a.find_offsets(["quotas"], .Latest)?[0].offset
+    let c = kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:19092"],
+        topics: [kafka.ConsumerTopic { name: "quotas" }],
+        start: .Earliest,
+        group: .Some("slow"),
+        connection: kafka.Config { client_id: "slow" },
+    })?
+    defer c.close()
+    let (next, waits) = (0i64, 0u64)
+    let start = std.sys.Clock.now()
+    // Again from the start, until Kafka lets the client wait.
+    while waits < 2 {
+        assert std.sys.Clock.now() - start < 60_000_000_000
+        let before = c.stats().network.requests
+        let records = c.poll() catch { e => fail e.error }
+        if records.is_empty() {
+            if c.stats().network.requests == before { waits += 1 }
+            // The group does not wait for the leader.
+            let commit_start = std.sys.Clock.now()
+            c.commit()?
+            assert std.sys.Clock.now() - commit_start < 2_000_000_000
+        }
+        for p in records {
+            for n in 0..p.records.len() {
+                assert p.records.record(n).offset == next
+                next += 1
+            }
+        }
+        if next == end {
+            c.seek("quotas", 0, 0)?
+            next = 0
+        }
+    }
+    assert c.stats().problems == 0 && c.stats().network.throttle_ms > 0
+    check_groups(a.delete_groups(["slow"]), [(0, "slow")])
+    let none = kafka.QuotaChange { target: slow.target.clone(), reset: ["consumer_byte_rate"] }
+    quotas_work(a.change_quotas([none.clone()])?, [none.clone()])
+    let _ = quotas_after(mut a, kafka.QuotaFilter {}, [])?
 }
 
 /// Over the limit for new partitions, Kafka does not create the topic, and the client must wait.
@@ -161,7 +213,7 @@ priv fn kafka_refuses_topics(mut a: kafka.Admin)
     {
         let b = kafka.Admin.open(kafka.AdminConfig {
             hosts: ["localhost:19092"],
-            connection: kafka.Config { client_id: "slow", timeout_ms: 60_000, max_idle_ms: 1000 },
+            connection: kafka.Config { client_id: "slow", timeout_ms: 60_000, max_idle_ms: 1500 },
         })?
         defer b.close()
         // Both connections are open before the time is measured.
@@ -174,10 +226,11 @@ priv fn kafka_refuses_topics(mut a: kafka.Admin)
             let result = b.create_topics([kafka.NewTopic { name: name.clone(), brokers }])?
             if result[0].error is .Some(e) {
                 assert e.code == QUOTA_EXCEEDED
-                // Only the connection of the refused request waits, and it can be to each of the two brokers.
+                // Only the connection of the refused request waits, and it can be to each of the two brokers. It waits at
+                // most until it is too old, and that time started before the request.
                 let start = std.sys.Clock.now()
                 for id in [1i32, 2] { let _ = b.broker_settings(.Some(id))? }
-                assert std.sys.Clock.now() - start > 1_000_000_000
+                assert std.sys.Clock.now() - start > 500_000_000
                 assert a.metadata([name])?.topics[0].error_code == UNKNOWN_TOPIC
                 refused = true
                 break

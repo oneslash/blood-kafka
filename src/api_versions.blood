@@ -16,6 +16,7 @@ pub struct ApiVersions {
     pub correlation_id: i32,
     pub error_code: i16,
     pub apis: Vec<ApiRange>,
+    throttle_time_ms: i32,
 }
 
 /// Decodes a response frame without its 4-byte length prefix.
@@ -25,6 +26,7 @@ pub fn ApiVersions.decode(frame: [u8]) -> ApiVersions fails { Error } {
     let correlation_id = read_i32(mut r)?
     let error_code = read_i16(mut r)?
     let apis: Vec<ApiRange> = []
+    let throttle_time_ms: i32 = 0
 
     if error_code == UNSUPPORTED_VERSION {
         // KIP-511: a broker that does not know our version answers in the v0 format.
@@ -38,12 +40,12 @@ pub fn ApiVersions.decode(frame: [u8]) -> ApiVersions fails { Error } {
             apis.push(read_api_range(mut r)?)
             skip_tags(mut r)?
         }
-        let _throttle_time_ms = read_i32(mut r)?
+        throttle_time_ms = read_i32(mut r)?
         skip_tags(mut r)?
     }
 
     if !r.is_empty() { fail .Malformed }
-    ApiVersions { correlation_id, error_code, apis: move apis }
+    ApiVersions { correlation_id, error_code, apis: move apis, throttle_time_ms }
 }
 
 /// The supported versions of one API, or `.None` if the broker does not have it.

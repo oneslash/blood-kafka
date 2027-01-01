@@ -605,8 +605,12 @@ for q in admin.quotas(kafka.QuotaFilter { user: .Some(.Name("billing")) })? {
   for the whole cluster.
 - Each target has its own result. If one of its changes is wrong, Kafka makes none of them, for example with the code 42
   for a wrong name or value. With `.OnlyCheck` after the changes, Kafka changes nothing and only says if it would work.
-- A client over its limit gets no error: Kafka lets it wait before the next request. If this takes longer than
-  `connection.timeout_ms`, calls fail with `TimedOut`, so do not set very small limits.
+- A client over its limit gets no error. Kafka tells it how long to wait, and does not read its next request before
+  that. This client then waits before it sends, and asks another broker if it can. If the wait is longer than
+  `connection.timeout_ms`, calls fail with `TimedOut`, so do not set very small limits. `Consumer.poll` does not fail:
+  it reads only from the other brokers, or returns no records. In this time, a client can open one more connection, for
+  small questions like the one for a new leader, and for the requests of a consumer to its group. Without it, Kafka
+  could remove the consumer, because its heartbeats are late.
 - Two limits are different. Over the `controller_mutation_rate`, the client waits too, but Kafka also does not create or
   delete the topic or the partitions, and the result has the code 89. Try it again later. Over the
   `connection_creation_rate`, Kafka closes the new connection after some time.
@@ -698,7 +702,7 @@ std.sys.Stdio.eprintln("${s.records / std.num.max(s.batches, 1)} records in each
 - For the consumer, look at `problems`, and at `lag()` of each partition in `consumer.partitions()`.
 - `network` has the connections, the requests and the bytes. Many new `connections` mean that brokers or the
   network have problems. But a client that is quiet for `connection.max_idle_ms`, by default 3 minutes, also opens
-  new ones.
+  new ones. If `throttle_ms` grows, the client is over a limit, see [Limits for clients](#limits-for-clients).
 
 ## TLS and login
 

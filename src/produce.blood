@@ -40,6 +40,7 @@ pub struct ProduceTopic {
 pub struct ProduceResponse {
     pub correlation_id: i32,
     pub topics: Vec<ProduceTopic>,
+    throttle_time_ms: i32,
 }
 
 /// Decodes a response frame without its 4-byte length prefix.
@@ -58,10 +59,10 @@ pub fn ProduceResponse.decode(version: i16, frame: [u8]) -> ProduceResponse fail
         skip_tags(mut r)?
         topics.push(ProduceTopic { key: move key, partitions: move partitions })
     }
-    let _throttle_time_ms = read_i32(mut r)?
+    let throttle_time_ms = read_i32(mut r)?
     skip_tags(mut r)?
     if !r.is_empty() { fail .Malformed }
-    ProduceResponse { correlation_id, topics: move topics }
+    ProduceResponse { correlation_id, topics: move topics, throttle_time_ms }
 }
 
 priv fn read_produce_partition(frame: [u8], mut r: std.bytes.Reader) -> ProducePartition fails { Error } {
