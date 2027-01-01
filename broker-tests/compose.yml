@@ -127,6 +127,9 @@ services:
         advertised.listeners=INTERNAL://v1:9092,HOST://localhost:19090,CONTROLLER://v1:9093
         inter.broker.listener.name=INTERNAL
         listener.security.protocol.map=INTERNAL:PLAINTEXT,HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+        offsets.topic.replication.factor=1
+        offsets.topic.num.partitions=1
+        group.consumer.migration.policy=disabled
         log.dirs=/tmp/data
     healthcheck:
       test: /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list

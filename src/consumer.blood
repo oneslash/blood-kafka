@@ -187,7 +187,7 @@ pub linear struct Consumer {
     priv share: bool,
     /// Only for `share`. `positions` has exactly the partitions in `member.owned`.
     priv member: Member,
-    /// Only for `share`. Kafka said that it does not have the new way.
+    /// Only for `share`. Kafka said that it does not have the new way, or not for this group.
     priv only_classic: bool = false,
     /// Only for the old way. This consumer waits for the other members.
     priv joining: Option<Joining> = .None,
@@ -1540,8 +1540,11 @@ priv fn Consumer.move_partitions(mut c: Consumer, until: u64)
 /// Returns if Kafka removed this consumer from the group. Then it has no partitions any more.
 priv fn Consumer.lost_place(mut c: Consumer, e: Error) -> bool {
     if !c.share { return false }
-    // This cluster does not have the new way, or somebody turned it off.
-    if !c.member.is_classic && e == .Broker(UNSUPPORTED_VERSION) {
+    // This cluster does not have the new way, or somebody turned it off. Or the group has members in the old way, and
+    // Kafka does not change it to the new one.
+    let has_only_classic = e == .Broker(UNSUPPORTED_VERSION)
+        || (e == .Broker(GROUP_ID_NOT_FOUND) && c.member.epoch == JOIN)
+    if !c.member.is_classic && has_only_classic {
         c.only_classic = true
         c.member = Member { id: "", is_classic: true }
     } else if !c.member.lost_place(e) {

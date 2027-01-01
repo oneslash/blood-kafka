@@ -205,10 +205,31 @@ priv fn more_partitions(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies
     for (offset, end) in saved { assert offset == end && offset != "0" }
 }
 
-priv fn start_java(group: str, protocol: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+priv fn start_java(group: str, protocol: str, server: str = SERVER)
+    needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
     let settings = "--topic shared --group ${group} --consumer-property group.protocol=${protocol}"
-    let consumer = "${TOOLS}/kafka-console-consumer.sh ${SERVER} ${settings}"
+    let consumer = "${TOOLS}/kafka-console-consumer.sh ${server} ${settings}"
     let _ = docker(["compose", "exec", "-d", "kafka", "sh", "-c", "echo $$$$ > /tmp/java.pid; exec ${consumer} > /tmp/java.out 2>/tmp/java.err"])?
+}
+
+priv fn stop_java() needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = in_container("kill $$(cat /tmp/java.pid)")?
+}
+
+/// Waits until the Java consumer is the only member of the group.
+priv fn wait_for_java(mut a: kafka.Admin, group: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let end = std.sys.Clock.now() + 60 * SECOND
+    loop {
+        assert std.sys.Clock.now() < end
+        let d = a.describe_groups([group.clone()])?
+        if d[0].state == "Stable" && d[0].members.len() == 1 { break }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
 }
 
 /// On Kafka 3, the first member is the leader, so the Java consumer chooses our partitions. Kafka 4 changes the group
@@ -228,13 +249,7 @@ priv fn java_is_first(mut p: kafka.Producer, mut copies: Vec<u64>)
     {
         let admin = open_admin("localhost:19092")?
         defer admin.close()
-        let end = std.sys.Clock.now() + 60 * SECOND
-        loop {
-            assert std.sys.Clock.now() < end
-            let d = admin.describe_groups(["java-first"])?
-            if d[0].state == "Stable" && d[0].members.len() == 1 { break }
-            std.sys.Clock.sleep(std.time.millis(200))
-        }
+        wait_for_java(mut admin, "java-first")?
     }
     let a = open_shared("java-first")?
     defer a.close()
@@ -270,7 +285,7 @@ priv fn together_with_java(mut p: kafka.Producer, mut a: kafka.Consumer, mut cop
         }
     }
     // The Java consumer leaves, and then we get everything.
-    let _ = in_container("kill $$(cat /tmp/java.pid)")?
+    stop_java()?
     send_next(mut p, mut copies, 60)?
     let first = copies.len() - 60
     let _ = take_all(mut a, mut copies)?

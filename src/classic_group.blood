@@ -13,6 +13,7 @@ priv const CLASSIC_HEARTBEAT: i16 = 12
 priv const LEAVE_GROUP: i16 = 13
 priv const SYNC_GROUP: i16 = 14
 
+priv const INCONSISTENT_GROUP_PROTOCOL: i16 = 23
 priv const REBALANCE_IN_PROGRESS: i16 = 27
 priv const MEMBER_ID_REQUIRED: i16 = 79
 
@@ -304,7 +305,7 @@ fn Consumer.join(mut c: Consumer, until: u64) -> bool
     let .Some(joining) = c.joining else { fail .Closed }
     let .Some(i) = c.cluster.waiting() else { fail .Closed }
     // Kafka gives a new member its ID at once.
-    let wait_until = if c.member.id.is_empty() { until } else { std.sys.Clock.now() }
+    let wait_until = if c.member.id.is_empty() { joining.sent.deadline } else { std.sys.Clock.now() }
     let answer: Result<Option<Vec<u8>>, Error> = try {
         .Ok(c.cluster.peers[i].conn.receive_until(joining.sent, wait_until, until)?)
     } catch { e => .Err(e) }
@@ -354,7 +355,11 @@ priv fn Consumer.send_join(mut c: Consumer, until: u64)
 {
     let w = std.bytes.Bytes.new()
     write_join_group(mut w, c.group.clone() ?? "", c.member.id, c.topic_names())
-    let give_up_at = if c.member.id.is_empty() { until } else { deadline_after(JOIN_MS) }
+    let give_up_at = if c.member.id.is_empty() {
+        std.num.min(deadline_after(c.cluster.config.timeout_ms.to_u64()), until)
+    } else {
+        deadline_after(JOIN_MS)
+    }
     c.send_and_wait(JOIN_GROUP, 9, w, JOIN, give_up_at, until)?
 }
 
@@ -382,6 +387,11 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until:
         // The next step joins with this ID.
         c.member.id = joined.id.clone()
         return
+    }
+    if joined.error_code == INCONSISTENT_GROUP_PROTOCOL {
+        // The group can have the new way now, so the next try looks for it again.
+        c.only_classic = false
+        c.member.id = ""
     }
     c.forgive_wait(joining, joined.error_code == 0)
     if joined.error_code != 0 { fail .Broker(joined.error_code) }

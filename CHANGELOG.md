@@ -13,6 +13,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 ### Fixed
 
+- **Groups that Kafka 4 does not change to the new protocol:** a consumer with `share_partitions` now joins them with the old protocol. Before, `open` and `poll` failed with `Broker(69)`.
 - **Controllers as `hosts`:** if the `hosts` of an `Admin` are controllers, a change like `Admin.unregister_broker` now goes to the active controller. Before, it could go to another one, which refuses it each time.
 
 ## [0.5.0] - 2027-01-01

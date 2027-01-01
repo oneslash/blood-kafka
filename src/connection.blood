@@ -796,7 +796,7 @@ fn Connection.receive_response(mut c: Connection, sent: Sent) -> Vec<u8>
 }
 
 /// Same as `receive_response`, but it waits only until `wait_until`. `.None` if there is no answer yet. Then call it
-/// again. If the answer started, all of it must be there before `until`.
+/// again. If the answer started, the rest must come in `timeout_ms`, and before `until`.
 fn Connection.receive_until(mut c: Connection, sent: Sent, wait_until: u64, until: u64) -> Option<Vec<u8>>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
@@ -805,7 +805,8 @@ fn Connection.receive_until(mut c: Connection, sent: Sent, wait_until: u64, unti
         if e == .TimedOut && std.sys.Clock.now() < sent.deadline { return .None }
         fail e
     } }
-    .Some(c.receive_rest(prefix, sent, until)?)
+    let rest_until = std.num.min(deadline_after(c.timeout_ms.to_u64()), until)
+    .Some(c.receive_rest(prefix, sent, rest_until)?)
 }
 
 /// Waits until `receive_until` can have something new, or until `until`. It can return too early.

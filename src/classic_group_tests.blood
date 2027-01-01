@@ -458,8 +458,8 @@ test "the group changes again during the join" {
 
 test "poll fails if Kafka does not let the member join" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        // The members have no common way, a wrong session timeout, no permission, or the group is full.
-        for code in [23i16, 26, 30, 81, MEMBER_ID_REQUIRED] {
+        // No common way, a wrong session timeout, no permission, an unknown version, a full group, or no new ID.
+        for code in [23i16, 26, 30, UNSUPPORTED_VERSION, 81, MEMBER_ID_REQUIRED] {
             let c = classic(JOIN, [])
             defer c.close()
             let one = fake_broker(mut c.cluster, 1)?
@@ -689,21 +689,61 @@ test "a member uses the new way if Kafka has it" {
     }
 }
 
-test "somebody turned off the new way" {
+test "Kafka does not have the new way, or not for this group" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        // Before the member joined, and after it.
-        for epoch in [JOIN, 2i32] {
+        // Before the member joined, and after it. Or Kafka does not change a group with members in the old way.
+        for (code, epoch) in [(UNSUPPORTED_VERSION, JOIN), (UNSUPPORTED_VERSION, 2i32), (GROUP_ID_NOT_FOUND, JOIN)] {
             let c = sharing(.Earliest, [0])
             defer c.close()
             c.member.epoch = epoch
             c.member.heartbeat_at = 0
             let one = fake_broker(mut c.cluster, 1)?
             defer one.close()
-            one.answer(refused(UNSUPPORTED_VERSION))
+            one.answer(refused(code))
             one.answer(join_refused(MEMBER_ID_REQUIRED, "member-a"))
             assert poll_summary(mut c) == .Ok([])
             assert keys_of(one)? == [CONSUMER_GROUP_HEARTBEAT, JOIN_GROUP, JOIN_GROUP]
             assert c.only_classic && c.member.is_classic && positions_of(c).is_empty()
+            c.member.id = ""
+        }
+    }
+}
+
+test "the group does not have the old way any more" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(join_refused(INCONSISTENT_GROUP_PROTOCOL))
+        assert poll_summary(mut c) == .Err(.Broker(INCONSISTENT_GROUP_PROTOCOL))
+        assert !c.only_classic && c.member.id.is_empty()
+        // The next `poll` joins in the new way.
+        one.answer(coordinator_is(1))
+        one.answer(refused(COORDINATOR_LOAD_IN_PROGRESS))
+        let _ = poll_summary(mut c)
+        assert keys_of(one)?[0..3] == [JOIN_GROUP, FIND_COORDINATOR, CONSUMER_GROUP_HEARTBEAT]
+        assert !c.member.is_classic
+        c.member.epoch = JOIN
+        c.member.id = ""
+    }
+}
+
+test "a broker that does not work cannot stop the join for longer than the timeout" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // No answer with the ID of a new member, and the answer of a member with an ID starts and then stops.
+        for (id, started) in [("", 0u64), ("member-a", 4)] {
+            let c = classic(JOIN, [])
+            defer c.close()
+            c.member.id = id.clone()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            answer_with(one.fd, b"\x00\x00\x01\x00"[0..started])
+            let before = std.sys.Clock.now()
+            let got: Option<Error> = try {
+                c.follow_group(deadline_after(20_000))?
+            } catch { e => .Some(e) }
+            assert got == .Some(.TimedOut) && std.sys.Clock.now() - before == 1_000_000_000
             c.member.id = ""
         }
     }
