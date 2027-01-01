@@ -533,3 +533,125 @@ test "the queue also sends a batch again if there are always new ones" {
         assert names_in(one.requests()?)? == [["a1"], ["b1"], ["a1"], ["b2"], ["b3"]]
     }
 }
+
+test "a slow answer for the metadata does not stop the next question" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        // Broker 1 does not read requests any more, so only new metadata helps.
+        let refused = produced(TOPIC_ID, [(0, NOT_LEADER, -1)])
+        one.answer(throttled(refused, 60_000, refused.len() - 5))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 250_000_000 })
+        two.answer(metadata_with(TOPIC_ID, [1, 2]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+        let start = std.sys.Clock.now()
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(10))])
+        assert ms_since(start) == 250 + TRY_AGAIN_MS
+    }
+}
+
+test "when to ask for the leader again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let batches: Vec<Batch> = []
+        for partition in 0..2i32 {
+            let b = p.new_batch(0, PartitionLeader { partition, leader: 1 })
+            b.tried = true
+            batches.push(move b)
+        }
+        let until = deadline_after(1000)
+        let again = deadline_after(TRY_AGAIN_MS)
+        // Partition 0 has no leader now, and partition 1 has a new one.
+        one.answer(metadata_with(TOPIC_ID, [-1, 2]))
+        p.refresh(mut batches, until)?
+        assert batches[0].leader == -1 && batches[0].ask_at == again
+        assert batches[1].leader == 2 && batches[1].ask_at == NO_LIMIT
+        // It is too early.
+        p.refresh(mut batches, until)?
+        assert one.requests()?.len() == 1
+        // A question for partition 0 does not change that partition 1 has a leader to try.
+        std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        p.refresh(mut batches, until)?
+        assert batches[0].leader == 1 && batches[1].ask_at == NO_LIMIT && one.requests()?.len() == 1
+    }
+}
+
+test "a batch uses the end of the time after its leader was quiet" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // Broker 1 reads requests again after 300 ms, or partition 0 has a new leader then.
+        for moves in [false, true] {
+            let p = small_batches([1, 2])
+            defer p.close()
+            p.max_batch_bytes = 600
+            p.acks = .Leader
+            p.first_sequence = .None
+            let one = fake_broker(mut p.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut p.cluster, 2)?
+            defer two.close()
+            if moves {
+                let refused = produced(TOPIC_ID, [(0, NOT_LEADER, -1)])
+                one.answer(throttled(refused, 60_000, refused.len() - 5))
+            } else {
+                p.cluster.peers[0].conn.quiet_until = deadline_after(300)
+                one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+            }
+            two.answer(produced(TOPIC_ID, [(1, 0, 20)]))
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 910_000_000 })
+            two.answer(produced(TOPIC_ID, [(1, 0, 21)]))
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            if moves {
+                two.answer(metadata_with(TOPIC_ID, [2, 2]))
+                two.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+            }
+            let start = std.sys.Clock.now()
+            assert send(mut p, [half(0, "a1"), half(1, "b1"), half(1, "b2")]) == .Ok([
+                (0, [0], .Ok(10)), (1, [1], .Ok(20)), (1, [2], .Ok(21)),
+            ])
+            assert ms_since(start) == 910
+        }
+    }
+}
+
+test "a slow question for the leader leaves time for the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = small_batches([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        p.max_batch_bytes = 600
+        let refused = produced(TOPIC_ID, [(0, NOT_LEADER, -1)])
+        one.answer(throttled(refused, 60_000, refused.len() - 5))
+        // The first question starts after 150 ms and takes 190 ms, so the next one is not before 530 ms.
+        for (at_ms, answer) in [
+            (0u64, produced(TOPIC_ID, [(1, 0, 20)])), (150, produced(TOPIC_ID, [(1, 0, 21)])),
+            (340, metadata_with(TOPIC_ID, [1, 2])), (340, produced(TOPIC_ID, [(1, 0, 22)])),
+            (470, produced(TOPIC_ID, [(1, 0, 23)])), (560, produced(TOPIC_ID, [(1, 0, 24)])),
+            (560, metadata_with(TOPIC_ID, [2, 2])), (560, produced(TOPIC_ID, [(0, 0, 10), (1, 0, 25)])),
+        ] {
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: at_ms * 1_000_000 })
+            two.answer(answer)
+        }
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        let records: Vec<ProducerRecord> = [half(0, "a")]
+        for n in 1..7 { records.push(half(1, "b${n}-")) }
+        let start = std.sys.Clock.now()
+        for r in send(mut p, records)? { assert r.2 is .Ok(_) }
+        assert ms_since(start) == 560
+        let asked: Vec<i16> = []
+        for r in two.requests()? { asked.push(r.0) }
+        assert asked == [PRODUCE, PRODUCE, METADATA, PRODUCE, PRODUCE, PRODUCE, METADATA, PRODUCE]
+    }
+}
