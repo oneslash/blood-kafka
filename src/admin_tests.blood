@@ -274,7 +274,7 @@ test "the admin client does not ask for the controller on a closed connection" {
     }
 }
 
-test "the login of the controller ends while the client asks for it" {
+test "the connection to the controller gets too old while the client asks for it" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         // Before the second try, and during the first one: then broker 3 does not answer.
         for slow in [false, true] {
@@ -287,7 +287,7 @@ test "the login of the controller ends while the client asks for it" {
             defer two.close()
             let one = fake_broker(mut a.cluster, 1)?
             defer one.close()
-            a.cluster.peers[2].conn.login_until = deadline_after(50)
+            a.cluster.peers[2].conn.idle_until = deadline_after(50)
             if !slow { three.answer(without_controller()) }
             for _ in 0..20 { two.answer(metadata_with(TOPIC_ID, [1, 1])) }
             // The code of the first try says more than the lost connections after it.

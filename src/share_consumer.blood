@@ -833,7 +833,7 @@ priv fn ShareConsumer.send_once(mut c: ShareConsumer, all: [Held], rest: Acknowl
 {
     // Without its session, Kafka unlocked the records.
     let results = Vec.filled<Result<u64, Error>>(all.len(), .Err(.Closed))
-    let sessions: Vec<(u64, u64)> = []
+    let sessions: Vec<(u64, bool, u64)> = []
     let now = std.sys.Clock.now()
     for n in 0..all.len() {
         // One offset with an ended lock would stop the answers for the full partition.
@@ -841,37 +841,50 @@ priv fn ShareConsumer.send_once(mut c: ShareConsumer, all: [Held], rest: Acknowl
             results[n] = .Err(.Broker(INVALID_RECORD_STATE))
             continue
         }
-        let s = (c.session_quiet_until(all[n].session), all[n].session)
+        let number = all[n].session
+        let needs_login = c.session_peer(number) is .Some(i) && c.cluster.peers[i].conn.needs_login()
+        let s = (std.num.max(c.session_quiet_until(number), now), needs_login, number)
         if !sessions.contains(s) { sessions.push(s) }
     }
-    // The brokers that do not read requests now are last.
-    sessions.sort_by { x, y => x.0.cmp(y.0) }
+    // The brokers that do not read requests now are last. A new login can also need some time.
+    sessions.sort_by { x, y => x.cmp(y) }
 
     // Read each answer, also after an error.
-    let sent: Vec<(u64, u64, Sent)> = []
-    for (_, number) in sessions {
+    let sent: Vec<(u64, u64, Sent, u64)> = []
+    for at in 0..sessions.len() {
+        let (_, _, number) = sessions[at]
         let .Some(i) = c.session_peer(number) else { continue }
         // Do not check if the connection was idle for too long: on a new one, the locks would be gone.
+        c.cluster.peers[i].conn.until = share(until, sessions.len() - at + 1)
+        let ready: Result<(), Error> = try { .Ok(c.cluster.peers[i].conn.renew_login()?) } catch { e => .Err(e) }
         c.cluster.peers[i].conn.until = until
+        // The logins can need more time than the locks have.
+        let start = std.sys.Clock.now()
+        for n in 0..all.len() {
+            if all[n].session != number || all[n].until <= now { continue }
+            if all[n].until <= start { results[n] = .Err(.Broker(INVALID_RECORD_STATE)) }
+        }
         let mine: Vec<AckPartition> = []
-        for h in all { if h.session == number && h.until > now { add_answers(mut mine, h, rest, renew) } }
+        for h in all { if h.session == number && h.until > start { add_answers(mut mine, h, rest, renew) } }
+        if mine.is_empty() { continue }
         for n in 0..mine.len() { mine[n].ranges = joined(mine[n].ranges) }
         let epoch = c.cluster.peers[i].session.epoch
         try {
+            ready?
             let s = c.cluster.peers[i].conn.send_share_acknowledge(c.group, c.member.id, epoch, renew, mine)?
-            sent.push((number, i, s))
+            sent.push((number, i, s, start))
         } catch { e => {
-            for n in 0..all.len() { if all[n].session == number && all[n].until > now { results[n] = .Err(e) } }
+            for n in 0..all.len() { if all[n].session == number && all[n].until > start { results[n] = .Err(e) } }
         } }
     }
-    for (number, i, s) in sent {
+    for (number, i, s, start) in sent {
         let done: Result<ShareAcknowledgeResponse, Error> = try {
             .Ok(c.cluster.peers[i].conn.receive_share_acknowledge(s)?)
         } catch { e => .Err(e) }
         // After an error, nobody knows the next epoch.
         if done is .Ok(_) { c.cluster.peers[i].session.next() } else { c.forget_session(i) }
         for n in 0..all.len() {
-            if all[n].session != number || all[n].until <= now { continue }
+            if all[n].session != number || all[n].until <= start { continue }
             results[n] = match done {
                 .Ok(a) => a.result_of(all[n].key()),
                 .Err(e) => .Err(e),
@@ -981,7 +994,7 @@ priv fn ShareConsumer.close_session(mut c: ShareConsumer, i: u64, until: u64)
     fails { Error }
 {
     c.forget_session(i)
-    c.cluster.peers[i].conn.check()
+    c.cluster.peers[i].conn.check_before_send()?
     // Do not wait for a broker that does not read requests now.
     if c.cluster.peers[i].conn.quiet_until > std.sys.Clock.now() { return }
     c.cluster.peers[i].conn.until = until

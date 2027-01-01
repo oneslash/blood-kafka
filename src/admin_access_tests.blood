@@ -303,8 +303,8 @@ test "access rules with a broker that is not usable" {
             defer one.close()
             let two = fake_broker(mut a.cluster, 2)?
             defer two.close()
-            // The login of broker 1 is over, so it gets no request.
-            a.cluster.peers[0].conn.login_until = 1
+            // The connection to broker 1 was idle for too long, so it gets no request.
+            a.cluster.peers[0].conn.idle_until = 1
             std.sys.Clock.sleep(std.time.millis(1))
             two.answer(if deletes { rules_deleted([(0, [0])]) } else { rules_added([0]) })
             assert change_error(mut a, deletes, [rule("t", .Read)]) is .None

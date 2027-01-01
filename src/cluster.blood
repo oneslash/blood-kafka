@@ -3,6 +3,7 @@ namespace kafka
 
 priv const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3
 priv const LEADER_NOT_AVAILABLE: i16 = 5
+priv const ILLEGAL_SASL_STATE: i16 = 34
 
 /// After this time, a topic can have more partitions. The Java client uses the same time.
 priv const METADATA_MAX_AGE_MS: u64 = 300_000
@@ -407,6 +408,7 @@ priv fn Cluster.open_peer(mut c: Cluster, a: Address, is_second: bool, until: u6
 {
     // The callers try all brokers.
     if std.tasks.scope_cancelled() { fail .Closed }
+    let problem: Option<Error> = .None
     if c.peer_index(a, is_second) is .Some(i) {
         c.peers[i].conn.check()
         if c.peers[i].conn.usable && c.peers[i].conn.quiet_until > std.sys.Clock.now() {
@@ -417,17 +419,25 @@ priv fn Cluster.open_peer(mut c: Cluster, a: Address, is_second: bool, until: u6
         if c.peers[i].conn.usable {
             // This leaves time for a new connection.
             c.peers[i].conn.until = share(until, 2)
-            c.peers[i].conn.renew_login() ?? ()
+            problem = try {
+                c.peers[i].conn.renew_login()?
+                .None
+            } catch { e => .Some(e) }
             c.peers[i].conn.until = until
+            let .Some(e) = problem else { return i }
+            // There was no time for the login, and a `ShareConsumer` can still need the connection.
+            if c.peers[i].conn.usable { fail e }
+            if std.tasks.scope_cancelled() { fail .Closed }
+            // The broker does not want a second login now. This says nothing about the new connection.
+            if e == .Broker(ILLEGAL_SASL_STATE) { problem = .None }
         }
-        if c.peers[i].conn.usable { return i }
         c.drop_peer(i)
     }
     // There is only one second connection.
     if is_second && c.second_peer() is .Some(i) { c.drop_peer(i) }
     let conn = Connection.connect_until(a.host, a.port, c.config, until) catch { e => {
         c.stats.failed_connections += 1
-        fail e
+        fail clearer(problem, e)
     } }
     c.stats.connections += 1
     c.peers.push_linear(Peer { address: a.clone(), conn: move conn, is_second })
@@ -492,8 +502,8 @@ fn Cluster.leaders(mut c: Cluster, ids: [i32], until: u64) -> (Vec<(i32, u64)>, 
 
 /// The index of the connection to each address, or the problem. Time is left for the requests to the others.
 ///
-/// Before a request that must not get lost, call `check` on the connection: the last steps here and the requests to the
-/// other brokers can take long. Then the request fails before it is sent.
+/// Before a request that must not get lost, call `check_before_send` on the connection: the last steps here and the
+/// requests to the other brokers can take long. Then the request fails before it is sent.
 fn Cluster.connect_all(mut c: Cluster, all: [Address], until: u64) -> Vec<Result<u64, Error>>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {

@@ -121,6 +121,7 @@ pub fn Connection.metadata(mut c: Connection, names: [str]) -> Metadata
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
+    c.renew_login()?
     c.metadata_with(names, false)?
 }
 
@@ -146,6 +147,7 @@ pub fn Connection.produce(mut c: Connection, acks: Acks, topics: [ProduceTopicRe
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
+    c.renew_login()?
     let wait_ms = c.timeout_ms
     let sent = c.send_produce("", acks, topics, wait_ms)?
     c.receive_produce("", sent)?
@@ -261,6 +263,7 @@ pub fn Connection.fetch(mut c: Connection, topics: [FetchTopicRequest], limits: 
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
+    c.renew_login()?
     let sent = c.send_fetch(topics, limits, .ReadUncommitted)?
     c.receive_fetch(sent)?
 }
@@ -728,15 +731,11 @@ fn Connection.send_request(mut c: Connection, move request: std.bytes.Bytes, wai
     if size > std.i32.MAX.to_u64() { fail .InvalidInput }
     request.put_u32_be(0, size.to_u32())
     wait_for_broker(c.quiet_until, c.deadline(0))?
-    // The broker gets nothing, so the connection is still usable.
-    if std.sys.Clock.now() >= c.deadline(wait_ms) { fail .TimedOut }
-    c.renew_login()?
     let deadline = c.deadline(wait_ms)
+    // The broker gets nothing, so the connection is still usable.
     if std.sys.Clock.now() >= deadline { fail .TimedOut }
 
-    // A new login uses some IDs.
     let id = c.next_id
-    request.put_u32_be(8, id.to_u32())
     c.next_id = if id == std.i32.MAX { 0 } else { id + 1 }
     c.usable = false
     c.idle_until = deadline_after(c.max_idle_ms.to_u64())
@@ -876,6 +875,13 @@ fn Connection.check(mut c: Connection) needs { std.sys.Poll, std.sys.Clock } {
     } catch { e => .Err(e) }
     if polled is .Err(_) { c.usable = false }
     for e in events { if e.hangup || e.error { c.usable = false } }
+}
+
+/// Same as `check`, for a request that must not get lost. This also fails if the login ends soon. Then do not send the
+/// request: the next `Cluster.peer` logs in again.
+fn Connection.check_before_send(mut c: Connection) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.check()
+    if c.needs_login() { fail .Closed }
 }
 
 /// Reads exactly `size` bytes. After `TimedOut`, the next call with the same size continues.

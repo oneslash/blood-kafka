@@ -154,9 +154,11 @@ priv fn Admin.delete_from(
             asked.push(PartitionOffset { topic: move topic, partition: p.partition, offset: p.offset ?? -1 })
         }
         a.cluster.peers[peer].conn.until = until
-        a.cluster.peers[peer].conn.check()
         // Without the full request, Kafka does nothing.
-        try { waiting.push((peer, mine.clone(), a.cluster.peers[peer].conn.send_delete_records(asked)?)) } catch { e =>
+        try {
+            a.cluster.peers[peer].conn.check_before_send()?
+            waiting.push((peer, mine.clone(), a.cluster.peers[peer].conn.send_delete_records(asked)?))
+        } catch { e =>
             for i in mine {
                 if !states[i].unknown { results[i].error = error_after(results[i].error, e) }
                 if can_help(e) { next.push(i) }

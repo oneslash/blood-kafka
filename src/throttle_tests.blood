@@ -301,12 +301,14 @@ test "the login ends in the wait" {
         defer c.close()
         let one = fake_broker(mut c, 1)?
         defer one.close()
-        ends_login(mut c, 0)
-        c.peers[0].conn.be_quiet(300)
-        one.accept_login(.Plain, 0)?
+        ends_login(mut c, 0, 150)
+        c.peers[0].conn.be_quiet(1100)
         let start = std.sys.Clock.now()
-        // It logs in when Kafka reads the connection again.
-        assert peer_error(mut c, address_of(1), false) is .None && ms_since(start) == 300
+        // Nothing is sent before Kafka reads the connection again.
+        assert peer_error(mut c, address_of(1), false) == .Some(.TimedOut) && one.requests()?.is_empty()
+        std.sim.Env.advance(std.time.millis(800))
+        one.accept_login(.Plain, 0)?
+        assert peer_error(mut c, address_of(1), false) is .None && ms_since(start) == 1100
         assert one.requests()?.len() == 2
     }
 }
@@ -870,7 +872,7 @@ test "a leader that does not read does not stop the batches of the others" {
             let start = std.sys.Clock.now()
             p.cluster.peers[0].conn.be_quiet(ms)
             // The second one works only at the start.
-            p.cluster.peers[1].conn.login_until = deadline_after(200)
+            p.cluster.peers[1].conn.idle_until = deadline_after(200)
             one.answer(produced(TOPIC_ID, [(0, 0, 100)]))
             two.answer(produced(TOPIC_ID, [(1, 0, 200)]))
             assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], first), (1, [1], .Ok(200))])

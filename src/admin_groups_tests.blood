@@ -483,7 +483,7 @@ test "an answer without a group, or with a group two times" {
 
 test "delete groups of two brokers, and one has a problem" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        // Broker 1 does not answer, does not know the request, or its login ends before the request.
+        // Broker 1 does not answer, does not know the request, or its connection is too old.
         for (problem, want) in [(0i32, Error.TimedOut), (1, .UnsupportedVersion), (2, .HostNotFound)] {
             let a = admin()
             defer a.close()
@@ -494,7 +494,7 @@ test "delete groups of two brokers, and one has a problem" {
             // Broker 2 gets the question for the coordinators.
             a.cluster.peers.swap(0, 1)
             if problem == 1 { a.cluster.peers[1].conn.apis = [] }
-            if problem == 2 { a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 10_000_000 }
+            if problem == 2 { a.cluster.peers[1].conn.idle_until = std.sys.Clock.now() + 10_000_000 }
             std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
             two.answer(coordinators([("a", 1, 0), ("b", 2, 0), ("c", 0, 30)]))
             std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
@@ -537,7 +537,7 @@ test "the last error says why a group is not deleted" {
     }
 }
 
-test "the login of a broker ends before it gets a question about groups" {
+test "a connection gets too old before a question about groups" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         for describe in [true, false] {
             let a = admin()
@@ -548,7 +548,7 @@ test "the login of a broker ends before it gets a question about groups" {
             defer two.close()
             // There is no time for a second try.
             a.cluster.config.timeout_ms = 110
-            a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 10_000_000
+            a.cluster.peers[1].conn.idle_until = std.sys.Clock.now() + 10_000_000
             std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
             one.answer(coordinators([("a", 2, 0)]))
             std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
