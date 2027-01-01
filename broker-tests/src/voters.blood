@@ -1,0 +1,84 @@
+/// Our admin client adds and removes controllers.
+namespace broker_tests
+
+priv const INCOMPLETE: i16 = 7
+priv const UNSUPPORTED: i16 = 35
+priv const DUPLICATE_VOTER: i16 = 126
+priv const VOTER_NOT_FOUND: i16 = 127
+priv const OTHER_DIRECTORY: str = "AAECAwQFBgcICQoLDA0ODw"
+
+/// The cluster of `a` has a fixed list of voters. The other one starts with the voter 1.
+priv fn test_voters(mut a: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let version = in_container("${TOOLS}/kafka-topics.sh --version 2>/dev/null")?
+    let to_two = [controller_at("v2")]
+    if std.text.starts_with(version, "3.8.") {
+        let refused = try {
+            let _ = a.add_voter(2, OTHER_DIRECTORY, to_two)?
+            false
+        } catch { e => e == .UnsupportedVersion }
+        assert refused
+        return ()
+    }
+    assert a.add_voter(2, OTHER_DIRECTORY, to_two)? is .Some(e) && e.code == UNSUPPORTED
+    assert a.remove_voter(1, OTHER_DIRECTORY)? is .Some(e) && e.code == UNSUPPORTED
+
+    let b = open_admin("localhost:19090")?
+    defer b.close()
+    let (one, two) = both_controllers(mut b)?
+    assert voters_of(b.quorum()?) == [1]
+
+    // Kafka refuses all of these, and nothing changes.
+    assert b.remove_voter(1, one)? is .Some(e) && e.code == VOTER_NOT_FOUND // the last one
+    assert b.remove_voter(2, two)? is .Some(e) && e.code == VOTER_NOT_FOUND
+    assert b.add_voter(1, one, [controller_at("v1")])? is .Some(e) && e.code == DUPLICATE_VOTER
+    let other_name = [kafka.QuorumListener { name: "OTHER", host: "v2", port: 9093 }]
+    assert b.add_voter(2, two, other_name)? is .Some(e) && e.code == INVALID_REQUEST
+    // No controller with this directory reads the metadata.
+    assert b.add_voter(2, OTHER_DIRECTORY, to_two)? is .Some(e) && e.code == INCOMPLETE
+    assert voters_of(b.quorum()?) == [1]
+
+    assert b.add_voter(2, two, to_two)? is .None
+    let q = b.quorum()?
+    assert voters_of(q) == [1, 2] && q.leader == 1
+    assert q.voters[1].directory_id == .Some(two.clone()) && q.voters[1].listeners == to_two
+    let table = in_container("${TOOLS}/kafka-metadata-quorum.sh --bootstrap-server v1:9092 describe --status")?
+    assert table.contains(two) && table.contains("CONTROLLER://v2:9093")
+    assert b.add_voter(2, two, to_two)? is .Some(e) && e.code == DUPLICATE_VOTER
+    assert b.remove_voter(2, one)? is .Some(e) && e.code == VOTER_NOT_FOUND
+    assert voters_of(b.quorum()?) == [1, 2]
+
+    // The leader goes, and 2 is the new one.
+    assert b.remove_voter(1, one)? is .None
+    let q = b.quorum()?
+    assert voters_of(q) == [2] && q.leader == 2
+}
+
+priv fn controller_at(host: str) -> kafka.QuorumListener {
+    kafka.QuorumListener { name: "CONTROLLER", host: host.clone(), port: 9093 }
+}
+
+priv fn voters_of(q: kafka.Quorum) -> Vec<i32> {
+    let all: Vec<i32> = []
+    for v in q.voters { all.push(v.node_id) }
+    all
+}
+
+/// Waits until controller 2 reads the metadata. Returns the directories of both.
+priv fn both_controllers(mut a: kafka.Admin) -> (str, str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for _ in 0..300 {
+        let q = a.quorum()?
+        let .Some(one) = q.voters[0].directory_id.clone() else { fail .Malformed }
+        for o in q.observers {
+            if o.node_id != 2 || o.end_offset != q.voters[0].end_offset { continue }
+            if o.directory_id is .Some(two) { return (one, two.clone()) }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}

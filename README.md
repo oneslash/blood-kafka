@@ -21,8 +21,8 @@ without C libraries. It has a producer, a consumer and an admin client.
 - **Admin client**: creates and deletes topics, adds partitions, reads and changes the settings of topics and brokers,
   deletes old records, and lists, describes and deletes groups. It also changes the offsets of groups, the access
   rules (ACLs), the limits for clients (quotas), and the passwords of users (SCRAM), it moves partitions to other
-  brokers, it shows the controllers, it shows and changes the features of the cluster, it removes old brokers, and it
-  finds open transactions and ends those that hang.
+  brokers, it shows, adds and removes controllers, it shows and changes the features of the cluster, it removes old
+  brokers, and it finds open transactions and ends those that hang.
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
@@ -645,6 +645,43 @@ for v in quorum.voters {
 - The `hosts` of the config can also be the controllers, for example if all brokers are down.
 - `Broker(31)` means that you may not see this. If there is no leader, the call waits for one until the end of
   `connection.timeout_ms`.
+
+### Add and remove controllers
+
+Since Kafka 3.9, the list of voters can change. For example, replace controller 3 because its computer is broken. First
+start the new controller 4 (format its disk with `kafka-storage.sh format --no-initial-controllers`). Then, with an open
+`kafka.Admin`:
+
+```blood
+let quorum = admin.quorum()?
+for old in quorum.voters {
+    if old.node_id != 3 { continue }
+    if admin.remove_voter(3, old.directory_id ?? "")? is .Some(e) {
+        std.sys.Stdio.eprintln("${e.message} (${e.code})")
+        return ()
+    }
+}
+for new in quorum.observers {
+    if new.node_id != 4 { continue }
+    let address = kafka.QuorumListener { name: "CONTROLLER", host: "controller-4", port: 9093 }
+    if admin.add_voter(4, new.directory_id ?? "", [address])? is .Some(e) {
+        std.sys.Stdio.eprintln("${e.message} (${e.code})")
+    }
+}
+```
+
+- The cluster must not have a fixed list of voters: use the setting `controller.quorum.bootstrap.servers`, and not
+  `controller.quorum.voters`. If not, you get the code 35. Write all controllers in this setting, so that each server
+  finds the leader after a change.
+- Change one voter at a time. Remove a broken controller before you add the new one, because it counts as a voter that
+  does not work.
+- `add_voter` returns 7 if the new controller is down, or if it does not have all metadata yet. Wait a moment, and make
+  the call again.
+- Other codes are 126 (there is a voter with this `node_id`), 127 (there is no such voter, or it is the last one), and
+  31 (you may not do this).
+- If the call fails with an error like `TimedOut` or `Closed`, or its result has the code 6, 7, 41 or -1, Kafka can have
+  made the change. Look at `quorum`, or make the same call again. Then 126 from `add_voter` and 127 from `remove_voter`
+  mean that it worked before.
 
 ### Remove a broker
 

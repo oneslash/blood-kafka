@@ -6,6 +6,10 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 ## [Unreleased]
 
+### Added
+
+- **Add and remove controllers:** `Admin.add_voter` makes a controller a voter of the cluster, and `Admin.remove_voter` removes one, for example because its computer is broken. This needs Kafka 3.9 or newer. See "Add and remove controllers" in the README.
+
 ## [0.5.0] - 2027-01-01
 
 Needs Blood 0.0.28.

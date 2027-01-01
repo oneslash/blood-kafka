@@ -1,0 +1,156 @@
+/// Uses the simulated brokers of `consumer_tests`.
+namespace kafka
+
+priv const DIRECTORY: str = "AAECAwQFBgcICQoLDA0O_w"
+priv const DIRECTORY_BYTES: [u8; 16] = b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\xff"
+
+priv fn voter_listener(name: str, host: str, port: u16) -> QuorumListener {
+    QuorumListener { name: name.clone(), host: host.clone(), port }
+}
+
+priv fn add_voter_result(
+    mut a: Admin, node_id: i32, directory: str, listeners: [QuorumListener],
+) -> Result<Option<AdminError>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.add_voter(node_id, directory, listeners)?) } catch { e => .Err(e) }
+}
+
+priv fn remove_voter_result(mut a: Admin, node_id: i32, directory: str) -> Result<Option<AdminError>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.remove_voter(node_id, directory)?) } catch { e => .Err(e) }
+}
+
+/// No throttle time, this error, and a text.
+priv fn voter_answer(code: i16) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00")
+    write_i16(mut w, code)
+    write_bytes(mut w, "why")
+    write_no_tags(mut w)
+    w.into_vec()
+}
+
+priv const VOTER_CHANGED: [u8; 9] = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+
+test "add a voter" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let listeners = [voter_listener("C", "h", 258), voter_listener("D", "i", 65535)]
+        for (newest, version) in [(0i16, 0i16), (1, 1), (2, 1)] {
+            for api in mut a.cluster.peers[0].conn.apis {
+                if api.api_key == ADD_RAFT_VOTER { api.max_version = newest }
+            }
+            one.answer(VOTER_CHANGED)
+            assert add_voter_result(mut a, 259, DIRECTORY, listeners) == .Ok(.None)
+            let sent = one.requests_with_version()?
+            assert sent.len() == 1 && sent[0].0 == ADD_RAFT_VOTER && sent[0].1 == version
+            let body = sent[0].2.clone()
+            assert body[0] == 0
+            let limit = std.bytes.load_u32_be(body, 1)
+            assert limit > 0 && limit <= 1000
+            assert body[5..9] == b"\x00\x00\x01\x03" && body[9..25] == DIRECTORY_BYTES
+            let rest = b"\x03\x02C\x02h\x01\x02\x00\x02D\x02i\xff\xff\x00"
+            let end = 25 + rest.len()
+            assert body[25..end] == rest
+            if version == 0 { assert body[end..] == b"\x00" } else { assert body[end..] == b"\x01\x00" }
+        }
+    }
+}
+
+test "remove a voter" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(VOTER_CHANGED)
+        assert remove_voter_result(mut a, 259, DIRECTORY) == .Ok(.None)
+        let want = std.bytes.Bytes.new()
+        want.push_bytes(b"\x00\x00\x00\x01\x03")
+        want.push_bytes(DIRECTORY_BYTES)
+        want.push_byte(0)
+        assert one.requests_with_version()? == [(REMOVE_RAFT_VOTER, 0, want.into_vec())]
+    }
+}
+
+test "a change of the voters is sent one time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        let listeners = [voter_listener("C", "h", 1)]
+        // All errors of Kafka are final, because it can have made the change.
+        for code in [126i16, 127, 35, 42, 31, 6, 7, 41, -1] {
+            one.answer(voter_answer(code))
+            one.answer(voter_answer(code))
+            let want: Result<Option<AdminError>, Error> = .Ok(.Some(AdminError { code, message: "why" }))
+            assert add_voter_result(mut a, 1, DIRECTORY, listeners) == want
+            assert remove_voter_result(mut a, 1, DIRECTORY) == want
+            assert one.requests()?.len() == 2
+        }
+        // The answer is lost. There is time for a second try, but Kafka can have made the change.
+        a.cluster.peers[0].conn.timeout_ms = 200
+        assert add_voter_result(mut a, 1, DIRECTORY, listeners) == .Err(.TimedOut)
+        assert one.requests()?.len() == 1 && two.requests()?.is_empty()
+    }
+}
+
+test "a lost answer for a removed voter" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        a.cluster.peers[0].conn.timeout_ms = 200
+        assert remove_voter_result(mut a, 1, DIRECTORY) == .Err(.TimedOut)
+        assert one.requests()?.len() == 1 && two.requests()?.is_empty()
+    }
+}
+
+test "wrong input for a voter" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let good = [voter_listener("C", "h", 1)]
+        // The last ones: 15 bytes, 17 bytes, another alphabet, and the ID that means "no ID".
+        for directory in [
+            "", "x", "AAECAwQFBgcICQoLDA0O", "AAECAwQFBgcICQoLDA0O_wA", "AAECAwQFBgcICQoLDA0O/w",
+            "AAAAAAAAAAAAAAAAAAAAAA",
+        ] {
+            assert add_voter_result(mut a, 1, directory, good) == .Err(.InvalidInput)
+            assert remove_voter_result(mut a, 1, directory) == .Err(.InvalidInput)
+        }
+        assert add_voter_result(mut a, -1, DIRECTORY, good) == .Err(.InvalidInput)
+        assert remove_voter_result(mut a, -1, DIRECTORY) == .Err(.InvalidInput)
+        assert add_voter_result(mut a, 1, DIRECTORY, []) == .Err(.InvalidInput)
+        for bad in [voter_listener("", "h", 1), voter_listener("C", "", 1), voter_listener("C", "h", 0)] {
+            assert add_voter_result(mut a, 1, DIRECTORY, [good[0].clone(), bad.clone()]) == .Err(.InvalidInput)
+        }
+        assert one.requests()?.is_empty()
+        // Node 0 is a normal one.
+        one.answer(VOTER_CHANGED)
+        one.answer(VOTER_CHANGED)
+        assert add_voter_result(mut a, 0, DIRECTORY, good) == .Ok(.None)
+        assert remove_voter_result(mut a, 0, DIRECTORY) == .Ok(.None)
+        // Kafka 3.8 does not have these requests.
+        let _ = one.requests()?
+        for api in mut a.cluster.peers[0].conn.apis {
+            if api.api_key == ADD_RAFT_VOTER || api.api_key == REMOVE_RAFT_VOTER { api.api_key = 9999 }
+        }
+        assert add_voter_result(mut a, 1, DIRECTORY, good) == .Err(.UnsupportedVersion)
+        assert remove_voter_result(mut a, 1, DIRECTORY) == .Err(.UnsupportedVersion)
+        assert one.requests()?.is_empty()
+    }
+}

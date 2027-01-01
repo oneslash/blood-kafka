@@ -1,0 +1,86 @@
+/// Adds controllers to the voters of the cluster, and removes them. AddRaftVoter v0 and v1, and RemoveRaftVoter v0.
+namespace kafka
+
+priv const ADD_RAFT_VOTER: i16 = 80
+priv const REMOVE_RAFT_VOTER: i16 = 81
+
+/// Makes a controller a voter, so the cluster can work without one more of the others. The controller must run
+/// already, and have all metadata: then it is one of the `observers` of `quorum`, which also has its `directory_id`.
+///
+/// `listeners` are the addresses where the other controllers reach it, with the same names as for the other voters in
+/// `quorum`. Kafka does not take them from the new controller.
+///
+/// This needs Kafka 3.9 or newer, and a cluster without a fixed list of voters (`controller.quorum.voters`). Add and
+/// remove only one voter at a time.
+///
+/// Returns `.None` if the controller is a voter now. If not, it returns the error of Kafka, for example:
+/// - 126 if there is a voter with this `node_id`, also if it has another `directory_id`. Then first remove that one.
+/// - 35 if the cluster has a fixed list of voters, or if its feature `kraft.version` is 0.
+/// - 42 if an address is missing or wrong, and 31 if you may not do this.
+/// - 7 if Kafka cannot do it now, for example because the controller is down or does not have all metadata, or because
+///   another change is not ready.
+///
+/// After the codes 6, 7, 41 and -1, Kafka can have made the change, or still make it. If this fails with an error, for
+/// example `TimedOut` or `Closed`, this is also possible, because this function sends the request only one time. Look
+/// at `quorum`, or make the same call again: after a change that worked, you get 126.
+///
+/// An empty or wrong `directory_id`, and no `listeners`, are `InvalidInput`.
+pub fn Admin.add_voter(
+    mut a: Admin, node_id: i32, directory_id: str, listeners: [QuorumListener],
+) -> Option<AdminError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let id = voter_directory(node_id, directory_id)?
+    if listeners.is_empty() { fail .InvalidInput }
+    for l in listeners { if l.name.is_empty() || l.host.is_empty() || l.port == 0 { fail .InvalidInput } }
+    let i = a.peer_for_change()?
+    let version = common_version(a.cluster.peers[i].conn.apis, ADD_RAFT_VOTER, 0, 1)?
+    let w = std.bytes.Bytes.new()
+    w.push_byte(0) // no cluster ID
+    w.push_u32_be(a.cluster.peers[i].conn.work_ms()?)
+    write_i32(mut w, node_id)
+    w.push_bytes(id)
+    write_len(mut w, listeners.len())
+    for l in listeners {
+        write_bytes(mut w, l.name)
+        write_bytes(mut w, l.host)
+        w.push_u16_be(l.port)
+        write_no_tags(mut w)
+    }
+    if version >= 1 { w.push_byte(1) } // Kafka answers after more than half of the voters have the change.
+    write_no_tags(mut w)
+    decode_one_error(a.cluster.peers[i].conn.ask(ADD_RAFT_VOTER, version, version, w.view_of())?)?
+}
+
+/// Removes a controller from the voters, for example before you turn it off, or because it lost its disk. The
+/// `directory_id` is in the `voters` of `quorum`. If the controller still runs, it only reads the metadata from now on.
+///
+/// Remove a controller that is broken before you add a new one: as long as it is a voter, it counts for "more than
+/// half". If the controller is the leader, the others elect a new one.
+///
+/// Since Kafka 4.2, a controller with the setting `controller.quorum.auto.join.enable` adds itself again. So first stop
+/// it.
+///
+/// This needs the same as `add_voter`, and the result is the same too, but with 127 if there is no voter with this
+/// `node_id` and `directory_id`, or if it is the last voter. If you make the call again after a change that worked, you
+/// get 127.
+pub fn Admin.remove_voter(mut a: Admin, node_id: i32, directory_id: str) -> Option<AdminError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let id = voter_directory(node_id, directory_id)?
+    let w = std.bytes.Bytes.new()
+    w.push_byte(0) // no cluster ID
+    write_i32(mut w, node_id)
+    w.push_bytes(id)
+    write_no_tags(mut w)
+    decode_one_error(a.ask_once(REMOVE_RAFT_VOTER, 0, 0, w.view_of())?)?
+}
+
+/// The 16 bytes of the ID. Without it, Kafka could change the wrong controller.
+priv fn voter_directory(node_id: i32, directory_id: str) -> Vec<u8> fails { Error } {
+    let id = std.enc.base64_decode_vec(directory_id, .UrlNoPad) catch { _ => fail Error.InvalidInput }
+    if node_id < 0 || id.len() != 16 || id.view_of() == NO_TOPIC_ID { fail .InvalidInput }
+    id
+}

@@ -69,6 +69,12 @@ trap clean_up EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# The other cluster of compose.yml. Kafka 3.8 cannot change its voters.
+case "${1:-all} ${KAFKA_VERSION:-}" in
+    "all 3.8."*) ;;
+    "all "*) export COMPOSE_PROFILES=voters ;;
+esac
+
 docker compose up --detach --wait
 case "${1:-all}" in
     all) run broker_tests.main ;;

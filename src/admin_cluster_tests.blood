@@ -119,7 +119,7 @@ priv fn quorum_in(version: i16, frame: [u8]) -> Result<Quorum, Error> {
 }
 
 priv fn unregister_in(frame: [u8]) -> Result<Option<AdminError>, Error> {
-    try { .Ok(decode_unregister_broker(frame)?) } catch { e => .Err(e) }
+    try { .Ok(decode_one_error(frame)?) } catch { e => .Err(e) }
 }
 
 priv fn quorum_result(mut a: Admin) -> Result<Quorum, Error>

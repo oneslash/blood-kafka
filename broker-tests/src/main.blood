@@ -82,6 +82,8 @@ pub fn broker_tests.main()
         passed("our admin client shows the controllers of the cluster")
         test_features(mut a)?
         passed("our admin client shows and changes the features of the cluster")
+        test_voters(mut a)?
+        passed("our admin client adds and removes controllers")
         test_log_levels(mut a)?
         passed("our admin client reads and changes the log levels of a broker")
         test_disks(mut a)?

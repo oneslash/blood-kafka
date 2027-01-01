@@ -1,4 +1,5 @@
-# Two Kafka brokers without volumes, so each run starts empty. Broker 1 is also the controller.
+# Two Kafka brokers without volumes, so each run starts empty. Broker 1 is also the controller. v1 and v2 are another
+# small cluster.
 name: blood-kafka-broker-tests
 
 services:
@@ -93,3 +94,47 @@ services:
       KAFKA_LISTENERS: INTERNAL://:9092,HOST://:19093,SECURE://:19095,IPV6://:19097
       KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka2:9092,HOST://localhost:19093,SECURE://localhost:19095,IPV6://[::1]:19097
       KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets/kafka2.pem
+
+  # A cluster where the list of voters can change, which needs Kafka 3.9. v1 is a broker and the first voter. v2 is a
+  # controller that is not a voter.
+  v1: &voter
+    image: apache/kafka:${KAFKA_VERSION:-4.4.0}
+    profiles: [voters]
+    ports:
+      - "127.0.0.1:19090:19090"
+    environment: &voter-environment
+      KAFKA_HEAP_OPTS: -Xms128m -Xmx256m
+      FORMAT: --standalone
+      SETTINGS: |
+        node.id=1
+        process.roles=broker,controller
+        controller.quorum.bootstrap.servers=v1:9093,v2:9093
+        controller.listener.names=CONTROLLER
+        listeners=INTERNAL://:9092,HOST://:19090,CONTROLLER://:9093
+        advertised.listeners=INTERNAL://v1:9092,HOST://localhost:19090,CONTROLLER://v1:9093
+        inter.broker.listener.name=INTERNAL
+        listener.security.protocol.map=INTERNAL:PLAINTEXT,HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+        log.dirs=/tmp/data
+    entrypoint: [sh, -c]
+    command:
+      - |
+        echo "$$SETTINGS" > /tmp/server.properties
+        cd /opt/kafka/bin
+        ./kafka-storage.sh format $$FORMAT --cluster-id 5L6g3nShT-eMCtK--X86sw --config /tmp/server.properties
+        exec ./kafka-server-start.sh /tmp/server.properties
+
+  v2:
+    <<: *voter
+    ports: []
+    environment:
+      <<: *voter-environment
+      FORMAT: --no-initial-controllers
+      SETTINGS: |
+        node.id=2
+        process.roles=controller
+        controller.quorum.bootstrap.servers=v1:9093,v2:9093
+        controller.listener.names=CONTROLLER
+        listeners=CONTROLLER://:9093
+        advertised.listeners=CONTROLLER://v2:9093
+        listener.security.protocol.map=CONTROLLER:PLAINTEXT
+        log.dirs=/tmp/data
