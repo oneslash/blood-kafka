@@ -199,6 +199,8 @@ pub linear struct Consumer {
     priv first_partitions: Vec<GroupPartition>,
     /// When `poll` fails because of a temporary problem with the group. `NO_LIMIT` if there is none.
     priv group_fails_at: u64,
+    /// `group_fails_at` is later, because of a wait for other members that ended with an error.
+    priv has_slow_error: bool = false,
     /// After a problem with the group, `poll` does not try again before this time.
     priv group_try_at: u64,
     /// `commit` or `keep_alive` found that Kafka removed this consumer. They fail with this until the next `poll`.
@@ -312,7 +314,7 @@ fn Consumer.close_until(move c: Consumer, until: u64)
     }
     let Consumer {
         save_all_at: _, max_records_bytes: _, isolation: _, share: _, member: _, first_partitions: _, group_fails_at: _,
-        only_classic: _, joining: _, sizes: _, sizes_valid_until: _,
+        has_slow_error: _, only_classic: _, joining: _, sizes: _, sizes_valid_until: _,
         group_try_at: _, removed: _, lost_progress: _,
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
         retry: _, valid_until: _, stats: _,
@@ -378,9 +380,11 @@ pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
 }
 
 /// When to send the next request to the group.
-priv fn Consumer.group_at(c: Consumer) -> u64 {
+fn Consumer.group_at(c: Consumer) -> u64 {
     if c.joining is .Some(j) { return j.sent.deadline }
-    if c.group_fails_at == NO_LIMIT { c.member.heartbeat_at } else { c.group_try_at }
+    if c.group_fails_at != NO_LIMIT { return c.group_try_at }
+    if c.member.misses_ids() { return std.num.min(c.member.heartbeat_at, c.member.find_ids_at) }
+    c.member.heartbeat_at
 }
 
 priv fn Consumer.timeout_ns(c: Consumer) -> u64 { c.cluster.config.timeout_ms.to_u64() * 1_000_000 }
@@ -1384,7 +1388,10 @@ priv fn Consumer.update_group(mut c: Consumer, until: u64) -> Option<Error>
     } }
     let .Some(e) = problem else {
         // The next answer can still be the same problem.
-        if c.joining is .None { c.group_fails_at = NO_LIMIT }
+        if c.joining is .None {
+            c.group_fails_at = NO_LIMIT
+            c.has_slow_error = false
+        }
         return .None
     }
     c.group_try_at = deadline_after(TRY_AGAIN_MS)
@@ -1556,6 +1563,7 @@ priv fn Consumer.drop_old_topics(mut c: Consumer, m: Metadata) {
     c.member.owned.retain { p => !old.contains(p.topic_id) }
     c.member.assigned.retain { p => !old.contains(p.topic_id) }
     c.member.heartbeat_at = 0
+    c.member.find_ids_at = 0
     c.drop_positions()
 }
 

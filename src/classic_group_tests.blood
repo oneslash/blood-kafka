@@ -182,6 +182,11 @@ test "the answer to SyncGroup" {
     assert sync_result(sync_answer(0, [])) == .Ok([])
     assert sync_result(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00") == .Ok([])
     assert sync_result(sync_answer(REBALANCE_IN_PROGRESS, [])) == .Err(.Broker(REBALANCE_IN_PROGRESS))
+    // A long name is not copied for each partition.
+    let many: Vec<i32> = []
+    for p in 0..100_000i32 { many.push(p) }
+    let long = [MemberTopic { topic: std.text.repeat("t", MAX_STRING), partitions: move many }]
+    assert sync_result(sync_answer_with(0, long)) == .Ok(long.to_vec())
     for wrong in [parts_of([-1]), parts_of([1, 0, 1]), [both[0].clone(), both[0].clone()].to_vec()] {
         assert sync_result(sync_answer_with(0, wrong)) == .Err(.Malformed)
     }
@@ -522,11 +527,12 @@ test "a member waits for the leader, and an old problem is not forgotten before 
         one.answer(follows(3))
         assert poll_summary(mut c) == .Ok([])
         assert c.joining is .Some(j) && j.generation == 3 && j.sent.deadline == 305_000_000_000
-        assert c.sizes.is_empty() && c.group_fails_at == 900_000_000_000
+        assert c.sizes.is_empty() && c.group_fails_at == 900_000_000_000 && !c.has_slow_error
+        c.has_slow_error = true
         answer_sync(mut one, [0])
         one.answer(fetched([(0, 0, [])]))
         assert poll_summary(mut c) == .Ok([])
-        assert positions_of(c) == [(0, 5)] && c.group_fails_at == NO_LIMIT
+        assert positions_of(c) == [(0, 5)] && c.group_fails_at == NO_LIMIT && !c.has_slow_error
         one.answer(classic_code(0, LEAVE_GROUP))
     }
 }
@@ -770,6 +776,8 @@ test "a topic is created again, and the member finds its new ID" {
         defer one.close()
         let new: [u8; 16] = b"fedcba9876543210"
         c.valid_until = 0
+        // It looked for the partitions a moment ago.
+        c.member.find_ids_at = deadline_after(1_000)
         one.answer(fetched([(0, 0, [])]))
         one.answer(metadata_with(new, [1, 1]))
         // Without a wait.
@@ -783,7 +791,7 @@ test "a topic is created again, and the member finds its new ID" {
         one.answer(none)
         assert poll_summary(mut c) == .Ok([])
         assert c.member.owned == [GroupPartition { topic_id: new, partition: 0 }] && c.positions[0].offset == 0
-        assert !c.member.misses_ids()
+        assert !c.member.misses_ids() && std.sys.Clock.now() < 1_000_000_000
         c.member.id = ""
     }
 }
@@ -1079,5 +1087,121 @@ test "the leader does not look at the topics if the group changes" {
         assert poll_summary(mut c) == .Ok([])
         assert keys_of(one)? == [CLASSIC_HEARTBEAT, JOIN_GROUP] && c.stats.problems == 0
         c.member.id = ""
+    }
+}
+
+test "the coordinator closes the connection after a long wait, and poll tries again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(join_refused(NOT_COORDINATOR))
+        one.answer(coordinator_is(1))
+        for _ in 0..10 { assert poll_summary(mut c) == .Ok([]) }
+        assert c.joining is .Some(_) && std.sys.Clock.now() == 5_000_000_000
+        std.sys.Net.shutdown_write(one.fd)?
+        let two = fake_broker(mut c.cluster, 1)?
+        defer two.close()
+        two.answer(coordinator_is(1))
+        assert poll_summary(mut c) == .Ok([])
+        assert keys_of(two)? == [FIND_COORDINATOR, JOIN_GROUP] && c.has_slow_error
+        // The second time, it is a problem.
+        std.sys.Clock.sleep(std.time.millis(2_000))
+        two.answer(join_refused(NOT_COORDINATOR))
+        assert poll_summary(mut c) == .Err(.Broker(NOT_COORDINATOR))
+        c.member.id = ""
+    }
+}
+
+test "poll reports a coordinator that is slow and always has a problem" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        c.limits.max_wait_ms = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let tries: u64 = 0
+        loop {
+            assert poll_summary(mut c) == .Ok([]) && c.joining is .Some(_)
+            std.sys.Clock.sleep(std.time.millis(500))
+            one.answer(join_refused(NOT_COORDINATOR))
+            tries += 1
+            if poll_summary(mut c) is .Err(e) {
+                assert e == .Broker(NOT_COORDINATOR)
+                break
+            }
+            one.answer(coordinator_is(1))
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        // The second wait is not a part of `timeout_ms`, but the others are.
+        assert tries == 4 && std.sys.Clock.now() == 2_300_000_000
+        c.member.id = ""
+    }
+}
+
+test "poll looks again for a partition that no broker knows yet" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(2, [])
+        defer c.close()
+        c.limits.max_wait_ms = 2_500
+        c.member.named = parts_of([0])
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        for _ in 0..3 { one.answer(metadata_with(TOPIC_ID, [])) }
+        assert poll_summary(mut c) == .Ok([])
+        // At the start, after 1 second and after 2 seconds.
+        assert keys_of(one)? == [METADATA, METADATA, METADATA]
+        c.member.id = ""
+    }
+}
+
+test "only the first wait with an error is forgiven" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(2, [])
+        defer c.close()
+        let joining = Joining { sent: Sent { id: 1, api_key: SYNC_GROUP, deadline: 0 }, sent_at: 100, generation: 3 }
+        std.sys.Clock.sleep(std.time.millis(1))
+        c.forgive_wait(joining, false)
+        assert c.group_fails_at == NO_LIMIT && !c.has_slow_error
+        c.group_fails_at = 200
+        for (is_done, fails_at) in [(true, 1_000_100u64), (false, 2_000_000), (false, 2_000_000), (true, 2_999_900u64)] {
+            c.forgive_wait(joining, is_done)
+            assert c.group_fails_at == fails_at
+        }
+        // Between two heartbeats, it looks for a partition that it did not find. But the heartbeat can be earlier.
+        c.group_fails_at = NO_LIMIT
+        c.member.named = parts_of([0])
+        c.member.heartbeat_at = 7
+        for (find_ids_at, at) in [(5u64, 5u64), (9, 7)] {
+            c.member.find_ids_at = find_ids_at
+            assert c.group_at() == at
+        }
+        c.member.id = ""
+    }
+}
+
+test "the leader is slow, and then the coordinator has a problem" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for has_answer in [true, false] {
+            let c = classic(JOIN, [])
+            defer c.close()
+            c.limits.max_wait_ms = 0
+            c.group_fails_at = deadline_after(1_000)
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(follows(3))
+            assert poll_summary(mut c) == .Ok([]) && c.joining is .Some(j) && j.generation == 3
+            if has_answer {
+                std.sys.Clock.sleep(std.time.millis(5_000))
+                one.answer(sync_answer(NOT_COORDINATOR, []))
+                assert poll_summary(mut c) == .Ok([])
+            } else {
+                // No answer at all is a problem with Kafka.
+                std.sys.Clock.sleep(std.time.millis(305_000))
+                assert poll_summary(mut c) == .Err(.TimedOut)
+            }
+            c.member.id = ""
+        }
     }
 }

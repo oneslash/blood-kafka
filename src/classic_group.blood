@@ -115,7 +115,6 @@ priv fn decode_join_group(frame: [u8]) -> Joined fails { Error } {
     if !r.is_empty() { fail .Malformed }
     if error_code == 0 {
         if generation <= JOIN || id.is_empty() || protocol != .Some(RANGE) { fail .Malformed }
-        // The leader gets all members, also itself. The others get nobody.
         // Only the leader gets the members, and it is one of them.
         let has_me = members.find_index({ m => m.id == id }) is .Some(_)
         if has_me != (leader == id) || (leader != id && !members.is_empty()) { fail .Malformed }
@@ -177,11 +176,20 @@ priv fn decode_sync_group(frame: [u8]) -> Vec<MemberTopic> fails { Error } {
     if error_code != 0 { fail .Broker(error_code) }
     let topics = classic_assignment(frame[span.from..span.to])?
     // The leader is another program, and Kafka does not check what it sends.
-    let seen = Set.new<(str, i32)>()
+    let names: Vec<str> = []
     for t in topics {
-        for p in t.partitions { if p < 0 || !seen.insert((t.topic.clone(), p)) { fail .Malformed } }
+        if t.partitions.find_index({ p => p < 0 }) is .Some(_) || has_twice(t.partitions.clone()) { fail .Malformed }
+        names.push(t.topic.clone())
     }
+    if has_twice(move names) { fail .Malformed }
     topics
+}
+
+/// Returns if two of these are the same.
+priv fn has_twice<T: Ord + Eq>(move all: Vec<T>) -> bool {
+    all.sort()
+    for i in 1..all.len() { if all[i] == all[i - 1] { return true } }
+    false
 }
 
 /// Request body of Heartbeat, v4.
@@ -304,12 +312,29 @@ fn Consumer.join(mut c: Consumer, until: u64) -> bool
     c.stop_joining()
     let frame = match move answer {
         .Ok(f) => f ?? [],
-        .Err(e) => fail e,
+        .Err(e) => {
+            // No answer for a very long time is a problem with Kafka.
+            if e != .TimedOut { c.forgive_wait(joining, false) }
+            fail e
+        }
     }
-    // A wait for other members is not a part of a problem with Kafka.
-    if c.group_fails_at != NO_LIMIT { c.group_fails_at += std.sys.Clock.now() - joining.sent_at }
-    if joining.generation == JOIN { c.use_join(frame, until)? } else { c.use_sync(frame, joining)? }
+    if joining.generation == JOIN {
+        c.use_join(frame, joining, until)?
+    } else {
+        c.use_sync(frame, joining) catch { e => {
+            c.forgive_wait(joining, false)
+            fail e
+        } }
+    }
     false
+}
+
+/// The wait for other members is not a part of a problem with Kafka, so `poll` can report the problem later. If the
+/// wait ended with an error, this is so only one time, because Kafka can also be slow.
+fn Consumer.forgive_wait(mut c: Consumer, joining: Joining, is_done: bool) needs { std.sys.Clock } {
+    if c.group_fails_at == NO_LIMIT || (!is_done && c.has_slow_error) { return }
+    if !is_done { c.has_slow_error = true }
+    c.group_fails_at += std.sys.Clock.now() - joining.sent_at
 }
 
 /// The connection is free for other requests again. Without an answer, this closes it.
@@ -342,7 +367,7 @@ priv fn Consumer.send_and_wait(
     c.joining = .Some(Joining { sent, sent_at: std.sys.Clock.now(), generation })
 }
 
-priv fn Consumer.use_join(mut c: Consumer, frame: [u8], until: u64)
+priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
@@ -353,6 +378,7 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], until: u64)
         c.member.id = joined.id.clone()
         return
     }
+    c.forgive_wait(joining, joined.error_code == 0)
     if joined.error_code != 0 { fail .Broker(joined.error_code) }
     c.member.id = joined.id.clone()
     c.sizes = []
