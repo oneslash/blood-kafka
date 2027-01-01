@@ -83,7 +83,12 @@ priv fn take_all(mut c: kafka.Consumer, mut copies: Vec<u64>) -> u64
 {
     let start = std.sys.Clock.now()
     while copies.contains(0) {
-        assert std.sys.Clock.now() - start < 90 * SECOND
+        if std.sys.Clock.now() - start >= 90 * SECOND {
+            let missing: Vec<u64> = []
+            for n in 0..copies.len() { if copies[n] == 0 { missing.push(n) } }
+            // This shows them.
+            assert missing == []
+        }
         let _ = take(mut c, mut copies)?
         c.commit()?
     }
@@ -214,8 +219,10 @@ priv fn start_java(group: str, protocol: str, server: str = SERVER)
     let _ = docker(["compose", "exec", "-d", "kafka", "sh", "-c", "echo $$$$ > /tmp/java.pid; exec ${consumer} > /tmp/java.out 2>/tmp/java.err"])?
 }
 
+/// Returns after the end of its process. Until then, it can still get records and save its position.
 priv fn stop_java() needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    let _ = in_container("kill $$(cat /tmp/java.pid)")?
+    let wait = "for i in $$(seq 300); do kill -0 $$pid 2>/dev/null || exit 0; sleep 0.1; done; exit 1"
+    let _ = in_container("pid=$$(cat /tmp/java.pid); kill $$pid; ${wait}")?
 }
 
 /// Waits until the Java consumer is the only member of the group.

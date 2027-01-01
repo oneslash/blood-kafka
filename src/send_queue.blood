@@ -1,11 +1,6 @@
 /// Sends the records of many tasks together, in the background.
 namespace kafka
 
-/// Kafka refuses a batch of more than about 1 MB.
-priv const MAX_BATCH_BYTES: u64 = 900_000
-/// With so many bytes for one broker, its next batches wait for the next request. Kafka closes the
-/// connection after a request of more than 100 MB.
-priv const MAX_REQUEST_BYTES: u64 = 16_000_000
 /// About the memory for a record without its key, value and headers. It needs less space in a batch.
 priv const RECORD_BYTES: u64 = 64
 
@@ -663,20 +658,18 @@ priv fn Sending.start_batch(
 
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
     let b = p.new_batch(i, to)
+    // It does not go before the batches that need a new try.
+    for other in s.batches { b.turn = std.num.max(b.turn, other.turn + 1) }
     let builder = BatchBuilder.new()
     let records: Vec<Waiting> = []
-    let bytes: u64 = 0
     while s.topics[t].lanes[l].waiting.front() is .Some(next) {
-        let more = size_of(next.record)
-        // One large record can be a batch.
-        if bytes > 0 && bytes + more > MAX_BATCH_BYTES { break }
+        if !builder.has_space_for(next.record, p.max_batch_bytes) { break }
         let .Some(w) = s.topics[t].lanes[l].waiting.pop_front() else { break }
         let time = w.record.timestamp ?? now_ms
         builder.push_encoded(time, borrowed(w.record.key), borrowed(w.record.value), w.record.headers) catch { e => {
             s.drop(q, move w, e, failed)
             continue
         } }
-        bytes += more
         b.records.push(w.number)
         records.push(move w)
     }

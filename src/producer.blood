@@ -8,6 +8,9 @@ priv const NOT_ENOUGH_REPLICAS_AFTER_APPEND: i16 = 20
 priv const DUPLICATE_SEQUENCE_NUMBER: i16 = 46
 priv const KAFKA_STORAGE_ERROR: i16 = 56
 priv const UNKNOWN_TOPIC_ID: i16 = 100
+/// The batches in one request have at most so many bytes, and the others wait for the next one. A larger batch goes
+/// alone. Kafka closes the connection after a request of more than 100 MB.
+priv const MAX_REQUEST_BYTES: u64 = 16_000_000
 
 pub struct ProducerConfig {
     /// Some brokers of the cluster, for example "localhost:9092" or "[::1]:9092". The producer finds
@@ -18,6 +21,12 @@ pub struct ProducerConfig {
     /// does not have the records.
     pub acks: Acks = .All,
     pub compression: Compression = .None,
+    /// The records of one partition go in more than one batch if they have more bytes than this, before compression. A
+    /// larger record goes alone in a batch.
+    ///
+    /// Kafka refuses a batch with more bytes than `max.message.bytes` of its topic, by default about 1 MB after
+    /// compression (error code 10). Use a smaller number for topics with a smaller limit.
+    pub max_batch_bytes: u32 = 1_000_000,
     /// With a name here, all records are in transactions, and you must call `commit` or `abort`: consumers
     /// with `ReadCommitted` get all records of a transaction, or none of them. This needs `acks: .All`.
     ///
@@ -62,7 +71,7 @@ priv fn borrowed(bytes: Option<Vec<u8>>) -> Option<[u8]> from { bytes } {
     match bytes { .Some(b) => .Some(b), .None => .None }
 }
 
-/// What happened to the records of one partition.
+/// What happened to some records of one partition.
 @derive(Eq, Show)
 pub struct SendResult {
     pub topic: str,
@@ -71,6 +80,9 @@ pub struct SendResult {
     /// in Kafka.
     pub records: Vec<u64>,
     /// The offset of the first record. The others follow it without gaps.
+    ///
+    /// After an error, the producer does not send more records of this partition. This result has them too, and then
+    /// Kafka has at most the first ones of `records`.
     ///
     /// After these errors, Kafka can have the records: each error that is not `Broker`, and `Broker` with the codes -1,
     /// 7, 20, 46 and 56. In rare cases, this is also true for 3 and 6, if the leader moves while it waits for the other
@@ -86,6 +98,12 @@ priv struct ProducerTopic {
     valid_until: u64,
     /// For the next batch of each partition that we used.
     sequences: Vec<(i32, Sequence)>,
+}
+
+/// The records of one batch that has no sequence yet.
+struct Part {
+    records: Vec<u64>,
+    data: Vec<u8>,
 }
 
 /// The records for one partition, as one record batch.
@@ -106,14 +124,27 @@ struct Batch {
     tried: bool = false,
     /// The last try did not send it, because the leader did not read requests then.
     leader_is_quiet: bool = false,
-    /// After a problem, the new metadata can still have the old leader. This is when to ask again if that one is quiet.
-    ask_at: u64 = NO_LIMIT,
+    /// After a problem, the new metadata can still have the old leader. This is when to ask again if there was no
+    /// new try since then. `NO_LIMIT` means that the leader is new, so there is nothing to ask before the next try.
+    ask_at: u64 = 0,
+    /// It is in the last request to its leader. A request does not always have space for all batches.
+    has_space: bool = false,
+    /// The last request that had space for a batch of this partition. The partitions take turns.
+    turn: u64 = 0,
+    /// After a problem, the batches of the other partitions go first until this time.
+    retry_at: u64 = 0,
+    /// It is not in this round, because of `retry_at`.
+    waits: bool = false,
+    /// The next batches of this partition. Each one waits until Kafka has the batch before it, so the records keep
+    /// their order.
+    rest: std.VecDeque<Part> = std.VecDeque.new(),
 }
 
 /// An open producer. Close it with `close`.
 pub linear struct Producer {
     priv acks: Acks,
     priv compression: Compression,
+    priv max_batch_bytes: u64 = 1_000_000,
     priv cluster: Cluster,
     priv topics: Vec<ProducerTopic>,
     /// For the first batch of a partition. `.None` if we need a producer ID, and always with `.Leader`.
@@ -129,11 +160,16 @@ pub fn Producer.open(move config: ProducerConfig) -> Producer
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let ProducerConfig { hosts, acks, compression, transactional_id, transaction_timeout_ms, connection } = move config
+    let ProducerConfig {
+        hosts, acks, compression, max_batch_bytes, transactional_id, transaction_timeout_ms, connection,
+    } = move config
     if transactional_id is .Some(id) && (id.is_empty() || acks != .All) { fail .InvalidInput }
     let transaction = Transaction { id: transactional_id ?? "", timeout_ms: transaction_timeout_ms }
     let cluster = Cluster.new(hosts, move connection)?
-    let p = Producer { acks, compression, cluster: move cluster, topics: [], first_sequence: .None, transaction: move transaction }
+    let p = Producer {
+        acks, compression, max_batch_bytes: max_batch_bytes.to_u64(), cluster: move cluster, topics: [],
+        first_sequence: .None, transaction: move transaction,
+    }
     let until = deadline_after(p.cluster.config.timeout_ms.to_u64())
     p.connect(until) catch { e => {
         p.close()
@@ -162,11 +198,13 @@ pub fn Producer.close(move p: Producer)
         // In a `defer`, a cancelled task can still send this request.
         defer { p.leave_transaction(deadline_after(p.cluster.config.timeout_ms.to_u64())) ?? () }
     }
-    let Producer { cluster, acks: _, compression: _, topics: _, first_sequence: _, transaction: _, stats: _ } = move p
+    let Producer {
+        cluster, acks: _, compression: _, max_batch_bytes: _, topics: _, first_sequence: _, transaction: _, stats: _,
+    } = move p
     cluster.close()
 }
 
-/// Sends the records and waits for the answers. Returns one result for each partition.
+/// Sends the records and waits for the answers. Returns one result for each batch.
 ///
 /// It takes at most `connection.timeout_ms`, with all connections and all new tries. Only a DNS lookup
 /// can take longer.
@@ -184,9 +222,10 @@ pub fn Producer.close(move p: Producer)
 /// an error in a transaction, also in one of the results, `send` and `commit` fail with this error until you
 /// call `abort`.
 ///
-/// All records of one partition go in one batch. Kafka does not accept a batch of more than about
-/// 1 MB after compression (error code 10), so send large records in more than one call. To send many
-/// records fast, give many of them to each call.
+/// The records of one partition go in one batch, or in more than one if they need more than `max_batch_bytes`.
+/// Then each batch waits for the one before it, so the records keep their order. After an error, the next batches
+/// of this partition are not sent. While one partition has a problem, the others can go on. To send many records
+/// fast, give many of them to each call.
 pub fn Producer.send(mut p: Producer, records: [ProducerRecord]) -> Vec<SendResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -219,25 +258,86 @@ priv fn Producer.send_all(mut p: Producer, records: [ProducerRecord]) -> Vec<Sen
     p.transaction.check()?
     let batches = p.batches(records)?
     p.add_partitions(batches, until)?
+    let results: Vec<SendResult> = []
+    let start = std.sys.Clock.now()
     p.send_once(mut batches, until)
-    while batches.find_index({ b => !b.done }) is .Some(_) && can_wait(until) {
-        std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
+    loop {
+        try_later(mut batches, start)
+        p.start_next(mut batches, mut results)
+        if batches.find_index({ b => !b.done }) is .None { break }
+        let now = std.sys.Clock.now()
+        let some_ready = false
+        for b in batches { if p.is_ready(b, now) { some_ready = true } }
+        if !some_ready {
+            if !can_wait(until) { break }
+            std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
+        }
+        start = std.sys.Clock.now()
+        if start >= until || std.tasks.scope_cancelled() { break }
+        for b in mut batches { b.waits = some_ready && b.tried && start < b.retry_at }
         // If no broker answers, the next try uses the old leaders. It needs time too.
         p.refresh(mut batches, share(until, 2)) ?? ()
         // A slow DNS lookup can use all the time.
         if std.sys.Clock.now() < until { p.send_once(mut batches, until) }
     }
-    let results: Vec<SendResult> = []
-    for b in batches {
+    for b in mut batches {
+        if !b.done && !b.tried && std.tasks.scope_cancelled() { b.result = .Err(.Closed) }
         p.end_batch(b)
-        results.push(SendResult {
-            topic: b.topic.name.clone(),
-            partition: b.partition,
-            records: b.records.clone(),
-            offset: b.result,
-        })
+        results.push(b.to_result())
     }
+    results.sort_by { x, y => x.records[0].cmp(y.records[0]) }
     results
+}
+
+/// Sets `retry_at` after a round that started at `start`. If a broker does not answer, a round can use half of the time
+/// that is left. Then the other partitions get at least the same time.
+priv fn try_later(mut batches: Vec<Batch>, start: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let at = now + std.num.max(now - start, TRY_AGAIN_MS * 1_000_000)
+    for b in mut batches { if b.has_space || (b.leader_is_quiet && !b.waits) { b.retry_at = at } }
+}
+
+/// If Kafka has a batch, the next one of this partition takes its place.
+priv fn Producer.start_next(mut p: Producer, mut batches: Vec<Batch>, mut results: Vec<SendResult>) {
+    for i in 0..batches.len() {
+        if !(batches[i].result is .Ok(_)) || batches[i].rest.is_empty() { continue }
+        p.end_batch(batches[i])
+        results.push(batches[i].to_result())
+        batches[i].start_part(p.transaction.is_used())
+    }
+}
+
+/// Without a result from Kafka, this is also the result of the next batches, because they were not sent.
+priv fn Batch.to_result(b: Batch) -> SendResult {
+    let records = b.records.clone()
+    if b.result is .Err(_) { records.append_move(b.not_sent()) }
+    SendResult { topic: b.topic.name.clone(), partition: b.partition, records: move records, offset: b.result }
+}
+
+/// The records in `rest`.
+priv fn Batch.not_sent(b: Batch) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..b.rest.len() { if b.rest.get(i) is .Some(part) { for n in part.records { all.push(n) } } }
+    all
+}
+
+/// The batch becomes the first one of `rest`.
+fn Batch.start_part(mut b: Batch, transactional: bool) {
+    let .Some(part) = b.rest.pop_front() else { return }
+    if b.sequence != NO_SEQUENCE { b.sequence = b.sequence.after(b.records.len()) }
+    let Part { records, data } = move part
+    b.records = move records
+    b.data = with_sequence(move data, b.sequence, transactional)
+    b.result = .Err(.TimedOut)
+    b.unknown = false
+    b.done = false
+    b.tried = false
+}
+
+/// The next round can send it at once, or ask for its new leader.
+priv fn Producer.is_ready(mut p: Producer, b: Batch, now: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    if b.done || (b.tried && now < b.retry_at) { return false }
+    p.cluster.leader_quiet_until(b.leader) <= now || (b.tried && now >= b.ask_at)
 }
 
 /// Call this when the result of the batch is final.
@@ -250,6 +350,7 @@ fn Producer.end_batch(mut p: Producer, b: Batch) {
     // The leader can be wrong, also if we did not try again.
     if b.result is .Err(e) {
         p.stats.failed_records += b.records.len()
+        p.stats.failed_records += b.not_sent().len()
         p.forget(b.topic.name)
         p.transaction.failed(e)
     }
@@ -374,7 +475,7 @@ fn Producer.forget(mut p: Producer, name: str) {
     if p.topic_index(name) is .Some(i) { p.topics[i].valid_until = 0 }
 }
 
-/// Selects the partitions and makes one batch for each of them.
+/// Selects the partitions and makes the batches. Returns the first one of each partition.
 priv fn Producer.batches(mut p: Producer, records: [ProducerRecord]) -> Vec<Batch>
     needs { std.sys.Clock }
     fails { Error }
@@ -393,14 +494,21 @@ priv fn Producer.batches(mut p: Producer, records: [ProducerRecord]) -> Vec<Batc
                 batches.len() - 1
             }
         }
+        if !builders[i].has_space_for(r, p.max_batch_bytes) { batches[i].end_part(mut builders[i], p.compression)? }
         builders[i].push_encoded(r.timestamp ?? now_ms, borrowed(r.key), borrowed(r.value), r.headers)?
         batches[i].records.push(n)
     }
     for i in 0..batches.len() {
-        let data = std.mem.replace(mut builders[i], BatchBuilder.new()).finish(p.compression)?
-        batches[i].data = with_sequence(move data, batches[i].sequence, p.transaction.is_used())
+        batches[i].end_part(mut builders[i], p.compression)?
+        batches[i].start_part(p.transaction.is_used())
     }
     batches
+}
+
+/// Moves `records` and the records in `builder` to `rest`.
+priv fn Batch.end_part(mut b: Batch, mut builder: BatchBuilder, compression: Compression) fails { Error } {
+    let data = std.mem.replace(mut builder, BatchBuilder.new()).finish(compression)?
+    b.rest.push_back(Part { records: std.mem.replace(mut b.records, []), data: move data })
 }
 
 /// The index of the topic, and the partition.
@@ -420,7 +528,7 @@ fn Producer.new_batch(p: Producer, t: u64, to: PartitionLeader) -> Batch {
         records: [],
         data: [],
         sequence,
-        result: .Err(.Broker(LEADER_NOT_AVAILABLE)),
+        result: .Err(.TimedOut),
         unknown: false,
         done: false,
     }
@@ -476,24 +584,27 @@ fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    let now = std.sys.Clock.now()
     let names: Vec<str> = []
-    for b in mut batches {
-        if b.done || (b.leader_is_quiet && std.sys.Clock.now() < b.ask_at) { continue }
-        b.ask_at = deadline_after(TRY_AGAIN_MS)
+    for b in batches {
+        if b.done || !b.tried || b.waits || now < b.ask_at { continue }
         if !names.contains(b.topic.name) { names.push(b.topic.name.clone()) }
     }
     if names.is_empty() { return }
-    let m = p.cluster.metadata(names, until)?
+    let asked: Result<Metadata, Error> = try { .Ok(p.cluster.metadata(names, until)?) } catch { e => .Err(e) }
+    let ask_at = deadline_after(TRY_AGAIN_MS)
+    for b in mut batches { if names.contains(b.topic.name) && b.ask_at != NO_LIMIT { b.ask_at = ask_at } }
+    let m = asked?
     for i in 0..batches.len() {
         if batches[i].done || !names.contains(batches[i].topic.name) { continue }
         try {
             let t = topic_metadata(m, batches[i].topic.name)?
             let leader = leader_of(t, batches[i].partition)?
-            if leader != batches[i].leader { batches[i].ask_at = NO_LIMIT }
+            if leader >= 0 && leader != batches[i].leader { batches[i].ask_at = NO_LIMIT }
             batches[i].leader = leader
             if batches[i].topic != t.topic {
                 // In a transaction, only `abort` can get the new epoch that this needs.
-                if p.transaction.is_used() { batches[i].done = true } else { batches[i].use_new_topic(t.topic) }
+                if p.transaction.is_used() { batches[i].stop_old_topic() } else { batches[i].use_new_topic(t.topic) }
             }
             p.use_metadata(t)
         } catch { e => {
@@ -511,9 +622,19 @@ priv fn Batch.use_new_topic(mut b: Batch, topic: Topic) {
     b.topic = topic.clone()
     if b.sequence == NO_SEQUENCE { return }
     // Without a next epoch, only the next `send` can get a new producer ID.
-    let .Some(s) = b.sequence.next_epoch() else { b.done = true; return }
+    let .Some(s) = b.sequence.next_epoch() else {
+        b.stop_old_topic()
+        return
+    }
     b.sequence = s
     b.data = with_sequence(std.mem.replace(mut b.data, []), s)
+}
+
+/// The topic was created again, and this batch cannot go to the new one.
+priv fn Batch.stop_old_topic(mut b: Batch) {
+    // The problem of an earlier try says more.
+    if !b.tried { b.failed(.Broker(UNKNOWN_TOPIC_ID), false) }
+    b.done = true
 }
 
 /// One try failed. `unknown` means that Kafka can have the records. The batch is done if a new try
@@ -539,19 +660,35 @@ fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     let longest = std.num.min(deadline_after(TRY_AGAIN_MS), end_of_try(until))
     let ids: Vec<i32> = []
     let quiet: Vec<i32> = []
-    for b in mut batches {
-        if b.done { continue }
-        if !ids.contains(b.leader) && !quiet.contains(b.leader) {
-            if p.cluster.leader_quiet_until(b.leader) < longest { ids.push(b.leader) } else { quiet.push(b.leader) }
+    // If one request has no space for all, the partitions take turns.
+    let order: Vec<(u64, u64)> = []
+    let turn: u64 = 0
+    for n in 0..batches.len() {
+        batches[n].has_space = false
+        turn = std.num.max(turn, batches[n].turn + 1)
+        if !batches[n].done && !batches[n].waits { order.push((batches[n].turn, n)) }
+    }
+    order.sort()
+    for (_, n) in order {
+        let tried = batches[n].tried
+        let leader = batches[n].leader
+        if !ids.contains(leader) && !quiet.contains(leader) {
+            if p.cluster.leader_quiet_until(leader) < longest { ids.push(leader) } else { quiet.push(leader) }
         }
-        b.leader_is_quiet = quiet.contains(b.leader)
-        if b.leader_is_quiet {
+        batches[n].leader_is_quiet = quiet.contains(leader)
+        if batches[n].leader_is_quiet {
             // The problem of an earlier try says more.
-            if !b.tried { b.failed(if std.tasks.scope_cancelled() { .Closed } else { .TimedOut }, false) }
+            if !tried { batches[n].failed(if std.tasks.scope_cancelled() { .Closed } else { .TimedOut }, false) }
             continue
         }
-        if b.tried { p.stats.retries += 1 }
-        b.tried = true
+        let size: u64 = 0
+        for m in waiting_for(batches, leader) { size += batches[m].data.len() }
+        if size > 0 && size + batches[n].data.len() > MAX_REQUEST_BYTES { continue }
+        batches[n].has_space = true
+        batches[n].tried = true
+        batches[n].turn = turn
+        batches[n].ask_at = 0
+        if tried { p.stats.retries += 1 }
     }
     let (peers, failed) = p.cluster.leaders(ids, until)
     for (id, e) in failed { for n in waiting_for(batches, id) { batches[n].failed(e, false) } }
@@ -591,10 +728,13 @@ priv fn ms_until(until: u64) -> u32 needs { std.sys.Clock } {
     if now >= until { 0 } else { ((until - now) / 1_000_000).to_u32() }
 }
 
-/// The indexes of the batches for this leader that are not done.
+/// The indexes of the batches for the next request to this leader.
 priv fn waiting_for(batches: [Batch], leader: i32) -> Vec<u64> {
     let all: Vec<u64> = []
-    for n in 0..batches.len() { if !batches[n].done && batches[n].leader == leader { all.push(n) } }
+    for n in 0..batches.len() {
+        let b = batches[n]
+        if b.has_space && b.leader == leader { all.push(n) }
+    }
     all
 }
 
