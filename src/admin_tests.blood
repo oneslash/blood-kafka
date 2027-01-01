@@ -182,6 +182,12 @@ test "the admin client tries again only if Kafka did nothing" {
         assert delete(mut a, ["a"]) == .Ok([ok("a")])
         assert one.requests()?.len() == 3
 
+        // Two different results for one topic.
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(changed(DELETE_TOPICS, [("a", 0, ""), ("a", REQUEST_TIMED_OUT, "")]))
+        assert delete(mut a, ["a"]) == .Err(.Malformed)
+        assert one.requests()?.len() == 2
+
         // The answer does not have the topic.
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(changed(DELETE_TOPICS, [("b", 0, "")]))

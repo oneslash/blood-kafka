@@ -130,7 +130,9 @@ priv fn send_error(mut p: Producer, all: [str]) -> Option<Error>
 
 priv fn add_error(frame: [u8], count: u64) -> Option<Error> {
     try {
-        decode_add_partitions(frame, count)?
+        let asked: Vec<(i32, i64)> = []
+        for n in 0..count { asked.push((n.to_i32(), 0)) }
+        decode_add_partitions(frame, offsets_of(asked))?
         .None
     } catch { e => .Some(e) }
 }
@@ -168,6 +170,8 @@ test "the answers of a transaction" {
     assert add_error(good, 2) is .None
     // An answer for each partition.
     assert add_error(good, 3) == .Some(.Malformed)
+    assert add_error(response(1, added([(0, 0), (0, 0)]))[4..], 2) == .Some(.Malformed)
+    assert add_error(response(1, added([(0, 0), (2, 0)]))[4..], 2) == .Some(.Malformed)
     for n in 0..good.len() { assert add_error(good[0..n], 2) is .Some(_) }
     // Code 55 only says that another partition has the real error.
     for codes in [[(0i32, 55i16), (1i32, 29i16)], [(0i32, 29i16), (1i32, 55i16)]] {
@@ -422,22 +426,30 @@ test "a commit that Kafka refuses needs an abort" {
         one.answer(added([(0, 0)]))
         one.answer(stored([(0, 0, 100)]))
         assert send(mut p, values(["a"])) is .Ok(_)
-        one.answer(ended_with(90))
-        assert commit_of_producer(mut p) == .Some(.Broker(90))
-        assert send_error(mut p, ["b"]) == .Some(.Broker(90))
-        // A newer producer has the ID, so `abort` does not help.
-        one.answer(ended_with(90))
-        assert abort_of_producer(mut p) == .Some(.Broker(90))
-        assert one.requests()?.len() == 4
+        one.answer(ended_with(53))
+        assert commit_of_producer(mut p) == .Some(.Broker(53))
+        assert send_error(mut p, ["b"]) == .Some(.Broker(53))
+        one.answer(ended_with(0))
+        one.answer(epoch_is(1))
+        assert abort_of_producer(mut p) is .None
+        assert one.requests()?[2..] == [ends(0, true), ends(0, false), inits(FIRST)]
     }
 }
 
 test "a commit that Kafka can have stays unknown after a clear error" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        // The errors of one or two calls of `commit`. Kafka can do the commit in each of the first ones.
-        for calls in [
-            [[NOT_COORDINATOR, 53i16].to_vec()].to_vec(), [[UNKNOWN_SERVER_ERROR].to_vec()].to_vec(),
-            [[UNKNOWN_SERVER_ERROR].to_vec(), [90i16].to_vec()].to_vec(),
+        // The errors of one or two calls of `commit`, and the result. Kafka can do the commit in each of the first
+        // ones.
+        for (calls, want) in [
+            ([[NOT_COORDINATOR, 53i16].to_vec()].to_vec(), NOT_COORDINATOR),
+            ([[UNKNOWN_SERVER_ERROR].to_vec()].to_vec(), UNKNOWN_SERVER_ERROR),
+            ([[UNKNOWN_SERVER_ERROR].to_vec(), [53i16].to_vec()].to_vec(), UNKNOWN_SERVER_ERROR),
+            // Then this producer cannot work any more, and the caller must know it.
+            ([[UNKNOWN_SERVER_ERROR].to_vec(), [PRODUCER_FENCED].to_vec()].to_vec(), PRODUCER_FENCED),
+            ([[INVALID_PRODUCER_EPOCH].to_vec()].to_vec(), INVALID_PRODUCER_EPOCH),
+            ([[INVALID_TXN_STATE].to_vec()].to_vec(), INVALID_TXN_STATE),
+            ([[INVALID_PRODUCER_ID_MAPPING].to_vec()].to_vec(), INVALID_PRODUCER_ID_MAPPING),
+            ([[PRODUCER_FENCED].to_vec()].to_vec(), PRODUCER_FENCED),
         ] {
             let p = transactional()
             defer p.close()
@@ -447,17 +459,17 @@ test "a commit that Kafka can have stays unknown after a clear error" {
             one.answer(added([(0, 0)]))
             one.answer(stored([(0, 0, 100)]))
             assert send(mut p, values(["a"])) is .Ok(_)
-            let last: i16 = 0
+            let last: Option<Error> = .None
             for codes in calls {
                 for i in 0..codes.len() {
                     if i > 0 { one.answer(coordinator_is(1)) }
                     one.answer(ended_with(codes[i]))
-                    last = codes[i]
                 }
-                assert commit_of_producer(mut p) == .Some(.Broker(last))
+                last = commit_of_producer(mut p)
             }
+            assert last == .Some(.Broker(want))
             let _ = one.requests()?
-            assert abort_of_producer(mut p) == .Some(.Broker(last)) && send_error(mut p, ["b"]) == .Some(.Broker(last))
+            assert abort_of_producer(mut p) == last && send_error(mut p, ["b"]) == last
             assert one.requests()?.is_empty()
             one.answer(ended_with(0))
             assert commit_of_producer(mut p) is .None

@@ -98,7 +98,7 @@ pub fn Admin.scram_passwords(mut a: Admin, user: Option<str> = .None) -> Vec<Scr
 /// of them, for example an empty name or password, it fails with `InvalidInput` and changes nothing.
 ///
 /// Returns one result for each user, in the order of `passwords`, for example with the code 31 if you may not change
-/// them. After the codes 7 (Kafka needed too much time) and -1, Kafka can have set the password.
+/// them. After the codes 7 (timeout), 41 (new controller) and -1, Kafka can have set the password.
 ///
 /// If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have set the passwords, and this
 /// function does not send them again. You can call it again with the same passwords.
@@ -143,7 +143,7 @@ pub fn Admin.set_scram_passwords(mut a: Admin, passwords: [NewScramPassword]) ->
 /// of them, for example an empty name, it fails with `InvalidInput` and changes nothing.
 ///
 /// Returns one result for each user, in the order of `passwords`, for example with the code 91 if there is no such
-/// password, and 31 if you may not delete it. After the codes 7 (Kafka needed too much time) and -1, Kafka can have
+/// password, and 31 if you may not delete it. After the codes 7 (timeout), 41 (new controller) and -1, Kafka can have
 /// deleted it.
 ///
 /// If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have deleted the passwords, and this

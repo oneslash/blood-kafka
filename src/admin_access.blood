@@ -143,8 +143,9 @@ pub fn Admin.access_rules(mut a: Admin, filter: AccessFilter = AccessFilter {}) 
 /// A rule that exists already stays, and has no error. A user without a type, for example "alice"
 /// and not "User:alice", is `InvalidInput`.
 ///
-/// Returns one result for each rule, in the order of `rules`. If the call fails with an error, for example `TimedOut`
-/// or `Closed`, Kafka can have added the rules, and this function does not send them again. You can call it again with the
+/// Returns one result for each rule, in the order of `rules`. After the codes 7 (timeout), 41 (new controller) and -1,
+/// Kafka can have added the rule. If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have
+/// added the rules, and this function does not send them again. You can call it again with the
 /// same rules, because Kafka never has a rule two times.
 ///
 /// The first rule for a resource can take the access away from all other users, if the brokers have
@@ -162,8 +163,9 @@ pub fn Admin.add_access_rules(mut a: Admin, rules: [AccessRule]) -> Vec<AddedRul
 /// Deletes exactly these access rules, for example some from `access_rules`. All parts must be the same: a rule for "*"
 /// does not delete the rules for single names.
 ///
-/// Returns one result for each rule, in the order of `rules`. If the call fails with an error, for example `TimedOut`
-/// or `Closed`, Kafka can have deleted the rules, and this function does not send them again. You can call it again with
+/// Returns one result for each rule, in the order of `rules`. After the codes 7 (timeout), 41 (new controller) and -1,
+/// Kafka can have deleted the rule. If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have
+/// deleted the rules, and this function does not send them again. You can call it again with
 /// the same rules, but then `existed` can be false.
 pub fn Admin.delete_access_rules(mut a: Admin, rules: [AccessRule]) -> Vec<DeletedRule>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }

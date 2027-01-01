@@ -232,7 +232,7 @@ test "commit says which partitions have a problem" {
         assert not_committed(mut c) == []
         let _ = one.requests()?
 
-        // The broker that saves the results moves. Kafka did nothing, so the same request is right.
+        // The broker that saves the results moves. The same request is right, also if Kafka has the results.
         one.answer(both)
         one.answer(saved([(0, 0), (1, COORDINATOR_NOT_AVAILABLE)]))
         one.answer(saved([(1, 0)]))
@@ -251,6 +251,13 @@ test "commit says which partitions have a problem" {
         one.answer(saved([(0, 0)]))
         assert taken(mut c) is .Ok(_)
         assert not_committed(mut c) == [(1, .Malformed)]
+
+        // Kafka can have the result of the first try, so the error of the second one does not count.
+        one.answer(both)
+        one.answer(saved([(0, 0), (1, COORDINATOR_NOT_AVAILABLE)]))
+        one.answer(saved([(1, INVALID_RECORD_STATE)]))
+        assert taken(mut c) is .Ok(_)
+        assert not_committed(mut c) == [(1, .Broker(COORDINATOR_NOT_AVAILABLE))]
 
         // It moves for a long time.
         one.answer(both)

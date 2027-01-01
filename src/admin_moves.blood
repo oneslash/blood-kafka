@@ -68,7 +68,7 @@ pub enum LeaderElection {
 /// Returns one result for each partition, in the order of `moves`, for example with the code 3 if the partition does
 /// not exist, 39 if a broker does not exist or is there two times, or if `brokers` is empty, 85 if there is no move to
 /// stop, and 31 if you may not do this. A stop can also fail with 39, if only the new brokers have all records. After
-/// the codes 7 (Kafka needed too much time) and -1, Kafka can have started or stopped the move.
+/// the codes 7 (timeout), 41 (new controller) and -1, Kafka can have started or stopped the move.
 ///
 /// If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have done the work, and this function
 /// does not try again. You can make the same call again. Then 85 can mean that the first call stopped the move.
@@ -130,8 +130,8 @@ pub fn Admin.running_moves(mut a: Admin) -> Vec<RunningMove>
 /// Returns one result for each partition, in the order of `partitions`, for example with the code 84 if there is
 /// nothing to do, because the right broker is the leader (`.Preferred`) or there is a leader (`.Unclean`). Other
 /// examples are 80 if the preferred broker is down or does not have all records, 83 if no broker with a copy is there
-/// (`.Unclean`), 3 if the partition does not exist, and 31 if you may not do this. After the codes 7 (Kafka needed too
-/// much time) and -1, Kafka can have elected the leader.
+/// (`.Unclean`), 3 if the partition does not exist, and 31 if you may not do this. After the codes 7 (timeout), 41
+/// (new controller) and -1, Kafka can have elected the leader.
 ///
 /// If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have done the work, and this function
 /// does not try again. You can make the same call again. Then 84 can mean that the first call elected the leader.

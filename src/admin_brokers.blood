@@ -121,7 +121,7 @@ fn Admin.settings_of(mut a: Admin, kind: u8, name: str, broker: Option<i32>) -> 
 ///
 /// Returns `.None` if Kafka saved the change. It can take a moment until all brokers use it. If not, it returns the
 /// error of Kafka, for example 42 for a wrong value and for a setting that needs the configuration file, and 31 if you
-/// may not change it. After the codes 7 (Kafka needed too much time) and -1, Kafka can have made the change.
+/// may not change it. After the codes 7 (timeout), 41 (new controller) and -1, Kafka can have made the change.
 ///
 /// Kafka also takes a name that it does not know, so a mistake in a name is not an error. For all brokers, only one of
 /// them checks the values. Another one can find that it cannot use a value, and then it only writes this to its log.

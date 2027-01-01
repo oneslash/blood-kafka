@@ -204,7 +204,7 @@ fn Connection.add_partitions(mut c: Connection, transactional_id: str, current: 
     let version = common_version(c.apis, ADD_PARTITIONS_TO_TXN, 3, 3)?
     let w = c.request(ADD_PARTITIONS_TO_TXN, version)
     write_add_partitions(mut w, transactional_id, current, partitions)
-    decode_add_partitions(c.round_trip(move w, 0)?, partitions.len())?
+    decode_add_partitions(c.round_trip(move w, 0)?, partitions)?
 }
 
 /// Adds the offsets of a group to a transaction. This broker must be the coordinator of the transaction.

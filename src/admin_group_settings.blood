@@ -39,7 +39,7 @@ pub fn Admin.group_settings(mut a: Admin, group: str) -> Vec<Setting>
 ///
 /// Returns `.None` if Kafka saved the change. It can take a moment until all brokers use it. If not, it returns the error
 /// of Kafka, for example 40 for a name that it does not know and for a wrong value, 30 if you may not change it, and 42
-/// if Kafka is too old. After the codes 7 (Kafka needed too much time) and -1, Kafka can have made the change.
+/// if Kafka is too old. After the codes 7 (timeout), 41 (new controller) and -1, Kafka can have made the change.
 ///
 /// After an error like `TimedOut` or `Closed`, Kafka can have made the change, and this function does not send it again.
 /// You can call it again with the same change.

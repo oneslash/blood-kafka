@@ -94,6 +94,8 @@ priv struct Held {
     records: Vec<HeldRecord>,
     /// Sorted. The caller does not know these offsets.
     others: Vec<AckRange>,
+    /// The error of the last try to send our answer. Kafka can have it.
+    problem: Option<Error> = .None,
 }
 
 priv fn Held.key(h: Held) -> GroupPartition { GroupPartition { topic_id: h.topic.id, partition: h.partition } }
@@ -293,8 +295,9 @@ pub fn ShareConsumer.acknowledge(mut c: ShareConsumer, topic: str, partition: i3
 /// after you used all of them.
 ///
 /// It takes at most `connection.timeout_ms`, and tries again after a temporary problem. If it fails, the error has all
-/// partitions with a problem. The group can get their records again, but after an error like `TimedOut` or `Closed`,
-/// Kafka can also have the results. `Broker(121)` means that you were too slow: the lock of a record ended.
+/// partitions with a problem. The group can get their records again, but Kafka can also have the results after the
+/// codes -1, 6, 7, 15 and 16, and after an error that is not `Broker`, for example `TimedOut` or `Closed`.
+/// `Broker(121)` means that you were too slow: the lock of a record ended.
 ///
 /// Also after an error, the consumer forgets all these records. Call `poll` to continue.
 pub fn ShareConsumer.commit(mut c: ShareConsumer)
@@ -602,7 +605,7 @@ priv fn is_share_moving(e: Error) -> bool {
     }
 }
 
-/// The broker that saves the state of the records moves. Then Kafka did nothing.
+/// The broker that saves the state of the records moves. In rare cases, it saved a change before.
 priv fn is_state_moving(e: Error) -> bool {
     e is .Broker(COORDINATOR_LOAD_IN_PROGRESS | COORDINATOR_NOT_AVAILABLE | NOT_COORDINATOR)
 }
@@ -805,9 +808,10 @@ priv fn ShareConsumer.finish(mut c: ShareConsumer, rest: Acknowledge)
             let .Err(e) = result else { continue }
             c.stats.problems += 1
             if (is_state_moving(e) || e == .Broker(REQUEST_TIMED_OUT)) && can_wait(until) {
-                left.push(move h)
+                left.push(Held { problem: .Some(e), ..h })
             } else {
-                add_failure(mut failed, h, e)
+                // A later error, for example an ended lock, must not hide that Kafka can have the answer.
+                add_failure(mut failed, h, h.problem ?? e)
             }
         }
         if !left.is_empty() { std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64())) }

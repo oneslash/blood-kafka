@@ -120,7 +120,7 @@ pub struct TopicResult {
 /// If a function that changes topics fails with an error, for example `TimedOut` or `Closed`, you cannot know if Kafka
 /// did the work, because it sends the request only one time. If you call it again, a topic of the first call can fail
 /// with "exists" (36), or with "unknown topic" (3) after `delete_topics`. The same is true for a topic that fails
-/// with 7 (Kafka needed too much time). `delete_groups` and `delete_records` have such errors in their results.
+/// with 7 (Kafka needed too much time) or -1. `delete_groups` and `delete_records` have such errors in their results.
 ///
 /// After a change, it can take a moment until all brokers know it.
 ///
@@ -360,8 +360,12 @@ priv fn error_after(earlier: Option<Error>, e: Error) -> Option<Error> {
     if is_broken && earlier is .Some(.Broker(_)) { earlier } else { .Some(e) }
 }
 
-/// Kafka can send the results in another order.
+/// Kafka can send the results in another order. With two different results for a topic, nobody knows what Kafka did.
 priv fn in_order(names: [str], all: Vec<TopicResult>) -> Vec<TopicResult> fails { Error } {
+    for r in all {
+        let .Some(i) = all.find_index { x => x.topic == r.topic } else { fail .Malformed }
+        if all[i] != r { fail .Malformed }
+    }
     let results: Vec<TopicResult> = []
     for name in names {
         let .Some(i) = all.find_index { r => r.topic == name } else { fail .Malformed }
