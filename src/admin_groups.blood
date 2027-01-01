@@ -65,8 +65,11 @@ pub struct GroupResult {
     /// `.None` if it worked. For example `Broker(68)` if the group has members, or `Broker(69)` if it does not exist.
     ///
     /// After `Broker(-1)`, `Broker(7)`, `Broker(13)`, `Broker(14)`, `Broker(15)` or `Broker(16)`, and after an error
-    /// that is not `Broker`, for example `TimedOut` or `Closed`, Kafka can have deleted the group. A share group can
-    /// also be there without its offsets then.
+    /// that is not `Broker`, for example `TimedOut` or `Closed`, Kafka can have deleted the group.
+    ///
+    /// Kafka deletes the offsets of a share group first. So after these errors, the group can also be there without some
+    /// or all of its offsets. This is the same after `Broker(68)` if a consumer joins the group during the call, and
+    /// after `Broker(3)`.
     pub error: Option<Error>,
 }
 
