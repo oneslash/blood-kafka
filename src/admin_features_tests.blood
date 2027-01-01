@@ -312,7 +312,7 @@ priv fn feature_refused(code: i16) -> Result<Option<AdminError>, Error> {
 }
 
 test "results of a feature" {
-    // Kafka 3.8 has the error at the feature. Newer versions have it for all, without the feature.
+    // Kafka before 4.0 has the error at the feature. Newer versions have it for all, without the feature.
     let own = with_id(b"\x00\x00\x00\x00\x00\x00\x00\x00\x02\x02f\x00\x5f\x03no\x00\x00")
     assert update_in(1, own) == feature_refused(95)
     let all = with_id(b"\x00\x00\x00\x00\x00\x00\x5f\x03no\x01\x00")

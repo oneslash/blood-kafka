@@ -51,7 +51,7 @@ priv fn test_features(mut a: kafka.Admin)
             assert e.code == WRONG_LEVEL && e.message.contains(name)
         }
     }
-    // Kafka 3 has only `metadata.version` here. The version decides what we expect, not the result.
+    // Kafka 3 does not have this feature. The version decides what we expect, not the result.
     let version = in_container("${TOOLS}/kafka-topics.sh --version 2>/dev/null")?
     if !std.text.starts_with(version, "3.") {
         let now = level_of(before, "transaction.version")?

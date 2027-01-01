@@ -21,7 +21,8 @@ without C libraries. It has a producer, a consumer and an admin client.
 - **Admin client**: creates and deletes topics, adds partitions, reads and changes the settings of topics and brokers,
   deletes old records, and lists, describes and deletes groups. It also changes the offsets of groups, the access
   rules (ACLs), the limits for clients (quotas), and the passwords of users (SCRAM), it moves partitions to other
-  brokers, it shows the controllers and the features, it removes old brokers, and it finds open transactions and ends those that hang.
+  brokers, it shows the controllers, it shows and changes the features of the cluster, it removes old brokers, and it
+  finds open transactions and ends those that hang.
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
@@ -683,7 +684,8 @@ if admin.upgrade_feature("group.version", 1, .OnlyCheck)? is .Some(e) {
 - **Often there is no way back.** `downgrade_feature` sets a lower level, but Kafka refuses this if it would lose
   metadata. So after an upgrade of `metadata.version`, you often cannot go back to the older version of Kafka.
 - `31` means that you may not change the features. Everybody can see them.
-- `kraft.version` never goes back. Kafka 4.0 says that it upgraded it, but it does not do it. Newer versions do.
+- `kraft.version` never goes back. Kafka 3.9 and 4.0 return no error for a change of it, but they do not make it. Newer
+  versions can upgrade it, and refuse the way back with 95.
 - If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7, 41 or -1, Kafka can have
   made it. You can make the same call again.
 

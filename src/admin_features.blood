@@ -45,7 +45,8 @@ pub fn Admin.features(mut a: Admin) -> Vec<Feature>
 /// Sets a feature to a higher level. Do this after all servers have the new version of Kafka, and work well. **Often
 /// there is no way back:** see `downgrade_feature`. With `.OnlyCheck`, Kafka only says if it would work.
 ///
-/// Kafka 4.0 says that it upgraded `kraft.version`, but it does not do it. Newer versions do.
+/// Kafka 3.9 and 4.0 return no error for a change of `kraft.version`, but they do not make it. Newer versions can
+/// upgrade it.
 ///
 /// Returns `.None` if Kafka made the change, or if the feature already has this level. If not, it returns the error of
 /// Kafka, for example 95 if a server cannot use this level or the feature is at a higher level, and 31 if you may not
@@ -66,10 +67,10 @@ pub fn Admin.upgrade_feature(mut a: Admin, name: str, level: i16, mode: AdminMod
 /// Sets a feature to a lower level, for example before you go back to an older version of Kafka. 0 turns it off.
 ///
 /// Kafka refuses this if it would lose metadata. So for `metadata.version`, most steps back are not possible, and
-/// `kraft.version` never goes back.
+/// `kraft.version` never goes back (Kafka 3.9 and 4.0 return no error for this, but they do not do it).
 ///
-/// The result is the same as for `upgrade_feature`, and 95 is also for a level that is higher than now. But Kafka 3.8
-/// returns no error if it does not know the feature and the level is 0. An empty name or a negative level is
+/// The result is the same as for `upgrade_feature`, and 95 is also for a level that is higher than now. But Kafka
+/// before 4.0 returns no error if it does not know the feature and the level is 0. An empty name or a negative level is
 /// `InvalidInput`.
 pub fn Admin.downgrade_feature(mut a: Admin, name: str, level: i16, mode: AdminMode = .Apply) -> Option<AdminError>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
@@ -81,7 +82,7 @@ pub fn Admin.downgrade_feature(mut a: Admin, name: str, level: i16, mode: AdminM
 priv const UPGRADE: u8 = 1
 priv const SAFE_DOWNGRADE: u8 = 2
 
-/// Only one feature in each request. With more of them, Kafka 3.8 makes some of the changes if it refuses another one.
+/// Only one feature in each request. With more of them, Kafka before 4.0 can make only some of the changes.
 priv fn Admin.update_feature(mut a: Admin, name: str, level: i16, kind: u8, mode: AdminMode) -> Option<AdminError>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -201,7 +202,7 @@ priv fn decode_update_feature(version: i16, name: str, frame: [u8]) -> Option<Ad
     let message = read_nullable_string(frame, mut r)?
     let found = false
     if version < 2 {
-        // Kafka 3.8 has the error here. Newer versions have it above, and then there is nothing here.
+        // Kafka before 4.0 has the error here. Newer versions have it above, and then there is nothing here.
         for _ in 0..read_len(mut r)? {
             if found || read_string(frame, mut r)? != name { fail .Malformed }
             found = true
