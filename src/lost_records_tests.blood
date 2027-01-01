@@ -600,13 +600,41 @@ test "an epoch that no leader has is not used forever" {
             one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
             assert poll_error(mut c) == in_partition(.Broker(UNKNOWN_LEADER_EPOCH), 0, 10)
         }
+        // The answer counts only after new metadata.
         std.sim.Env.advance(std.time.millis(1))
         one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
         one.answer(metadata_epochs([(1, 1)]))
+        one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+        assert poll_error(mut c) == in_partition(.Broker(OFFSET_OUT_OF_RANGE), 0, 10)
+        assert places(c) == [-1, 6, 10, 6] && c.positions[0].old_leader_until == 0
         one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 3)]))
         one.answer(fetched([(0, 0, [])]))
         assert poll_summary(mut c) == .Ok([])
-        assert places(c) == [3, -1, 3, -1] && c.positions[0].old_leader_until == 0
+        assert places(c) == [3, -1, 3, -1]
+    }
+}
+
+test "a long time between two polls does not lose the saved offset" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = one_partition(.None)
+        defer c.close()
+        c.positions[0].leader_epoch = 5
+        c.positions[0].epoch = 6
+        c.positions[0].back_epoch = 6
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+        one.answer(metadata_epochs([(1, 5)]))
+        one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+        assert poll_summary(mut c) == .Err(.Broker(UNKNOWN_LEADER_EPOCH))
+        // The time limit is over, and broker 1 is still an old leader.
+        std.sim.Env.advance(std.time.millis(5_000))
+        one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+        one.answer(metadata_epochs([(2, 6)]))
+        two.answer(fetched([(0, 0, in_epoch(6, records_from(10, 1)?))]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1)])
     }
 }
 

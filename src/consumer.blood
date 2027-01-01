@@ -136,7 +136,7 @@ priv struct Position {
     /// read this partition.
     lost: Option<EpochEnd> = .None,
     /// Our metadata is older than `epoch`, so the leader can be an old one that does not have `offset`. Until this time,
-    /// `OFFSET_OUT_OF_RANGE` from it does not count. 0 if it did not give this answer.
+    /// `OFFSET_OUT_OF_RANGE` from it does not count. 0 if it did not give this answer. See `can_be_old_leader`.
     old_leader_until: u64 = 0,
     /// The offset that Kafka has for the group. `NO_OFFSET` if there is none, or if `commit` must
     /// save it again.
@@ -206,6 +206,8 @@ pub linear struct Consumer {
     priv retry: bool,
     /// When to get new metadata.
     priv valid_until: u64,
+    /// This `poll` already has new metadata.
+    priv is_fresh: bool = false,
     /// Without `network`.
     priv stats: ConsumerStats = ConsumerStats {},
 }
@@ -365,6 +367,7 @@ priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> V
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { PollError }
 {
+    c.is_fresh = false
     while true {
         let quiet = c.quiet_until()
         sleep_until(std.num.min(quiet, std.num.min(c.valid_until, wait_until)))
@@ -392,7 +395,12 @@ priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> V
         // The second try does not ask a leader that does not read requests now, so it says nothing about this problem.
         // Look before it: its answer can have a new time, or the old time can end.
         let is_open = if old is .Some(e) { c.is_lasting(e) } else { false }
-        if done is .Err(e) { c.report(e, .None) } else { c.poll_once(mut records, wait_until, until) }
+        if done is .Err(e) {
+            c.report(e, .None)
+        } else {
+            c.is_fresh = true
+            c.poll_once(mut records, wait_until, until)
+        }
         if is_open && old is .Some(e) {
             let is_worse = if c.problem is .Some(new) { importance(e.error) > importance(new.error) } else { true }
             if is_worse { c.problem = .Some(move e) }
@@ -1129,9 +1137,12 @@ priv fn Consumer.use_response(mut c: Consumer, leader: i32, f: FetchResponse, mu
             }
             c.positions[i].refused = code != 0 && is_partition_moving(.Broker(code))
             if code != 0 {
-                // The next try uses `start`.
-                if code == OFFSET_OUT_OF_RANGE { c.positions[i].offset = NO_OFFSET }
                 c.report(.Broker(code), .Some(i))
+                // The next try uses `start`.
+                if code == OFFSET_OUT_OF_RANGE {
+                    c.positions[i].offset = NO_OFFSET
+                    c.positions[i].old_leader_until = 0
+                }
                 continue
             }
             c.positions[i].old_leader_until = 0
@@ -1168,13 +1179,14 @@ priv fn Consumer.use_response(mut c: Consumer, leader: i32, f: FetchResponse, mu
 
 /// The leader does not have the offset. Another consumer saved it with a newer epoch than the one in our metadata, so this
 /// can be an old leader, for example right after an election. But if the topic was created again, its epochs are lower
-/// too, so this has a time limit.
+/// too, so this has a time limit. After it, the answer counts only if this `poll` has new metadata: much time can pass
+/// between two calls of `poll`.
 priv fn Consumer.can_be_old_leader(mut c: Consumer, i: u64) -> bool needs { std.sys.Clock } {
     if c.positions[i].leader_epoch < 0 || c.positions[i].epoch <= c.positions[i].leader_epoch { return false }
     if c.positions[i].old_leader_until == 0 {
         c.positions[i].old_leader_until = std.sys.Clock.now() + c.timeout_ns()
     }
-    std.sys.Clock.now() < c.positions[i].old_leader_until
+    !c.is_fresh || std.sys.Clock.now() < c.positions[i].old_leader_until
 }
 
 /// The leader does not have the record with our epoch before the position.
