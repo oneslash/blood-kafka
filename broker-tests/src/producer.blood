@@ -181,7 +181,7 @@ priv fn broker_freezes(mut c: kafka.Connection)
         connection: kafka.Config { timeout_ms: 4000 },
     })?
     defer consumer.close()
-    // Broker 2 closes a connection after 2 seconds without a request, so do nothing slow after this.
+    // Broker 2 closes a connection after 4 seconds without a request, so do nothing slow after this.
     assert consumer.poll()?.is_empty()
     assert send_numbers(mut p, "freezes", 1, 25)?.len() == 25
     let _ = docker(["compose", "pause", "kafka2"])?

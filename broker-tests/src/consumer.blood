@@ -229,7 +229,7 @@ priv fn quiet_broker(mut c: kafka.Connection)
     assert std.sys.Clock.now() - before < 2 * SECOND
 }
 
-/// Broker 2 closes connections that are idle for 2 seconds.
+/// Broker 2 closes connections that are idle for 4 seconds.
 priv fn idle_connection()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error, kafka.PollError }
@@ -239,7 +239,7 @@ priv fn idle_connection()
     let p = open_producer()?
     defer p.close()
     let _ = send_numbers(mut p, "idle", 1, 10)?
-    std.sys.Clock.sleep(std.time.millis(4000))
+    std.sys.Clock.sleep(std.time.millis(6000))
     assert c.poll()?.is_empty()
     assert send_numbers(mut p, "idle", 11, 20)?.len() == 2
 }

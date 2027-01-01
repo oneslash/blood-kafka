@@ -62,7 +62,7 @@ priv fn open_share(group: str) -> kafka.ShareConsumer
         group: group.clone(),
         // One thread uses two consumers, so they must not wait long for each other.
         limits: kafka.ShareLimits { max_wait_ms: 100 },
-        // Broker 2 closes a connection after 2 seconds.
+        // Broker 2 closes a connection after 4 seconds.
         connection: kafka.Config { max_idle_ms: 1000 },
     })?
 }
@@ -326,7 +326,8 @@ priv fn offsets_without_records(mut c: kafka.ShareConsumer)
 
 /// The group has an answer for each offset of topic "work".
 priv fn nothing_left(group: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    // On a busy computer, the 5 seconds that the tool waits by default are not enough.
+    // On a busy computer, the 5 seconds that the tool waits by default are not enough, also because Kafka 4.4 can need 2
+    // seconds for a new connection between the brokers.
     let describe = "${TOOLS}/kafka-share-groups.sh ${SERVER} --timeout 30000 --describe --group ${group} 2>&1"
     let table = in_container(describe)?
     let (lines, done): (u64, u64) = (0, 0)

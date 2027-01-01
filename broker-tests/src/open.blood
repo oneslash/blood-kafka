@@ -19,7 +19,7 @@ priv fn test_open_transactions()
     healthy_transaction(mut a, mut live)?
     passed("our admin client lists and describes transactions, and finds the open ones")
     {
-        // Broker 2 closes a connection after 2 seconds.
+        // Broker 2 closes a connection after 4 seconds.
         let _ = a.broker_settings(.Some(2))?
         assert a.change_broker_settings(kafka.BrokerChange { broker: .None, set: [(VERIFICATION, "false")] })? is .None
     }

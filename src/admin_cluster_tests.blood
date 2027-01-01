@@ -1,0 +1,388 @@
+/// Uses the simulated brokers of `consumer_tests`.
+namespace kafka
+
+priv const DIR: [u8; 16] = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\xff"
+
+priv fn write_member(mut w: std.bytes.Bytes, version: i16, node_id: i32, id: [u8], numbers: [i64]) {
+    write_i32(mut w, node_id)
+    if version >= 2 { w.push_bytes(id) }
+    for n in if version >= 1 { numbers } else { numbers[0..1] } { write_i64(mut w, n) }
+    write_no_tags(mut w)
+}
+
+/// The leader 3 with the voter 1, and the broker 4. Nothing is sorted. The voter has no numbers, or only the end.
+priv fn quorum_answer(
+    version: i16,
+    code: i16,
+    partition_code: i16,
+    leader: i32 = 3,
+    committed: i64 = 5_000_000_000,
+) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_no_tags(mut w)
+    write_i16(mut w, code)
+    if version >= 2 { write_bytes(mut w, "why") }
+    write_len(mut w, 1)
+    write_bytes(mut w, "__cluster_metadata")
+    write_len(mut w, 1)
+    write_i32(mut w, 0)
+    write_i16(mut w, partition_code)
+    if version >= 2 { write_null(mut w) }
+    write_i32(mut w, leader)
+    write_i32(mut w, 9)
+    write_i64(mut w, committed)
+    write_len(mut w, 2)
+    write_member(mut w, version, 3, DIR, [5_000_000_002, 1_797_752_972_000, 1_797_752_972_001])
+    write_member(mut w, version, 1, NO_TOPIC_ID, [-1, -1, -1])
+    write_len(mut w, 1)
+    write_member(mut w, version, 4, DIR, [0, 0, -1])
+    write_no_tags(mut w)
+    write_no_tags(mut w)
+    if version >= 2 {
+        // Two addresses of 3, and none of 1. Kafka does not send the broker 4, and it is not a voter.
+        write_len(mut w, 2)
+        write_i32(mut w, 3)
+        write_len(mut w, 2)
+        for (name, host, port) in [("A", "a", b"\x23\x85"), ("B", "::1", b"\xff\xff")] {
+            write_bytes(mut w, name)
+            write_bytes(mut w, host)
+            w.push_bytes(port)
+            write_no_tags(mut w)
+        }
+        write_no_tags(mut w)
+        write_i32(mut w, 4)
+        write_len(mut w, 1)
+        write_bytes(mut w, "C")
+        write_bytes(mut w, "c")
+        w.push_bytes(b"\x00\x01\x00\x00")
+    }
+    write_no_tags(mut w)
+    w.into_vec()
+}
+
+priv fn quorum_of(version: i16) -> Quorum {
+    let id: Option<str> = if version >= 2 { .Some("AQIDBAUGBwgJCgsMDQ4P_w") } else { .None }
+    let (fetched, caught_up, zero): (Option<i64>, Option<i64>, Option<i64>) = if version < 1 { (.None, .None, .None) } else {
+        (.Some(1_797_752_972_000), .Some(1_797_752_972_001), .Some(0))
+    }
+    let listeners: Vec<QuorumListener> = if version < 2 { [] } else {
+        [QuorumListener { name: "A", host: "a", port: 9093 }, QuorumListener { name: "B", host: "::1", port: 65535 }]
+    }
+    Quorum {
+        leader: 3,
+        leader_epoch: 9,
+        committed: .Some(5_000_000_000),
+        voters: [
+            QuorumMember {
+                node_id: 1, directory_id: .None, end_offset: .None, last_fetch_ms: .None, last_caught_up_ms: .None,
+                listeners: [],
+            },
+            QuorumMember {
+                node_id: 3, directory_id: id.clone(), end_offset: .Some(5_000_000_002),
+                last_fetch_ms: fetched, last_caught_up_ms: caught_up,
+                listeners: move listeners,
+            },
+        ],
+        observers: [
+            QuorumMember {
+                node_id: 4, directory_id: move id, end_offset: .Some(0), last_fetch_ms: zero,
+                last_caught_up_ms: .None, listeners: [],
+            },
+        ],
+    }
+}
+
+/// An answer, v2, with these servers. Each of `nodes` has one address, with its `node_id` as the port.
+priv fn quorum_with(voters: [i32], observers: [(i32, [u8])], nodes: [u8]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x02")
+    write_bytes(mut w, METADATA_TOPIC)
+    w.push_bytes(b"\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01")
+    write_len(mut w, voters.len())
+    for id in voters { write_member(mut w, 2, id, NO_TOPIC_ID, [1, 1, 1]) }
+    write_len(mut w, observers.len())
+    for (id, directory) in observers { write_member(mut w, 2, id, directory, [1, 1, 1]) }
+    w.push_bytes(b"\x00\x00")
+    write_len(mut w, nodes.len())
+    for id in nodes {
+        write_i32(mut w, id.to_i32())
+        w.push_bytes(b"\x02\x02N\x02h\x00")
+        w.push_bytes([id])
+        w.push_bytes(b"\x00\x00")
+    }
+    write_no_tags(mut w)
+    with_id(w.view_of())
+}
+
+priv fn quorum_in(version: i16, frame: [u8]) -> Result<Quorum, Error> {
+    try { .Ok(decode_quorum(version, frame)?) } catch { e => .Err(e) }
+}
+
+priv fn unregister_in(frame: [u8]) -> Result<Option<AdminError>, Error> {
+    try { .Ok(decode_unregister_broker(frame)?) } catch { e => .Err(e) }
+}
+
+priv fn quorum_result(mut a: Admin) -> Result<Quorum, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.quorum()?) } catch { e => .Err(e) }
+}
+
+priv fn unregister_result(mut a: Admin, node_id: i32) -> Result<Option<AdminError>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.unregister_broker(node_id)?) } catch { e => .Err(e) }
+}
+
+test "the controllers in an answer" {
+    for version in 0..3i16 {
+        let frame = with_id(quorum_answer(version, 0, 0))
+        assert quorum_in(version, frame) == .Ok(quorum_of(version))
+        for n in 0..frame.len() { assert quorum_in(version, frame[0..n]) is .Err(_) }
+        // The error for the whole answer counts more.
+        assert quorum_in(version, with_id(quorum_answer(version, 31, 6))) == .Err(.Broker(31))
+        assert quorum_in(version, with_id(quorum_answer(version, 0, 6))) == .Err(.Broker(6))
+        assert quorum_in(version, with_id(quorum_answer(version, 0, 0, -1))) == .Err(.Broker(LEADER_NOT_AVAILABLE))
+        // A new leader does not know it yet.
+        assert quorum_in(version, with_id(quorum_answer(version, 0, 0, 3, -1))) is .Ok(q) && q.committed is .None
+        frame.push(0)
+        assert quorum_in(version, frame) == .Err(.Malformed)
+    }
+    // Kafka refuses the request, and there are no topics.
+    assert quorum_in(0, with_id(b"\x00\x00\x1f\x01\x00")) == .Err(.Broker(31))
+    assert quorum_in(2, with_id(b"\x00\x00\x1f\x03no\x01\x01\x00")) == .Err(.Broker(31))
+}
+
+test "wrong answers about the controllers" {
+    assert quorum_in(0, with_id(b"\x00\x00\x00\x01\x00")) == .Err(.Malformed)
+    let frame = with_id(quorum_answer(0, 0, 0))
+    // Another topic, and partition 1. The topic has 18 letters, from byte 9.
+    for at in [9u64, 31] {
+        let wrong = frame.clone()
+        wrong[at] = 1
+        assert quorum_in(0, wrong) == .Err(.Malformed)
+    }
+    // The partition two times, in one topic and in two topics.
+    let partition = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x09\x00\x00\x00\x00\x00\x00\x00\x05\x01\x01\x00"
+    for (topics, partitions) in [(1u64, 1u64), (1, 2), (2, 1)] {
+        let w = std.bytes.Bytes.new()
+        w.push_bytes(b"\x00\x00\x00")
+        write_len(mut w, topics)
+        for _ in 0..topics {
+            write_bytes(mut w, METADATA_TOPIC)
+            write_len(mut w, partitions)
+            for _ in 0..partitions { w.push_bytes(partition) }
+            write_no_tags(mut w)
+        }
+        write_no_tags(mut w)
+        assert quorum_in(0, with_id(w.view_of())) is .Ok(_) == (topics * partitions == 1)
+    }
+}
+
+test "the addresses of the controllers" {
+    // Kafka can send them in any order, and some can be missing. 2 and 9 are not voters.
+    let q = decode_quorum(2, quorum_with([5, 1, 7, 3], [], [7, 2, 9, 1, 5]))?
+    let found: Vec<(i32, u64, u16)> = []
+    for v in q.voters {
+        found.push((v.node_id, v.listeners.len(), if v.listeners.is_empty() { 0 } else { v.listeners[0].port }))
+    }
+    assert found == [(1, 1, 1), (3, 0, 0), (5, 1, 5), (7, 1, 7)]
+    // A right answer has each of them one time. If not, the copies of the addresses could need much memory.
+    assert quorum_in(2, quorum_with([1, 3, 1], [], [1])) == .Err(.Malformed)
+    assert quorum_in(2, quorum_with([1, 3], [], [3, 1, 3])) == .Err(.Malformed)
+    assert quorum_in(2, quorum_with([], [], [3])) is .Ok(_)
+}
+
+test "a broker that lost its disk" {
+    let (old, new) = ([2u8; 16], [1u8; 16])
+    // The old and the new one are both there for some minutes.
+    for both in [[(4i32, old[..]), (2, old[..]), (4, new[..])], [(4, new[..]), (4, old[..]), (2, old[..])]] {
+        let q = decode_quorum(2, quorum_with([1], both, []))?
+        let found: Vec<(i32, Option<str>)> = []
+        for o in q.observers { found.push((o.node_id, o.directory_id.clone())) }
+        let (first, second) = (std.enc.base64_str(new, .UrlNoPad), std.enc.base64_str(old, .UrlNoPad))
+        assert found == [(2, .Some(second.clone())), (4, .Some(first)), (4, .Some(second))]
+    }
+}
+
+test "ask the next controller" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // Only the leader can answer. This needs no wait.
+        for code in [NOT_LEADER, LEADER_NOT_AVAILABLE, NOT_CONTROLLER, REQUEST_TIMED_OUT] {
+            one.answer(quorum_answer(2, 0, code))
+            two.answer(quorum_answer(2, 0, 0))
+            let before = std.sys.Clock.now()
+            assert a.quorum()? == quorum_of(2) && std.sys.Clock.now() - before < 100_000_000
+            assert one.requests()?.len() == 1 && two.requests()?.len() == 1
+        }
+        // The election takes a moment, so it asks both again.
+        one.answer(quorum_answer(2, 0, NOT_LEADER))
+        two.answer(quorum_answer(2, 0, NOT_LEADER))
+        one.answer(quorum_answer(2, 0, NOT_LEADER))
+        two.answer(quorum_answer(2, 0, 0))
+        assert a.quorum()? == quorum_of(2)
+        assert one.requests()?.len() == 2 && two.requests()?.len() == 2
+        // The other one would say the same.
+        one.answer(quorum_answer(2, 31, 0))
+        assert quorum_result(mut a) == .Err(.Broker(31))
+        assert one.requests()?.len() == 1 && two.requests()?.is_empty()
+        // The first one is silent. Each one gets half of a try, and a try gets half of `timeout_ms`.
+        two.answer(quorum_answer(2, 0, 0))
+        let before = std.sys.Clock.now()
+        assert a.quorum()? == quorum_of(2) && std.sys.Clock.now() - before == 250_000_000
+        assert one.requests()?.len() == 1 && two.requests()?.len() == 1
+    }
+}
+
+test "a controller that works says more than a broken one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // The second one does not know this request. The first one is the leader after the election.
+        for api in mut a.cluster.peers[1].conn.apis { if api.api_key == DESCRIBE_QUORUM { api.min_version = 9 } }
+        one.answer(quorum_answer(2, 0, NOT_LEADER))
+        one.answer(quorum_answer(2, 0, 0))
+        assert a.quorum()? == quorum_of(2)
+        assert one.requests()?.len() == 2 && two.requests()?.is_empty()
+        // Nobody knows it, so a new try does not help.
+        for api in mut a.cluster.peers[0].conn.apis { if api.api_key == DESCRIBE_QUORUM { api.min_version = 9 } }
+        let before = std.sys.Clock.now()
+        assert quorum_result(mut a) == .Err(.UnsupportedVersion) && std.sys.Clock.now() - before < 100_000_000
+    }
+}
+
+test "the time of silent controllers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // Together, they need one half of the time. After that, there is a new try every 0.1 seconds.
+        let start = std.sys.Clock.now()
+        assert quorum_result(mut a) is .Err(_) && std.sys.Clock.now() - start == 900_000_000
+        assert one.requests()?.len() == 1 && two.requests()?.len() == 1
+    }
+}
+
+test "a controller that does not read now" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // This client is over a limit of the first one, for longer than one try. So the second one gets all its time.
+        a.cluster.peers[0].conn.quiet_until = std.sys.Clock.now() + 900_000_000
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 300_000_000 })
+        two.answer(quorum_answer(2, 0, 0))
+        assert a.quorum()? == quorum_of(2)
+        assert one.requests()?.is_empty() && two.requests()?.len() == 1
+    }
+}
+
+test "no controller answers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        // All are down for a moment, so there are new tries until the end.
+        let start = std.sys.Clock.now()
+        assert quorum_result(mut a) is .Err(.HostNotFound | .Io(_) | .TimedOut)
+        assert std.sys.Clock.now() - start == 900_000_000
+        // One does not know this request, and the other one is down. The first error says more.
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        for api in mut a.cluster.peers[0].conn.apis { if api.api_key == DESCRIBE_QUORUM { api.min_version = 9 } }
+        start = std.sys.Clock.now()
+        assert quorum_result(mut a) == .Err(.UnsupportedVersion) && std.sys.Clock.now() == start
+    }
+}
+
+test "get the controllers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        for (newest, version) in [(0i16, 0i16), (1, 1), (2, 2), (3, 2)] {
+            for api in mut a.cluster.peers[0].conn.apis {
+                if api.api_key == DESCRIBE_QUORUM { api.max_version = newest }
+            }
+            one.answer(quorum_answer(version, 0, 0))
+            assert a.quorum()? == quorum_of(version)
+            let sent = one.requests_with_version()?
+            let body = b"\x02\x13__cluster_metadata\x02\x00\x00\x00\x00\x00\x00\x00"
+            assert sent == [(DESCRIBE_QUORUM, version, body.to_vec())]
+        }
+        // This answer has no throttle time, and the next request is at once.
+        assert a.stats().throttle_ms == 0
+
+        // The voters elect a leader.
+        for code in [NOT_LEADER, LEADER_NOT_AVAILABLE, NOT_CONTROLLER, REQUEST_TIMED_OUT] {
+            one.answer(quorum_answer(2, 0, code))
+            one.answer(quorum_answer(2, code, 0))
+            one.answer(quorum_answer(2, 0, 0))
+            let before = std.sys.Clock.now()
+            assert a.quorum()? == quorum_of(2)
+            assert one.requests()?.len() == 3 && std.sys.Clock.now() - before >= 200_000_000
+        }
+        one.answer(quorum_answer(2, 31, 0))
+        assert quorum_result(mut a) == .Err(.Broker(31)) && one.requests()?.len() == 1
+        // There is no leader for a long time. The last try is before the end of `timeout_ms`.
+        for _ in 0..10 { one.answer(quorum_answer(2, 0, NOT_CONTROLLER)) }
+        let start = std.sys.Clock.now()
+        assert quorum_result(mut a) == .Err(.Broker(NOT_CONTROLLER))
+        assert one.requests()?.len() == 10 && std.sys.Clock.now() - start == 900_000_000
+        // Without an answer to the next try, the error says why.
+        one.answer(quorum_answer(2, 0, NOT_LEADER))
+        assert quorum_result(mut a) == .Err(.Broker(NOT_LEADER))
+    }
+}
+
+test "remove a broker" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+        assert unregister_result(mut a, 258) == .Ok(.None)
+        assert one.requests_with_version()? == [(UNREGISTER_BROKER, 0, b"\x00\x00\x01\x02\x00".to_vec())]
+        // All errors of Kafka are final, because it can have removed the broker.
+        for (code, message, body) in [
+            (102i16, "", b"\x00\x00\x00\x00\x00\x00\x66\x00\x00"),
+            (7, "", b"\x00\x00\x00\x00\x00\x00\x07\x00\x00"),
+            (41, "", b"\x00\x00\x00\x00\x00\x00\x29\x00\x00"),
+        ] {
+            one.answer(body)
+            assert unregister_result(mut a, 2) == .Ok(.Some(AdminError { code, message: message.clone() }))
+            assert one.requests()?.len() == 1
+        }
+        one.answer(b"\x00\x00\x00\x00\x00\x00\x1f\x03no\x00")
+        assert unregister_result(mut a, 2) == .Ok(.Some(AdminError { code: 31, message: "no" }))
+        assert unregister_result(mut a, -1) == .Err(.InvalidInput)
+        assert one.requests()?.len() == 1
+        // The answer is lost.
+        assert unregister_result(mut a, 2) == .Err(.TimedOut) && one.requests()?.len() == 1
+    }
+}
+
+test "answers for a removed broker that are cut or too long" {
+    let frame = with_id(b"\x00\x00\x00\x00\x00\x00\x1f\x03no\x00")
+    assert unregister_in(frame) is .Ok(.Some(_))
+    for n in 0..frame.len() { assert unregister_in(frame[0..n]) is .Err(_) }
+    frame.push(0)
+    assert unregister_in(frame) == .Err(.Malformed)
+}

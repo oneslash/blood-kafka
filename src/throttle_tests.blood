@@ -37,7 +37,7 @@ test "where the throttle time is" {
     assert throttle_time_in(FETCH, with_tag[4..]) == 258
     let after_code = response(7, b"\x00\x1d\x00\x00\x01\x02\x00\x00\x00\x00")
     assert throttle_time_in(OFFSET_DELETE, after_code[4..]) == 258
-    for api_key in [PRODUCE, API_VERSIONS, SASL_HANDSHAKE, SASL_AUTHENTICATE, WRITE_TXN_MARKERS] {
+    for api_key in [PRODUCE, API_VERSIONS, SASL_HANDSHAKE, SASL_AUTHENTICATE, WRITE_TXN_MARKERS, DESCRIBE_QUORUM] {
         assert throttle_time_in(api_key, usual[4..]) == 0
     }
     // Wrong answers.
