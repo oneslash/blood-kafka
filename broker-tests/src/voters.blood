@@ -29,7 +29,7 @@ priv fn test_voters(mut a: kafka.Admin)
     assert a.add_voter(2, OTHER_DIRECTORY, to_two)? is .Some(e) && e.code == UNSUPPORTED
     assert a.remove_voter(1, OTHER_DIRECTORY)? is .Some(e) && e.code == UNSUPPORTED
 
-    let _ = docker(["compose", "--profile", "voters", "up", "--detach", "--wait", "v1", "v2"])?
+    let _ = docker(["compose", "--profile", "voters", "up", "--detach", "--wait", "--force-recreate", "v1", "v2"])?
     change_voters(to_two)?
     let _ = docker(["compose", "--profile", "voters", "stop", "--timeout", "0", "v1", "v2"])?
 }
@@ -40,10 +40,10 @@ priv fn change_voters(to_two: [kafka.QuorumListener])
 {
     let b = open_admin("localhost:19090")?
     defer b.close()
+    let (one, two) = both_controllers(mut b)?
     // The controllers 2 and 1. They do not send a request to the leader, so the client must find it.
     let c = kafka.Admin.open(kafka.AdminConfig { hosts: ["127.0.0.1:19098", "127.0.0.1:19091"] })?
     defer c.close()
-    let (one, two) = both_controllers(mut b)?
     assert voters_of(b.quorum()?) == [1]
 
     // Kafka refuses all of these, and nothing changes.

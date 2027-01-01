@@ -679,7 +679,8 @@ for new in quorum.observers {
   new cluster has 1 if you format it without `controller.quorum.voters`, and with `--standalone` or
   `--initial-controllers`. Since Kafka 4.1, an old cluster can change: **first** call
   `upgrade_feature("kraft.version", 1)`, and only after that replace the setting `controller.quorum.voters` by
-  `controller.quorum.bootstrap.servers` on all servers. In the other order, the controllers do not find each other.
+  `controller.quorum.bootstrap.servers` on all servers, and restart them one by one. In the other order, the controllers
+  do not find each other.
 - `controller.quorum.bootstrap.servers` is in the file of each server, and these functions do not change it. Write all
   controllers there, and update it after a change, so that each server finds the leader, also after a restart.
 - Change one voter at a time. Remove a **broken** controller before you add the new one, because it counts as a voter
@@ -689,7 +690,8 @@ for new in quorum.observers {
   itself when it starts, so start it after you removed the broken one. A controller that still runs adds itself again
   after you removed it, so first turn the setting off and restart it. Do not stop it before you remove it, unless more
   than half of the voters still work without it.
-- The `hosts` of the config can also be the controllers, for example if all brokers are down.
+- The `hosts` of the config can also be the controllers, for example if all brokers are down. Do not mix brokers and
+  controllers there.
 - `add_voter` returns 7 if the new controller is down, or if it does not have all metadata yet. Wait a moment, and make
   the call again.
 - Other codes are 126 (there is a voter with this `node_id`), 127 (there is no such voter, or it is the last one), 42 (an

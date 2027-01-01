@@ -11,6 +11,7 @@ priv const CREATE_PARTITIONS: i16 = 37
 priv const DESCRIBE_CONFIGS: i16 = 32
 priv const INCREMENTAL_ALTER_CONFIGS: i16 = 44
 priv const NOT_CONTROLLER: i16 = 41
+priv const CLUSTER_NOT_ALLOWED: i16 = 31
 
 /// In the requests for settings.
 priv const TOPIC_RESOURCE: u8 = 2
@@ -19,6 +20,9 @@ priv const TOPIC_SOURCE: u8 = 1
 
 pub struct AdminConfig {
     /// Some brokers of the cluster, for example "localhost:9092" or "[::1]:9092".
+    ///
+    /// If all brokers are down, use the controllers, for example for `quorum` and `remove_voter`. They can do less than
+    /// brokers, so do not mix both.
     pub hosts: Vec<str>,
     pub connection: Config = Config {},
 }
@@ -251,13 +255,11 @@ fn Admin.ask_once(mut a: Admin, api_key: i16, min: i16, max: i16, body: [u8]) ->
     fails { Error }
 {
     let i = a.peer_for_change()?
+    let _ = a.cluster.peers[i].conn.work_ms()? // fails if there is no time for an answer
     a.cluster.peers[i].conn.ask(api_key, min, max, body)?
 }
 
 /// The index of an open connection for a request that is sent only one time. It has all the time that is left.
-///
-/// This is any broker, because a broker sends the request to the active controller. A controller does not do this. So if
-/// the `hosts` are controllers, this first finds the active one.
 fn Admin.peer_for_change(mut a: Admin) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -266,10 +268,7 @@ fn Admin.peer_for_change(mut a: Admin) -> u64
     let last: Option<Error> = .None
     loop {
         // Kafka did nothing until now, so all errors here are safe for a new try.
-        let found: Result<u64, Error> = try {
-            let i = a.open_peer(until)?
-            .Ok(if a.cluster.peers[i].conn.is_controller() { a.find_quorum(until)?.0 } else { i })
-        } catch { e => .Err(e) }
+        let found: Result<u64, Error> = try { .Ok(a.open_for_change(until)?) } catch { e => .Err(e) }
         match found {
             .Ok(i) => {
                 a.cluster.peers[i].conn.until = until
@@ -277,6 +276,28 @@ fn Admin.peer_for_change(mut a: Admin) -> u64
             }
             .Err(e) => wait_after(mut last, e, until)?
         }
+    }
+}
+
+/// Like `open_peer`, but for a change. This is any broker, because a broker sends the change to the active controller. A
+/// controller does not do this. So if the `hosts` are controllers, this finds the active one.
+fn Admin.open_for_change(mut a: Admin, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let i = a.open_peer(until)?
+    if !a.cluster.peers[i].conn.is_controller() { return i }
+    let found: Result<u64, Error> = try { .Ok(a.find_quorum(until)?.0) } catch { e => .Err(e) }
+    match found {
+        .Ok(active) => {
+            // The question took time, so this checks the connection again.
+            let address = a.cluster.peers[active].address.clone()
+            a.cluster.peer(address, end_of_try(until))?
+        }
+        // This user may not ask for the active one, but can still have the right for the change. Each controller says
+        // first if it has not.
+        .Err(.Broker(CLUSTER_NOT_ALLOWED)) => a.open_peer(until)?,
+        .Err(e) => fail e,
     }
 }
 

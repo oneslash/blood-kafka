@@ -195,10 +195,12 @@ test "a change goes to the active controller" {
         let lost: Result<Option<AdminError>, Error> = .Ok(.Some(AdminError { code: NOT_LEADER, message: "" }))
         assert remove_voter_result(mut a, 1, DIRECTORY) == lost
         assert asked_for(one)? == [DESCRIBE_QUORUM, REMOVE_RAFT_VOTER] && asked_for(two)?.is_empty()
-        // We may not see the leader.
+        // We may not see the leader, so the result is the answer to the change.
         one.answer(quorum_answer(2, 31, 0))
-        assert remove_voter_result(mut a, 1, DIRECTORY) == .Err(.Broker(31))
-        assert asked_for(one)? == [DESCRIBE_QUORUM] && asked_for(two)?.is_empty()
+        one.answer(voter_answer(31))
+        let refused: Result<Option<AdminError>, Error> = .Ok(.Some(AdminError { code: 31, message: "why" }))
+        assert remove_voter_result(mut a, 1, DIRECTORY) == refused
+        assert asked_for(one)? == [DESCRIBE_QUORUM, REMOVE_RAFT_VOTER] && asked_for(two)?.is_empty()
         // The change has all the time that is left, and not only the time of the question.
         one.answer(quorum_answer(2, 0, 0))
         let before = std.sys.Clock.now()
@@ -246,5 +248,58 @@ test "the connection breaks during a change of the voters" {
             assert result == .Err(.Closed)
             assert one.requests()?.len() == 1 && two.requests()?.is_empty()
         }
+    }
+}
+
+test "the connection to the active controller is too old for the change" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        becomes_controller(mut a, 0)
+        // The answer comes after the login ends.
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 50_000_000 })
+        one.answer(quorum_answer(2, 0, 0))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        a.cluster.peers[0].conn.login_until = std.sys.Clock.now() + 20_000_000
+        // There is no server for a new connection here. But the change did not go over the old one.
+        assert remove_voter_result(mut a, 1, DIRECTORY) is .Err(_)
+        assert asked_for(one)? == [DESCRIBE_QUORUM]
+    }
+}
+
+test "a setting for all brokers goes to the active controller" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        becomes_controller(mut a, 0)
+        becomes_controller(mut a, 1)
+        one.answer(quorum_answer(2, 0, NOT_LEADER))
+        two.answer(quorum_answer(2, 0, 0))
+        // The answer does not matter here.
+        let result: Result<Option<AdminError>, Error> = try {
+            .Ok(a.change_broker_settings(BrokerChange { broker: .None, set: [("log.cleaner.threads", "2")] })?)
+        } catch { e => .Err(e) }
+        assert result == .Err(.TimedOut)
+        assert asked_for(one)? == [DESCRIBE_QUORUM]
+        assert asked_for(two)? == [DESCRIBE_QUORUM, INCREMENTAL_ALTER_CONFIGS]
+    }
+}
+
+test "no time for the answer to a change" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        a.cluster.config.timeout_ms = 1
+        assert remove_voter_result(mut a, 1, DIRECTORY) == .Err(.TimedOut)
+        assert add_voter_result(mut a, 1, DIRECTORY, [voter_listener("C", "h", 1)]) == .Err(.TimedOut)
+        assert one.requests()?.is_empty()
     }
 }
