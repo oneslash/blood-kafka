@@ -124,7 +124,7 @@ priv fn login_ends(trusted: kafka.Tls)
     ] {
         let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
             hosts: ["localhost:${SECURE_PORT}"],
-            topics: [kafka.ConsumerTopic { name: "two-brokers" }],
+            topics: [kafka.ConsumerTopic { name: "idle" }],
             start: .Latest,
             group: .Some("secure"),
             connection: config.clone(),
@@ -144,7 +144,8 @@ priv fn login_ends(trusted: kafka.Tls)
         defer c.close()
 
         let _ = send_numbers(mut producer, "idle", 1, 10)?
-        assert consumer.poll()?.is_empty()
+        let count: u64 = 0
+        while count < 10 { for p in consumer.poll()? { count += p.records.len() } }
         consumer.commit()?
         let before = (
             consumer.stats().network.connections, producer.stats().network.connections, admin.stats().connections,
@@ -152,8 +153,10 @@ priv fn login_ends(trusted: kafka.Tls)
         for n in 2..4u64 {
             let end = std.sys.Clock.now() + 5 * SECOND / 2
             while std.sys.Clock.now() < end { assert consumer.poll()?.is_empty() }
-            consumer.commit()?
             let _ = send_numbers(mut producer, "idle", n * 10 - 9, n * 10)?
+            while count < n * 10 { for p in consumer.poll()? { count += p.records.len() } }
+            // This sends the new offsets.
+            consumer.commit()?
             let _ = admin.cluster_info()?
             let _ = c.metadata([])?
         }

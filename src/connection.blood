@@ -121,7 +121,7 @@ pub fn Connection.metadata(mut c: Connection, names: [str]) -> Metadata
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    c.renew_login()?
+    c.renew_login(1)?
     c.metadata_with(names, false)?
 }
 
@@ -147,7 +147,7 @@ pub fn Connection.produce(mut c: Connection, acks: Acks, topics: [ProduceTopicRe
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    c.renew_login()?
+    c.renew_login(1)?
     let wait_ms = c.timeout_ms
     let sent = c.send_produce("", acks, topics, wait_ms)?
     c.receive_produce("", sent)?
@@ -263,7 +263,7 @@ pub fn Connection.fetch(mut c: Connection, topics: [FetchTopicRequest], limits: 
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    c.renew_login()?
+    c.renew_login(1)?
     let sent = c.send_fetch(topics, limits, .ReadUncommitted)?
     c.receive_fetch(sent)?
 }
@@ -319,6 +319,8 @@ fn Connection.offsets_at(mut c: Connection, partitions: [PartitionOffset], isola
             wanted.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: NEXT_OFFSET })
         }
         ends = answers_for(partitions, c.list_offsets(wanted, isolation)?)?
+        // A new try logs in again.
+        c.check_before_send()?
     }
     let all = answers_for(partitions, c.list_offsets(partitions, isolation)?)?
     for n in 0..ends.len() { if all[n].error_code == 0 && all[n].offset < 0 { all[n] = ends[n].clone() } }
@@ -361,6 +363,8 @@ fn Connection.describe_groups(mut c: Connection, names: [str]) -> Vec<GroupDescr
     for name in names { if done.find_index({ d => d.group == name }) is .None { classic.push(name.clone()) } }
     if classic.is_empty() { return done }
 
+    // A new try logs in again.
+    c.check_before_send()?
     let version = common_version(c.apis, DESCRIBE_GROUPS, 5, 5)?
     let w = c.request(DESCRIBE_GROUPS, version)
     write_describe_groups(mut w, classic)
@@ -376,6 +380,7 @@ fn Connection.describe_groups(mut c: Connection, names: [str]) -> Vec<GroupDescr
     let has_share = found is .Some(_)
     if missing.is_empty() || !has_share { return done }
 
+    c.check_before_send()?
     let version = common_version(c.apis, SHARE_GROUP_DESCRIBE, 1, 1)?
     let w = c.request(SHARE_GROUP_DESCRIBE, version)
     write_describe_groups(mut w, missing)

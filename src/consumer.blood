@@ -1113,6 +1113,7 @@ priv fn Consumer.poll_once(mut c: Consumer, mut records: Vec<PartitionRecords>, 
     for (id, i) in peers {
         let topics = c.fetch_topics(id)
         try {
+            c.cluster.peers[i].conn.check_before_send()?
             sent.push((id, i, c.cluster.peers[i].conn.send_fetch(topics, limits, c.isolation)?))
         } catch { e => c.report(e, .None) }
     }

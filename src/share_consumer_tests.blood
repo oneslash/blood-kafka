@@ -939,6 +939,7 @@ test "one broker does not log in again" {
         // Broker 1 is silent. Broker 2 must log in too, or not, or its lock ends in this time.
         for (two_logs_in, lock_ms, want) in [
             (false, 10_000i32, [(0i32, Error.TimedOut)].to_vec()), (true, 10_000, [(0, .TimedOut)]),
+            // Without a lock, the login is not needed.
             (true, 200, [(0, .TimedOut), (1, .Broker(INVALID_RECORD_STATE))]), (false, 200, [(0, .TimedOut)]),
         ] {
             let c = share_consumer([0, 1])
@@ -958,10 +959,46 @@ test "one broker does not log in again" {
             two.answer(saved([(1, 0)]))
             let _ = two.requests()?
             assert not_committed(mut c) == want
-            let sent = two.requests()?
-            let is_sent = sent.len() > 0 && sent[sent.len() - 1].0 == SHARE_ACKNOWLEDGE
-            assert is_sent == (lock_ms == 10_000 || !two_logs_in)
+            let sent = api_keys(two)?
+            if lock_ms == 200 && two_logs_in {
+                assert sent.is_empty()
+            } else {
+                assert sent[sent.len() - 1] == SHARE_ACKNOWLEDGE
+            }
         }
+    }
+}
+
+test "the login ends while Kafka does not read the answers for the records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) is .Ok(_) && one.requests()?.len() == 1
+        ends_login(mut c.cluster, 0, 650)
+        // This is longer than the time that the login can use.
+        c.cluster.peers[0].conn.be_quiet(700)
+        one.accept_login(.Plain, 0)?
+        one.answer(saved([(0, 0)]))
+        let start = std.sys.Clock.now()
+        assert not_committed(mut c) == [] && ms_since(start) == 700
+        assert api_keys(one)? == [SASL_HANDSHAKE, SASL_AUTHENTICATE, SHARE_ACKNOWLEDGE]
+    }
+}
+
+test "the lock ends during a login that fails" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(share_fetched([(0, 0, records_from(10, 1)?, [lock(10, 10)])], 200))
+        assert taken(mut c) is .Ok(_)
+        ends_login(mut c.cluster, 0)
+        // The login is the reason, not the program.
+        assert not_committed(mut c) == [(0, .TimedOut)]
     }
 }
 

@@ -32,16 +32,19 @@ pub enum Mechanism {
 /// a second, and it closes the connection if the login is wrong. Some other brokers cannot do this at all.
 ///
 /// This needs some time, so do not call it between the requests to many brokers. All requests must have their answer.
-/// After an error, the connection is not usable, but if there was no time to send anything, nothing changes.
-fn Connection.renew_login(mut c: Connection)
+/// First, this waits until Kafka reads requests again. Then the login is one of `steps` that have the time until
+/// `c.until`. After an error, the connection is not usable, but if there was no time to send anything, nothing changes.
+fn Connection.renew_login(mut c: Connection, steps: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
     if !c.needs_login() { return }
     let .Some(login) = c.login.clone() else { return }
+    if !c.usable { fail .Closed }
+    wait_for_broker(c.quiet_until, c.deadline(0))?
     let (until, requests) = (c.until, c.requests)
-    // All steps together.
-    c.until = c.deadline(0)
+    // All requests of the login together.
+    c.until = std.num.min(share(until, steps), c.deadline(0))
     let problem: Option<Error> = try {
         c.log_in(login)?
         .None
@@ -53,8 +56,10 @@ fn Connection.renew_login(mut c: Connection)
     }
 }
 
-/// The login ends soon, or it is over.
-fn Connection.needs_login(c: Connection) -> bool needs { std.sys.Clock } { std.sys.Clock.now() >= c.login_until }
+/// The login ends soon, or it is over. This looks at the time when Kafka reads the next request.
+fn Connection.needs_login(c: Connection) -> bool needs { std.sys.Clock } {
+    std.num.max(std.sys.Clock.now(), c.quiet_until) >= c.login_until
+}
 
 fn Connection.log_in(mut c: Connection, login: Login)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }

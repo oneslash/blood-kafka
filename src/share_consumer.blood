@@ -638,6 +638,7 @@ priv fn ShareConsumer.fetch_once(mut c: ShareConsumer, mut records: Vec<SharedRe
         for p in c.cluster.peers[i].session.partitions { if !wanted.contains(p) { forgotten.push(p) } }
         let epoch = c.cluster.peers[i].session.epoch
         try {
+            c.cluster.peers[i].conn.check_before_send()?
             let s = c.cluster.peers[i].conn.send_share_fetch(
                 c.group, c.member.id, epoch, limits, wanted, forgotten,
             )?
@@ -842,9 +843,9 @@ priv fn ShareConsumer.send_once(mut c: ShareConsumer, all: [Held], rest: Acknowl
             continue
         }
         let number = all[n].session
+        if sessions.find_index({ s => s.2 == number }) is .Some(_) { continue }
         let needs_login = c.session_peer(number) is .Some(i) && c.cluster.peers[i].conn.needs_login()
-        let s = (std.num.max(c.session_quiet_until(number), now), needs_login, number)
-        if !sessions.contains(s) { sessions.push(s) }
+        sessions.push((std.num.max(c.session_quiet_until(number), now), needs_login, number))
     }
     // The brokers that do not read requests now are last. A new login can also need some time.
     sessions.sort_by { x, y => x.cmp(y) }
@@ -855,22 +856,30 @@ priv fn ShareConsumer.send_once(mut c: ShareConsumer, all: [Held], rest: Acknowl
         let (_, _, number) = sessions[at]
         let .Some(i) = c.session_peer(number) else { continue }
         // Do not check if the connection was idle for too long: on a new one, the locks would be gone.
-        c.cluster.peers[i].conn.until = share(until, sessions.len() - at + 1)
-        let ready: Result<(), Error> = try { .Ok(c.cluster.peers[i].conn.renew_login()?) } catch { e => .Err(e) }
         c.cluster.peers[i].conn.until = until
+        let before = std.sys.Clock.now()
+        let has_lock = all.find_index({ h => h.session == number && h.until > before }) is .Some(_)
+        let problem: Option<Error> = try {
+            if has_lock { c.cluster.peers[i].conn.renew_login(sessions.len() - at + 1)? }
+            .None
+        } catch { e => .Some(e) }
         // The logins can need more time than the locks have.
         let start = std.sys.Clock.now()
         for n in 0..all.len() {
             if all[n].session != number || all[n].until <= now { continue }
-            if all[n].until <= start { results[n] = .Err(.Broker(INVALID_RECORD_STATE)) }
+            if problem is .Some(e) {
+                results[n] = .Err(e)
+            } else if all[n].until <= start {
+                results[n] = .Err(.Broker(INVALID_RECORD_STATE))
+            }
         }
+        if problem is .Some(_) { continue }
         let mine: Vec<AckPartition> = []
         for h in all { if h.session == number && h.until > start { add_answers(mut mine, h, rest, renew) } }
         if mine.is_empty() { continue }
         for n in 0..mine.len() { mine[n].ranges = joined(mine[n].ranges) }
         let epoch = c.cluster.peers[i].session.epoch
         try {
-            ready?
             let s = c.cluster.peers[i].conn.send_share_acknowledge(c.group, c.member.id, epoch, renew, mine)?
             sent.push((number, i, s, start))
         } catch { e => {

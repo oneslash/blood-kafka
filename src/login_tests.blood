@@ -8,7 +8,7 @@ priv const LOGIN_APIS: [u8; 29] =
 /// No error, and one mechanism.
 priv const HANDSHAKE_OK: [u8; 13] = b"\x00\x00\x00\x00\x00\x01\x00\x05PLAIN"
 
-/// The nonce of the first login, from the simulated random bytes and the ID of its second request.
+/// The nonce of the first login, from the simulated random bytes and the number of its second request.
 priv const FIXED_NONCE: str = "ZXZvJJuQYOiEl6xk7LPnPdFeLToDHwJm"
 
 /// A SaslAuthenticate answer without an error and without a time limit.
@@ -85,7 +85,7 @@ priv fn logged_in(mechanism: Mechanism, lifetime_ms: i64) -> (Connection, FakeBr
     (move c, move b)
 }
 
-/// The fixed random bytes and the ID of this request give this nonce.
+/// The fixed random bytes and the number of this request, from 0, give this nonce.
 priv fn nonce_of(request: i32) -> str needs { std.sys.Random } {
     let secret = random_bytes(32) ?? []
     std.enc.base64_str(std.crypto.hmac_sha256(secret, "${request}")[0..24], .Standard)
@@ -374,7 +374,147 @@ test "a cancelled task does not connect again after a login" {
                 waiting.join_ok()
             }
             assert errors == [.Closed] && ms_since(before) < 5000
-            assert one.requests()?.len() == 1 && c.stats.failed_connections == 0
+            assert one.requests()?.len() == 1 && c.stats.failed_connections == 0 && c.peers.is_empty()
+        }
+    }
+}
+
+test "the login ends while Kafka does not read the connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let (c, b) = logged_in(.Plain, 2000)?
+        defer c.close()
+        defer b.close()
+        let _ = b.requests()?
+        std.sim.Env.advance(std.time.millis(1700))
+        let start = std.sys.Clock.now()
+        c.be_quiet(99)
+        assert !c.needs_login()
+        c.be_quiet(100)
+        assert c.needs_login()
+        b.accept_login(.Plain, 0)?
+        b.answer(EMPTY_METADATA)
+        let _ = c.metadata([])?
+        assert ms_since(start) == 100 && api_keys(b)? == [SASL_HANDSHAKE, SASL_AUTHENTICATE, METADATA]
+        // A closed connection does not wait.
+        c.login_until = 0
+        c.be_quiet(100)
+        c.usable = false
+        assert request_error(mut c) == .Some(.Closed) && ms_since(start) == 100
+    }
+}
+
+/// Broker 2 needs 300 ms for two logins. In this time, the login on broker 1 ends, after the last look at it. Then
+/// broker 2 has these answers.
+priv fn slow_logins(mut c: Cluster, mut two: FakeBroker, answers: [Vec<u8>])
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.NetCtrl }
+    fails { Error }
+{
+    ends_login(mut c, 0, 200)
+    ends_login(mut c, 1)
+    std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 150_000_000 })
+    two.accept_login(.Plain, 1)?
+    std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 300_000_000 })
+    two.accept_login(.Plain, 0)?
+    for a in answers { two.answer(a) }
+    std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+}
+
+test "poll does not ask a broker if the login ended" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Latest, .None)
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        slow_logins(mut c.cluster, mut two, [fetched([(1, 0, records_from(20, 1)?)]), fetched([(1, 0, [])])])?
+        // The next try logs in on the same connection.
+        one.accept_login(.Plain, 0)?
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        one.answer(fetched([(0, 0, records_from(10, 1)?)]))
+        let start = std.sys.Clock.now()
+        assert poll_summary(mut c) == .Ok([(1, 20, 1), (0, 10, 1)]) && ms_since(start) == 300
+        assert two.requests()?.len() == 6
+        assert api_keys(one)? == [SASL_HANDSHAKE, SASL_AUTHENTICATE, METADATA, FETCH]
+    }
+}
+
+test "a share consumer keeps the session if the login ended" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0, 1])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        one.answer(work(0, 10, 1)?)
+        two.answer(work(1, 20, 1)?)
+        assert taken(mut c) is .Ok(_) && one.requests()?.len() == 1 && two.requests()?.len() == 1
+        slow_logins(mut c.cluster, mut two, [work(1, 21, 1)?, work(1, 22, 1)?])?
+        one.accept_login(.Plain, 0)?
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        one.answer(work(0, 11, 1)?)
+        let number = c.cluster.peers[0].session.number
+        assert taken(mut c) == .Ok([(1, 21, 1), (0, 11, 1), (1, 22, 1)])
+        // The first record of broker 1 still has its lock.
+        assert api_keys(one)? == [SASL_HANDSHAKE, SASL_AUTHENTICATE, METADATA, SHARE_FETCH]
+        assert c.cluster.peers[0].session.number == number
+        one.answer(saved([(0, 0)]))
+        two.answer(saved([(1, 0)]))
+        assert not_committed(mut c) == [] && c.stats.accepted == 5
+    }
+}
+
+test "a question to all brokers does not go to a broker where the login ended" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        a.cluster.config.timeout_ms = 4000
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        slow_logins(mut a.cluster, mut two, [listed(0, []), listed(0, [])])?
+        one.accept_login(.Plain, 0)?
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        one.answer(listed(0, [("b", "classic")]))
+        assert a.groups()? == [listing("b", "classic")]
+        assert api_keys(one)? == [METADATA, SASL_HANDSHAKE, SASL_AUTHENTICATE, METADATA, LIST_GROUPS]
+        assert two.requests()?.len() == 6
+    }
+}
+
+test "the login ends between two questions to the same broker" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let classic = classic_groups([("s", 0, "Dead", "", .None)])
+        let describe = [coordinators([("s", 1, 0)]), new_groups(1, [("s", 69)]), classic, share_described([("s", 0)])]
+        let find = [metadata_with(TOPIC_ID, [1]), found([(0, 0, 90)]), found([(0, 0, -1)])]
+        // The number of questions before the login ends.
+        for (finds, count) in [(true, 2u64), (false, 2), (false, 3)] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            a.cluster.peers[0].conn.apis.push(ApiRange { api_key: SHARE_GROUP_DESCRIBE, min_version: 1, max_version: 1 })
+            ends_login(mut a.cluster, 0, 200)
+            let answers = if finds { find.to_vec() } else { describe.to_vec() }
+            for n in 0..count {
+                if n == count - 1 { std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 200_000_000 }) }
+                one.answer(answers[n])
+            }
+            // All questions again, on the same connection.
+            one.accept_login(.Plain, 0)?
+            for x in answers { one.answer(x) }
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            if finds {
+                assert a.find_offsets(["t"], .Time(0))? == [at("t", 0, 90)]
+            } else {
+                assert a.describe_groups(["s"])?[0].error is .None
+            }
+            let sent = api_keys(one)?
+            assert sent.len() == count + 2 + answers.len()
+            assert sent[count] == SASL_HANDSHAKE && sent[count + 1] == SASL_AUTHENTICATE
         }
     }
 }
