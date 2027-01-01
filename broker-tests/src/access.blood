@@ -145,6 +145,12 @@ priv fn test_access(trusted: kafka.Tls)
     }
     // Everybody can see them.
     assert bob.features()?.len() >= 1
+    // Kafka 3.8 does not have this.
+    let directory = "AAECAwQFBgcICQoLDA0ODw"
+    if !std.text.starts_with(version, "3.8.") {
+        assert bob.remove_voter(1, directory)? is .Some(e) && e.code == CLUSTER_NOT_ALLOWED
+        assert bob.add_voter(2, directory, [controller_at("v2")])? is .Some(e) && e.code == CLUSTER_NOT_ALLOWED
+    }
     let no_quotas: Option<kafka.Error> = try {
         let _ = bob.quotas()?
         .None

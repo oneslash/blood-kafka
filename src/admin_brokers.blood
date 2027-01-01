@@ -159,10 +159,13 @@ fn Admin.change_settings_of(
     let last: Option<Error> = .None
     loop {
         // Kafka did nothing until now, so all errors here are safe for a new try.
-        let found: Result<u64, Error> = try { .Ok(a.open_broker(broker, until)?) } catch { e => .Err(e) }
+        let found: Result<u64, Error> = try {
+            .Ok(if broker is .None { a.open_for_change(until)? } else { a.open_broker(broker, until)? })
+        } catch { e => .Err(e) }
         match found {
             .Ok(i) => {
                 a.cluster.peers[i].conn.until = until
+                let _ = a.cluster.peers[i].conn.work_ms()? // fails if there is no time for an answer
                 let frame = a.cluster.peers[i].conn.ask(INCREMENTAL_ALTER_CONFIGS, 1, 1, w.view_of())?
                 return decode_broker_change(kind, name, frame)?
             }

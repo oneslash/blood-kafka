@@ -49,8 +49,8 @@ clean_up() {
             sleep 1
         done
     fi
-    if [ "$status" -ne 0 ]; then docker compose logs --tail 50; fi
-    docker compose down --timeout 0
+    if [ "$status" -ne 0 ]; then docker compose --profile voters logs --tail 50; fi
+    docker compose --profile voters down --timeout 0
     exit "$status"
 }
 
