@@ -643,13 +643,13 @@ fn Consumer.prepare(mut c: Consumer)
     while true {
         // A coordinator that does not answer leaves time to find the new one.
         let try_until = end_of_try(until)
-        let heartbeat_at = c.member.heartbeat_at
+        let was_member = c.member.epoch > JOIN
         let done: Result<(), Error> = try {
             .Ok(if c.share { c.follow_group(try_until)? } else { c.load_saved_offsets(mut positions, try_until)? })
         } catch { e => .Err(e) }
         let .Err(e) = done else { break }
-        // The group works now, so its older code is not the reason.
-        if c.member.heartbeat_at != heartbeat_at { last = .None }
+        // It joined the group in this try, or lost its place, so an older code is not the reason.
+        if (c.member.epoch > JOIN) != was_member { last = .None }
         c.prepare_read_again(mut last, e, until)?
     }
     // `follow_group` has newer metadata.

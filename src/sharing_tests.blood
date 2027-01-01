@@ -483,6 +483,24 @@ test "open returns the code of the last step only" {
             assert error is .Some(e) && (e == .Broker(code)) == is_after
             assert one.requests()?.len() == 5
         }
+
+        // A usual heartbeat while the consumer waits for an open transaction.
+        let c = sharing(.Latest, [])
+        defer c.close()
+        c.member = member(2, [], [0])
+        c.member.heartbeat_at = deadline_after(50)
+        c.first_partitions = []
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        for _ in 0..2 { one.answer(metadata_with(TOPIC_ID, [1, 1])) }
+        one.answer(offsets_answer(OFFSET_FETCH, [(0, UNSTABLE_OFFSET_COMMIT, -1)]))
+        one.answer(assigned(2, [0]))
+        let error: Option<Error> = try {
+            c.prepare()?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.Broker(UNSTABLE_OFFSET_COMMIT))
+        assert c.member.heartbeat_at > deadline_after(3000) && one.requests()?.len() == 5
     }
 }
 
