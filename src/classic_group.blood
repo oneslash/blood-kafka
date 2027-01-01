@@ -298,13 +298,13 @@ priv fn topics_of(members: [Subscription]) -> Vec<str> {
     all
 }
 
-/// Chooses between the old and the new way. A member with an ID stays in the old way, also after an update of the
-/// brokers.
+/// Chooses between the old and the new way. A member that Kafka can have stays in the old way, also after an update of
+/// the brokers.
 fn Consumer.choose_way(mut c: Consumer, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    if c.member.is_classic && (c.only_classic || !c.member.id.is_empty()) { return }
+    if c.member.is_classic && (c.only_classic || !c.member.id.is_empty() || c.member.is_joining) { return }
     let i = c.member_peer(until)?
     let is_classic = !c.cluster.peers[i].conn.has_new_groups()
     if is_classic == c.member.is_classic { return }

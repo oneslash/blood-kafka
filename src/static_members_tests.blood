@@ -333,7 +333,11 @@ test "Kafka refuses the second join, and can still have the first one" {
                 two.answer(coordinator_is(1))
                 two.answer(join_refused(code))
                 std.sys.Clock.sleep(std.time.millis(100))
-                let _ = poll_error(mut c)
+                let error = poll_error(mut c)
+                assert if is_group_moving(.Broker(code)) { error is .None } else {
+                    error == .Some(PollError { error: .Broker(code), partition: .None })
+                }
+                assert c.joining is .None && c.member.is_fenced == (code == FENCED_INSTANCE_ID)
             }
             assert keys_of(two)?.len() == 2 * codes.len() && c.member.must_leave(true) == is_open
         }
@@ -345,6 +349,27 @@ test "Kafka refuses the second join, and can still have the first one" {
         one.answer(join_refused(NOT_COORDINATOR))
         c.limits.max_wait_ms = 0
         assert poll_error(mut c) is .None && !c.member.must_leave(true)
+        assert c.joining is .None && keys_of(one)? == [JOIN_GROUP]
+    }
+}
+
+test "a member that Kafka can have stays in the old way" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for is_joining in [true, false] {
+            let c = static_classic(JOIN, "", [])
+            defer c.close()
+            c.only_classic = false
+            c.member.is_joining = is_joining
+            // This broker has the new way.
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            c.choose_way(deadline_after(1_000))?
+            assert c.member.is_classic == is_joining && c.member.must_leave(true) == is_joining
+        }
+        // Then another consumer has the instance ID, and it must keep it.
+        let m = Member.new_classic(instance())
+        m.is_joining = true
+        assert m.lost_place(.Broker(FENCED_INSTANCE_ID)) && m.is_fenced && !m.must_leave(true)
     }
 }
 
