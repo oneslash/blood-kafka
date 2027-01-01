@@ -26,8 +26,8 @@ without C libraries. It has a producer, a consumer and an admin client.
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
-- **Kafka versions**: CI tests it with Kafka 3.8.1, 4.0.0 and 4.4.0, all with KRaft. Clusters with ZooKeeper are not
-  tested.
+- **Kafka versions**: CI tests it with Kafka 3.8.1, 3.9.1, 4.0.0, 4.1.1, 4.2.0 and 4.4.0, all with KRaft. Clusters with
+  ZooKeeper are not tested.
 
 Not supported: TLS 1.2, client certificates, OAuth and Kerberos.
 
@@ -93,8 +93,8 @@ pub fn main()
   longer.
 - After a temporary problem, for example if a broker stops, `send` tries again until this time ends.
   Kafka does not store the records two times. This needs `acks: .All`, which is the default.
-- After an error like `Closed` or `TimedOut`, Kafka can have the records. If you call `send` with them
-  again, Kafka can have them two times.
+- After an error like `Closed`, `TimedOut` or `Broker(-1)`, Kafka can have the records. If you call `send` with them
+  again, Kafka can have them two times. The docs of `SendResult.offset` have all these codes.
 
 ## Send in a transaction
 
@@ -183,8 +183,9 @@ pub fn main()
 }
 ```
 
-- `push` does not wait for Kafka. If Kafka does not store the record, `run` calls your function with it.
-  If the queue is full, `push` waits for free space.
+- `push` does not wait for Kafka. If the record does not get an offset, `run` calls your function with it. After some
+  errors, Kafka can have the record: `SendResult.offset` lists these errors. If the queue
+  is full, `push` waits for free space.
 - `send` waits until Kafka has the record, and returns its partition and offset. It is fast if many
   tasks call it at the same time.
 - `flush` waits until there is a result for all records before it, and fails if a `push` failed since
@@ -363,6 +364,8 @@ fn do_job(job: [u8]) -> bool needs { std.sys.Stdio } {
 - If producers use transactions, a share group also gets the records of transactions that were aborted or are still
   open. If you do not want this, set `share.isolation.level` to `read_committed` for the group.
 - `close` gives all records without a `commit` back to Kafka at once.
+- If your brokers end each login after some time (`connections.max.reauth.ms`), this can happen while you work on
+  records. Then `commit` fails with `Closed`, and the group gets these records again.
 - The admin client shows [how much work is left](#offsets-of-a-share-group), and can make the group read records again.
 
 ## Read, process and write exactly once
@@ -465,9 +468,9 @@ pub fn main()
   happen. `add_partitions` and `change_settings` have this too.
 - `delete_records([kafka.RecordsBefore { topic: "orders", partition: 0, offset: .Some(1000) }])` deletes all records
   before this offset. With `.None`, it deletes all records that the partition has now. This cannot be undone. Each
-  partition has its own result, also if a broker does not answer. After an error like `TimedOut` or `Closed`, Kafka can
-  have deleted the records. Then the same call again is safe with an offset, but with `.None` it can delete newer
-  records.
+  partition has its own result, also if a broker does not answer. After an error like `TimedOut`, `Closed` or `Broker(7)`,
+  Kafka can have deleted the records: `DeletedRecords.error` lists these errors. Then the same call again is safe with an
+  offset, if the topic is still the same one. With `.None`, it can delete newer records.
 - `metadata(["orders"])` returns the partitions of a topic, with their leader and the brokers that have a copy.
   `metadata([])` returns all topics.
 - `topic_settings(["orders"])` returns all settings of a topic. `is_own` is true if the topic has its own value and
@@ -528,8 +531,8 @@ for r in admin.set_group_offsets("billing", start)? {
   But Kafka does not know the consumers without `share_partitions`, and their next commit replaces your change.
 - For one partition, use `[kafka.GroupOffset { topic: "orders", partition: 0, offset: 100 }]`. The other partitions stay
   as they are. A group that does not exist is created.
-- After an error like `TimedOut` or `Closed`, Kafka can have saved or deleted the offsets. Look at `group_offsets`
-  to see it.
+- After an error like `TimedOut` or `Closed`, or if a result has the code -1, 7, 15 or 16, Kafka can have saved or
+  deleted the offsets. Look at `group_offsets` to see it.
 - `delete_group_offsets("billing", ["old-orders"])` deletes the saved offsets of a topic that the group does not read any
   more. This cannot be undone. Each partition has its own result. The error is `Broker(86)` if a member of the group
   still reads the topic, and `Broker(68)` for all topics if the members are not consumers, for example in Kafka Connect.
@@ -580,8 +583,8 @@ for s in admin.group_settings("billing")? {
 ```
 
 - The settings with `consumer.` are for consumers with `share_partitions`, and for Java consumers with
-  `group.protocol=consumer`. Kafka does not use them for other consumers. Those with `share.` are for
-  [share groups](#share-groups).
+  `group.protocol=consumer`. Kafka does not use them for other consumers, or in the old way to share partitions. Those
+  with `share.` are for [share groups](#share-groups).
 - `group_settings` returns all settings. Those without `is_own` have the default of the brokers.
 - The group does not need to exist, and its settings stay if you delete the group. To remove them, use `reset`.
 - The result is an error if Kafka refuses the change, for example with 40 for an unknown name or a wrong value. The

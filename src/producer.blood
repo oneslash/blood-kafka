@@ -5,6 +5,7 @@ priv const NOT_LEADER: i16 = 6
 priv const REQUEST_TIMED_OUT: i16 = 7
 priv const NOT_ENOUGH_REPLICAS: i16 = 19
 priv const NOT_ENOUGH_REPLICAS_AFTER_APPEND: i16 = 20
+priv const DUPLICATE_SEQUENCE_NUMBER: i16 = 46
 priv const KAFKA_STORAGE_ERROR: i16 = 56
 priv const UNKNOWN_TOPIC_ID: i16 = 100
 
@@ -70,6 +71,10 @@ pub struct SendResult {
     /// in Kafka.
     pub records: Vec<u64>,
     /// The offset of the first record. The others follow it without gaps.
+    ///
+    /// After these errors, Kafka can have the records: each error that is not `Broker`, and `Broker` with the codes -1,
+    /// 7, 20, 46 and 56. In rare cases, this is also true for 3 and 6, if the leader moves while it waits for the other
+    /// brokers with a copy.
     pub offset: Result<i64, Error>,
 }
 
@@ -84,7 +89,7 @@ priv struct ProducerTopic {
 }
 
 /// The records for one partition, as one record batch.
-priv struct Batch {
+struct Batch {
     topic: Topic,
     partition: i32,
     /// The `node_id` of the leader, or -1.
@@ -172,8 +177,8 @@ pub fn Producer.close(move p: Producer)
 /// does not store the records two times. With `.Leader`, it tries again only if Kafka surely does not
 /// have the records.
 ///
-/// After an error like `Closed` or `TimedOut`, you cannot know if Kafka has the records. If you give
-/// them to `send` again, they are new records for Kafka, also with `.All`.
+/// After an error like `Closed`, `TimedOut` or `Broker(-1)`, you cannot know if Kafka has the records. See
+/// `SendResult.offset`. If you give them to `send` again, they are new records for Kafka, also with `.All`.
 ///
 /// With a `transactional_id`, the first `send` after `open`, `commit` or `abort` starts a transaction. After
 /// an error in a transaction, also in one of the results, `send` and `commit` fail with this error until you
@@ -606,26 +611,34 @@ priv fn requests(batches: [Batch], mine: [u64]) -> Vec<ProduceTopicRequest> {
     topics
 }
 
-priv fn Batch.use_answer(mut b: Batch, r: ProduceResponse) {
+fn Batch.use_answer(mut b: Batch, r: ProduceResponse) {
+    let found: Vec<(i16, i64)> = []
     for t in r.topics {
         if !t.key.matches(b.topic) { continue }
-        for p in t.partitions {
-            if p.partition != b.partition { continue }
-            if p.error_code == 0 {
-                b.result = .Ok(p.base_offset)
-                b.done = true
-                return
-            }
-            let unknown = match p.error_code {
-                REQUEST_TIMED_OUT | NOT_ENOUGH_REPLICAS_AFTER_APPEND => true, // Not all replicas have them.
-                KAFKA_STORAGE_ERROR => true, // The disk failed before or after it stored them.
-                // With an offset, the leader had the records before the error, so a new leader can also
-                // have them.
-                _ => p.base_offset >= 0,
-            }
-            b.failed(.Broker(p.error_code), unknown)
-            return
-        }
+        for p in t.partitions { if p.partition == b.partition { found.push((p.error_code, p.base_offset)) } }
     }
-    b.failed(.Malformed, true) // no answer for this partition
+    // No answer for this partition, or more than one.
+    if found.len() != 1 {
+        b.failed(.Malformed, true)
+        return
+    }
+    let (code, offset) = found[0]
+    if code == 0 && offset < 0 {
+        b.failed(.Malformed, true)
+        return
+    }
+    if code == 0 {
+        b.result = .Ok(offset)
+        b.done = true
+        return
+    }
+    let unknown = match code {
+        REQUEST_TIMED_OUT | NOT_ENOUGH_REPLICAS_AFTER_APPEND => true, // Not all replicas have them.
+        KAFKA_STORAGE_ERROR => true, // The disk failed before or after it stored them.
+        UNKNOWN_SERVER_ERROR => true, // The broker does not say what failed, or when.
+        DUPLICATE_SEQUENCE_NUMBER => true, // Kafka has a batch with this number.
+        // With an offset, the leader had the records before the error, so a new leader can also have them.
+        _ => offset >= 0,
+    }
+    b.failed(.Broker(code), unknown)
 }

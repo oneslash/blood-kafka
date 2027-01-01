@@ -136,8 +136,7 @@ fn Connection.metadata_with(mut c: Connection, names: [str], only_brokers: bool)
 /// Sends record batches. This broker must be the leader of all the partitions.
 ///
 /// Each partition has its own error code. After an error of the connection, you cannot know if
-/// Kafka has the records. The same is true for some error codes of a partition: with `.All`, a time
-/// limit (7) or too few replicas (20) can mean that the leader has the records.
+/// Kafka has the records. The same is true for some error codes of a partition, see `SendResult.offset`.
 pub fn Connection.produce(mut c: Connection, acks: Acks, topics: [ProduceTopicRequest]) -> ProduceResponse
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
