@@ -948,6 +948,13 @@ fn ShareConsumer.close_sessions(mut c: ShareConsumer, until: u64) needs { std.sy
 /// partitions now. Then Kafka closes the session at once, and it has only a limited number of them. A request would do
 /// the same, but `poll` would wait for a broker that does not answer.
 priv fn ShareConsumer.drop_old_sessions(mut c: ShareConsumer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let count = c.cluster.peers.len()
+    for n in 0..count {
+        // `drop_peer` moves the last one to this place.
+        let i = count - 1 - n
+        // After an error. The locks are gone for us, but Kafka keeps the session as long as the connection is open.
+        if !c.cluster.peers[i].conn.usable { c.cluster.drop_peer(i) }
+    }
     // Maybe the old leader is also the new one.
     if c.partitions.find_index({ p => p.leader < 0 && is_share_moving(p.no_leader) }) is .Some(_) { return }
     let leaders = c.leaders()
@@ -955,7 +962,6 @@ priv fn ShareConsumer.drop_old_sessions(mut c: ShareConsumer) needs { std.sys.Ne
     for n in c.cluster.nodes { if leaders.contains(n.id) { used.push(n.address.clone()) } }
     let count = c.cluster.peers.len()
     for n in 0..count {
-        // `drop_peer` moves the last one to this place.
         let i = count - 1 - n
         let number = c.cluster.peers[i].session.number
         if number == 0 || used.contains(c.cluster.peers[i].address) { continue }

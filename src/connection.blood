@@ -346,7 +346,7 @@ fn Connection.describe_groups(mut c: Connection, names: [str]) -> Vec<GroupDescr
         let version = common_version(c.apis, CONSUMER_GROUP_DESCRIBE, 0, 1)?
         let w = c.request(CONSUMER_GROUP_DESCRIBE, version)
         write_describe_groups(mut w, names)
-        done = new_groups_in(decode_consumer_groups(version, c.round_trip(move w, 0)?)?)
+        done = new_groups_in(decode_new_groups(CONSUMER_GROUP_DESCRIBE, version, c.round_trip(move w, 0)?)?)
     }
     let classic: Vec<str> = []
     for name in names { if done.find_index({ d => d.group == name }) is .None { classic.push(name.clone()) } }
@@ -355,7 +355,21 @@ fn Connection.describe_groups(mut c: Connection, names: [str]) -> Vec<GroupDescr
     let version = common_version(c.apis, DESCRIBE_GROUPS, 5, 5)?
     let w = c.request(DESCRIBE_GROUPS, version)
     write_describe_groups(mut w, classic)
-    for d in move decode_classic_groups(c.round_trip(move w, 0)?)? { done.push(move d) }
+    let missing: Vec<str> = []
+    for d in move decode_classic_groups(c.round_trip(move w, 0)?)? {
+        if d.error is .Some(e) && e.code == GROUP_ID_NOT_FOUND { missing.push(d.group.clone()) }
+        done.push(move d)
+    }
+    // Kafka 4.0 has another version of this request, which is only for tests.
+    let has_share = c.apis.find_index({ api => api.api_key == SHARE_GROUP_DESCRIBE && api.max_version >= 1 }) is .Some(_)
+    if missing.is_empty() || !has_share { return done }
+
+    let version = common_version(c.apis, SHARE_GROUP_DESCRIBE, 1, 1)?
+    let w = c.request(SHARE_GROUP_DESCRIBE, version)
+    write_describe_groups(mut w, missing)
+    let shared = new_groups_in(decode_new_groups(SHARE_GROUP_DESCRIBE, version, c.round_trip(move w, 0)?)?)
+    done.retain { d => shared.find_index({ s => s.group == d.group }) is .None }
+    for d in move shared { done.push(move d) }
     done
 }
 

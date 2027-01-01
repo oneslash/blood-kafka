@@ -11,13 +11,14 @@ pub struct GroupOffset {
     pub offset: i64,
 }
 
-/// From `Admin.set_group_offsets` and `Admin.delete_group_offsets`.
+/// From `Admin.set_group_offsets`, `Admin.delete_group_offsets` and `Admin.set_share_group_offsets`.
 @derive(Eq, Show)
 pub struct GroupOffsetResult {
     pub topic: str,
     pub partition: i32,
     /// `.None` if it worked. For example `Broker(25)` if the group has members, or `Broker(3)` if the partition does
-    /// not exist. For a delete, `Broker(86)` if a member of the group reads the topic.
+    /// not exist. For a delete, `Broker(86)` if a member of the group reads the topic. For a share group, `Broker(68)`
+    /// if it has members.
     ///
     /// After `Broker(-1)`, `Broker(7)`, `Broker(15)` or `Broker(16)`, Kafka can have made the change.
     pub error: Option<Error>,
@@ -27,7 +28,7 @@ pub struct GroupOffsetResult {
 /// list. So the list is empty for a group that does not exist. Kafka also leaves out topics that you may not see.
 ///
 /// The offsets of an open transaction are not in the list yet, only the older ones. This is not for groups of the kind
-/// "share": their list is always empty.
+/// "share", see `share_group_offsets`: here, their list is always empty.
 pub fn Admin.group_offsets(mut a: Admin, group: str) -> Vec<GroupOffset>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -69,6 +70,14 @@ pub fn Admin.set_group_offsets(mut a: Admin, group: str, offsets: [GroupOffset])
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    let wanted = wanted_offsets(offsets)?
+    if wanted.is_empty() { return [] }
+    let until = a.until()
+    a.change_offsets(group, wanted, .Save, until)?
+}
+
+/// Each partition can be there only one time.
+priv fn wanted_offsets(offsets: [GroupOffset]) -> Vec<PartitionOffset> fails { Error } {
     let wanted: Vec<PartitionOffset> = []
     for o in offsets {
         if o.partition < 0 || o.offset < 0 { fail .InvalidInput }
@@ -78,9 +87,7 @@ pub fn Admin.set_group_offsets(mut a: Admin, group: str, offsets: [GroupOffset])
         let topic = Topic { name: o.topic.clone(), id: NO_TOPIC_ID }
         wanted.push(PartitionOffset { topic: move topic, partition: o.partition, offset: o.offset })
     }
-    if wanted.is_empty() { return [] }
-    let until = a.until()
-    a.change_offsets(group, wanted, .Save, until)?
+    wanted
 }
 
 /// Deletes all saved offsets of a group for these topics, for example if the group does not read a topic any more. This
@@ -90,8 +97,8 @@ pub fn Admin.set_group_offsets(mut a: Admin, group: str, offsets: [GroupOffset])
 /// consumer without `share_partitions` is not a member, so first stop it: its next commit saves an offset again. If the
 /// members are not consumers, for example in Kafka Connect, Kafka refuses all topics with `Broker(68)`.
 ///
-/// This function first reads the offsets, like `group_offsets`, and then deletes them. It does not delete an offset that
-/// is only in an open transaction, or the first offset of a partition if it comes during the call.
+/// This function first reads the offsets, like `group_offsets`, and then deletes them. It does not delete an offset
+/// that is only in an open transaction, or the first offset of a partition if it comes during the call.
 ///
 /// Returns one result for each offset that it found, sorted by topic and partition. So the list is empty if the group
 /// does not exist, if it has no offsets for these topics, or if you may not see the topics. If another program deletes
@@ -125,10 +132,13 @@ pub fn Admin.delete_group_offsets(mut a: Admin, group: str, topics: [str]) -> Ve
 priv enum OffsetChange {
     Save,
     Delete,
+    /// The same for share groups. A delete is for all partitions of a topic.
+    SaveShare,
+    DeleteShare,
 }
 
 /// One result for each partition in `wanted`, in the same order.
-priv fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset], change: OffsetChange, until: u64)
+fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset], change: OffsetChange, until: u64)
     -> Vec<GroupOffsetResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -141,15 +151,31 @@ priv fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset]
         match found {
             .Ok(i) => {
                 a.cluster.peers[i].conn.until = until
+                // Share groups have a code for the group. The same codes for a partition are from another broker, which
+                // has the offsets. Then Kafka already started the change.
+                let group_code: Option<i16> = .None
                 let answers = match change {
                     .Save => a.cluster.peers[i].conn.offset_commit(group, .None, wanted)?,
                     .Delete => a.cluster.peers[i].conn.offset_delete(group, wanted)?,
+                    .SaveShare => {
+                        let (code, all) = a.cluster.peers[i].conn.set_share_offsets(group, wanted)?
+                        group_code = .Some(code)
+                        all
+                    }
+                    .DeleteShare => {
+                        let (code, all) = a.cluster.peers[i].conn.delete_share_offsets(group, wanted)?
+                        group_code = .Some(code)
+                        all
+                    }
                 }
                 let results = offset_results(wanted, answers)?
                 // Not after 7 and 15: Kafka uses them if it needed too much time, and it can still make the change.
-                let moving = results.find_index({ r =>
-                    r.error is .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS | NOT_COORDINATOR))
-                }) is .Some(_)
+                let moving = match group_code {
+                    .Some(code) => code == COORDINATOR_LOAD_IN_PROGRESS || code == NOT_COORDINATOR,
+                    .None => results.find_index({ r =>
+                        r.error is .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS | NOT_COORDINATOR))
+                    }) is .Some(_),
+                }
                 for n in 0..answered.len() {
                     results[n].error = error_of_change(answered[n].error, results[n].error, change)
                 }
@@ -169,10 +195,12 @@ priv fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset]
 
 /// The result after one more answer. If Kafka can have made the change before, a code that only refuses the new try
 /// would hide this. But 7 and 15 mean the same, and after a delete, 69 means that the group and its offsets are gone.
+/// For a share group, 3 also means that there are no offsets.
 priv fn error_of_change(earlier: Option<Error>, now: Option<Error>, change: OffsetChange) -> Option<Error> {
     let says_more = match now {
         .None | .Some(.Broker(REQUEST_TIMED_OUT | COORDINATOR_NOT_AVAILABLE)) => true,
-        .Some(.Broker(GROUP_ID_NOT_FOUND)) => change is .Delete,
+        .Some(.Broker(GROUP_ID_NOT_FOUND)) => change is .Delete | .DeleteShare,
+        .Some(.Broker(UNKNOWN_TOPIC_OR_PARTITION)) => change is .DeleteShare,
         _ => false,
     }
     if can_be_done(earlier) && !says_more { earlier } else { now }
@@ -277,7 +305,7 @@ priv fn temporary(e: Error) -> Error fails { Error } {
 }
 
 /// The index of an open connection to the coordinator of the group. The next request has the time of one try.
-priv fn Admin.coordinator_peer(mut a: Admin, group: str, until: u64) -> u64
+fn Admin.coordinator_peer(mut a: Admin, group: str, until: u64) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {

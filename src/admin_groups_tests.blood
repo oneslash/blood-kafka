@@ -162,7 +162,7 @@ priv fn describe_error(mut a: Admin, names: [str]) -> Option<Error>
 priv fn groups_in(api_key: i16, version: i16, frame: [u8]) -> Result<Vec<GroupDescription>, Error> {
     try {
         .Ok(match api_key {
-            CONSUMER_GROUP_DESCRIBE => decode_consumer_groups(version, frame)?,
+            CONSUMER_GROUP_DESCRIBE => decode_new_groups(CONSUMER_GROUP_DESCRIBE, version, frame)?,
             DESCRIBE_GROUPS => decode_classic_groups(frame)?,
             DELETE_GROUPS => {
                 let _ = decode_delete_groups(frame)?
@@ -205,7 +205,7 @@ test "the answers about groups" {
 
     for version in [0i16, 1] {
         let frame = frame_of(CONSUMER_GROUP_DESCRIBE, version, new_groups(version, [("a", 0), ("b", 30)]))
-        assert decode_consumer_groups(version, frame)? == [new_group("a"), refused_group("b", 30, "why")]
+        assert decode_new_groups(CONSUMER_GROUP_DESCRIBE, version, frame)? == [new_group("a"), refused_group("b", 30, "why")]
     }
 
     let frame = frame_of(DELETE_GROUPS, 2, deleted([("a", 0), ("b", NON_EMPTY_GROUP)]))

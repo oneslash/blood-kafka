@@ -1,0 +1,465 @@
+/// Tests for the functions of the admin client for share groups.
+namespace kafka
+
+/// DescribeShareGroupOffsets for the group "g". For each partition its topic, the offset, the lag and the error code.
+priv fn share_progress(version: i16, group_code: i16, partitions: [(str, i32, i64, i64, i16)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x02\x02g")
+    write_len(mut w, partitions.len())
+    for (topic, partition, offset, lag, code) in partitions {
+        write_bytes(mut w, topic)
+        w.push_bytes(TOPIC_ID)
+        write_len(mut w, 1)
+        write_i32(mut w, partition)
+        write_i64(mut w, offset)
+        write_i32(mut w, 4) // leader epoch
+        if version >= 1 { write_i64(mut w, lag) }
+        write_i16(mut w, code)
+        if code == 0 { write_null(mut w) } else { write_bytes(mut w, "why") }
+        write_no_tags(mut w)
+        write_no_tags(mut w)
+    }
+    write_i16(mut w, group_code)
+    if group_code == 0 { write_null(mut w) } else { write_bytes(mut w, "why") }
+    write_no_tags(mut w)
+    group_answer(w)
+}
+
+/// AlterShareGroupOffsets. For each partition its topic and the error code.
+priv fn share_set(group_code: i16, partitions: [(str, i32, i16)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_i16(mut w, group_code)
+    write_null(mut w)
+    write_len(mut w, partitions.len())
+    for (topic, partition, code) in partitions {
+        write_bytes(mut w, topic)
+        w.push_bytes(TOPIC_ID)
+        write_len(mut w, 1)
+        write_i32(mut w, partition)
+        write_i16(mut w, code)
+        if code == 0 { write_null(mut w) } else { write_bytes(mut w, "why") }
+        write_no_tags(mut w)
+        write_no_tags(mut w)
+    }
+    group_answer(w)
+}
+
+/// DeleteShareGroupOffsets. For each topic the error code.
+priv fn share_deleted(group_code: i16, topics: [(str, i16)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_i16(mut w, group_code)
+    write_null(mut w)
+    write_len(mut w, topics.len())
+    for (topic, code) in topics {
+        write_bytes(mut w, topic)
+        w.push_bytes(TOPIC_ID)
+        write_i16(mut w, code)
+        if code == 0 { write_null(mut w) } else { write_bytes(mut w, "why") }
+        write_no_tags(mut w)
+    }
+    group_answer(w)
+}
+
+/// ShareGroupDescribe. Each group without an error has one member.
+priv fn share_described(groups: [(str, i16)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_len(mut w, groups.len())
+    for (name, code) in groups {
+        write_i16(mut w, code)
+        if code == 0 { write_null(mut w) } else { write_bytes(mut w, "why") }
+        write_bytes(mut w, name)
+        write_bytes(mut w, if code == 0 { "Stable" } else { "" })
+        w.push_bytes(b"\x00\x00\x00\x07\x00\x00\x00\x07\x07simple")
+        if code != 0 {
+            write_len(mut w, 0)
+        } else {
+            // The member "m1" with rack "r", epoch 7, client "me", and it wants the topic "t". It has partition 1 of it.
+            w.push_bytes(b"\x02\x03m1\x02r\x00\x00\x00\x07\x03me\x03/h\x02\x02t\x02")
+            w.push_bytes(TOPIC_ID)
+            w.push_bytes(b"\x02t\x02\x00\x00\x00\x01\x00\x00\x00")
+        }
+        w.push_bytes(b"\x80\x00\x00\x00\x00")
+    }
+    group_answer(w)
+}
+
+priv fn progress(topic: str, partition: i32, offset: Option<i64>, lag: Option<i64>) -> ShareGroupOffset {
+    ShareGroupOffset { topic: topic.clone(), partition, offset, lag }
+}
+
+priv fn topic_change(topic: str, code: i16) -> GroupTopicResult {
+    GroupTopicResult { topic: topic.clone(), error: if code == 0 { .None } else { .Some(.Broker(code)) } }
+}
+
+priv fn share_read_error(mut a: Admin) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let _ = a.share_group_offsets("g")?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn share_set_error(mut a: Admin, offsets: [GroupOffset]) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let _ = a.set_share_group_offsets("g", offsets)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn share_delete_error(mut a: Admin, topics: [str]) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let _ = a.delete_share_group_offsets("g", topics)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+/// `api_key` selects the decoder.
+priv fn share_group_problem(api_key: i16, version: i16, frame: [u8]) -> Option<Error> {
+    try {
+        match api_key {
+            DESCRIBE_SHARE_OFFSETS => { let _ = decode_share_offsets(version, "g", frame)? }
+            SHARE_GROUP_DESCRIBE => { let _ = decode_new_groups(api_key, version, frame)? }
+            _ => { let _ = decode_share_change(api_key, [], frame)? }
+        }
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "answers about share groups that are cut or too long" {
+    for (api_key, version, body) in [
+        (DESCRIBE_SHARE_OFFSETS, 0i16, share_progress(0, 0, [("t", 0, 5, 0, 0)])),
+        (DESCRIBE_SHARE_OFFSETS, 1, share_progress(1, 0, [("t", 0, 5, 1, 0)])),
+        (ALTER_SHARE_OFFSETS, 0, share_set(0, [("t", 0, 3)])),
+        (DELETE_SHARE_OFFSETS, 0, share_deleted(0, [("t", 3)])),
+        (SHARE_GROUP_DESCRIBE, 1, share_described([("g", 0), ("h", 69)])),
+    ] {
+        let frame = b"\x00\x00\x00\x07".to_vec()
+        for b in body { frame.push(b) }
+        assert share_group_problem(api_key, version, frame) is .None
+        for n in 0..frame.len() { assert share_group_problem(api_key, version, frame[0..n]) is .Some(_) }
+        frame.push(0)
+        assert share_group_problem(api_key, version, frame) == .Some(.Malformed)
+    }
+}
+
+test "how far a share group is" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        one.answer(coordinators([("g", 2, 0)]))
+        // Kafka has no order. -1 is no offset, or no lag.
+        two.answer(share_progress(1, 0, [
+            ("u", 0, 7, 0, 0), ("t", 10, 5_000_000_000, -1, 0), ("t", 2, 0, 3, 0), ("t", 3, -1, -1, 0), ("t", 4, -1, 9, 0),
+        ]))
+        assert a.share_group_offsets("g")? == [
+            progress("t", 2, .Some(0), .Some(3)),
+            progress("t", 3, .None, .None),
+            progress("t", 4, .None, .None),
+            progress("t", 10, .Some(5_000_000_000), .None),
+            progress("u", 0, .Some(7), .Some(0)),
+        ]
+        assert one.requests()?.len() == 1
+        // One group and all topics.
+        assert two.requests_with_version()? == [(DESCRIBE_SHARE_OFFSETS, 1, b"\x02\x02g\x00\x00\x00".to_vec())]
+
+        // This group does not exist.
+        one.answer(coordinators([("g", 2, 0)]))
+        two.answer(share_progress(1, 0, []))
+        assert a.share_group_offsets("g")?.is_empty()
+        // Kafka 4.1 does not know the lag.
+        for i in 0..a.cluster.peers[1].conn.apis.len() {
+            if a.cluster.peers[1].conn.apis[i].api_key == DESCRIBE_SHARE_OFFSETS { a.cluster.peers[1].conn.apis[i].max_version = 0 }
+        }
+        one.answer(coordinators([("g", 2, 0)]))
+        two.answer(share_progress(0, 0, [("t", 0, 5, 1, 0)]))
+        assert a.share_group_offsets("g")? == [progress("t", 0, .Some(5), .None)]
+        assert two.requests_with_version()?[1].1 == 0
+    }
+}
+
+test "errors for the offsets of a share group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // 35: share groups are turned off.
+        for code in [30i16, 35] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_progress(1, code, []))
+            assert share_read_error(mut a) == .Some(.Broker(code))
+        }
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(share_progress(1, 0, [("t", 0, 0, 0, 29), ("t", 1, 5, 0, 0)]))
+        assert share_read_error(mut a) == .Some(.Broker(29))
+        assert one.requests()?.len() == 6 && two.requests()?.is_empty()
+
+        // The group moves to broker 2, or the leader of a partition moves.
+        for (group_code, code) in [(NOT_COORDINATOR, 0i16), (COORDINATOR_LOAD_IN_PROGRESS, 0), (0, NOT_LEADER)] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_progress(1, group_code, [("t", 0, 5, 0, code)]))
+            one.answer(coordinators([("g", 2, 0)]))
+            two.answer(share_progress(1, 0, [("t", 0, 5, 1, 0)]))
+            let start = std.sys.Clock.now()
+            assert a.share_group_offsets("g")? == [progress("t", 0, .Some(5), .Some(1))]
+            assert std.sys.Clock.now() - start >= 100_000_000
+            assert one.requests()?.len() == 3 && two.requests()?.len() == 1
+        }
+        // Not this group, two groups, and none. Only this is wrong in the first two.
+        for body in [b"\x02\x02h\x01\x00\x00\x00\x00".to_vec(), b"\x03\x02g\x01\x00\x00\x00\x00".to_vec(), b"\x01".to_vec()] {
+            let w = std.bytes.Bytes.new()
+            w.push_bytes(body)
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(group_answer(w))
+            assert share_read_error(mut a) == .Some(.Malformed)
+        }
+        // Without time for a new try, the error says why.
+        let _ = one.requests()?
+        a.cluster.config.timeout_ms = 90
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(share_progress(1, 0, [("t", 0, 5, 0, NOT_LEADER)]))
+        assert share_read_error(mut a) == .Some(.Broker(NOT_LEADER))
+        assert one.requests()?.len() == 2
+        // The same if nobody answers the new try.
+        a.cluster.config.timeout_ms = 300
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(share_progress(1, 0, [("t", 0, 5, 0, NOT_LEADER)]))
+        assert share_read_error(mut a) == .Some(.Broker(NOT_LEADER))
+        assert one.requests()?.len() == 3
+    }
+}
+
+test "set the offsets of a share group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        one.answer(coordinators([("g", 2, 0)]))
+        two.answer(share_set(0, [("u", 0, 3), ("t", 1, 124), ("t", 0, 0)]))
+        let results = a.set_share_group_offsets("g", [at("t", 0, 5), at("u", 0, 0), at("t", 1, 6)])?
+        assert results == [change("t", 0, 0), change("u", 0, 3), change("t", 1, 124)]
+        assert one.requests()?.len() == 1
+        let body = b"\x02g\x03\x02t\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x06\x00\x00\x02u\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        assert two.requests_with_version()? == [(ALTER_SHARE_OFFSETS, 0, body.to_vec())]
+
+        // The group has members, or it is not a share group. After 7 and 15, Kafka can still do it.
+        for code in [NON_EMPTY_GROUP, GROUP_ID_NOT_FOUND, REQUEST_TIMED_OUT, COORDINATOR_NOT_AVAILABLE] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_set(code, []))
+            let results = a.set_share_group_offsets("g", [at("t", 0, 5), at("t", 1, 5)])?
+            assert results == [change("t", 0, code), change("t", 1, code)]
+            assert one.requests()?.len() == 2
+        }
+        // The code for the group counts, also if there is a list.
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(share_set(NON_EMPTY_GROUP, [("t", 0, 0)]))
+        assert a.set_share_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, NON_EMPTY_GROUP)]
+        let _ = one.requests()?
+
+        for wrong in [at("t", -1, 5), at("t", 0, -1)] { assert share_set_error(mut a, [wrong.clone()]) == .Some(.InvalidInput) }
+        assert share_set_error(mut a, [at("t", 0, 5), at("t", 0, 6)]) == .Some(.InvalidInput)
+        assert a.set_share_group_offsets("g", [])?.is_empty()
+        assert one.requests()?.is_empty()
+        for answer in [
+            share_set(0, [("t", 0, 0)]),
+            share_set(0, [("t", 0, 0), ("t", 2, 0)]),
+            share_set(0, [("t", 0, 0), ("u", 1, 0)]),
+            share_set(0, [("t", 0, 0), ("t", 1, 0), ("t", 2, 0)]),
+        ] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(answer)
+            assert share_set_error(mut a, [at("t", 0, 5), at("t", 1, 5)]) == .Some(.Malformed)
+        }
+    }
+}
+
+test "delete the offsets of a share group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        one.answer(coordinators([("g", 2, 0)]))
+        // Kafka does not list a topic if it has nothing for the group.
+        two.answer(share_deleted(0, [("u", 29), ("t", 0)]))
+        let results = a.delete_share_group_offsets("g", ["t", "u", "x", "t"])?
+        assert results == [topic_change("t", 0), topic_change("u", 29), topic_change("x", 3), topic_change("t", 0)]
+        assert one.requests()?.len() == 1
+        let body = b"\x02g\x04\x02t\x00\x02u\x00\x02x\x00\x00"
+        assert two.requests_with_version()? == [(DELETE_SHARE_OFFSETS, 0, body.to_vec())]
+
+        for code in [NON_EMPTY_GROUP, GROUP_ID_NOT_FOUND, REQUEST_TIMED_OUT, COORDINATOR_NOT_AVAILABLE] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_deleted(code, []))
+            assert a.delete_share_group_offsets("g", ["t", "u"])? == [topic_change("t", code), topic_change("u", code)]
+            assert one.requests()?.len() == 2
+        }
+        assert a.delete_share_group_offsets("g", [])?.is_empty()
+        assert one.requests()?.is_empty()
+        // A topic that nobody asked for, and one that is there two times.
+        for answer in [share_deleted(0, [("y", 0)]), share_deleted(0, [("t", 0), ("t", 0)])] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(answer)
+            assert share_delete_error(mut a, ["t"]) == .Some(.Malformed)
+        }
+    }
+}
+
+test "new tries to change a share group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        for code in [COORDINATOR_LOAD_IN_PROGRESS, NOT_COORDINATOR] {
+            // The coordinator did not start the change.
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_set(code, []))
+            one.answer(coordinators([("g", 2, 0)]))
+            two.answer(share_set(0, [("t", 0, 0)]))
+            assert a.set_share_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, 0)]
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_deleted(code, []))
+            one.answer(coordinators([("g", 2, 0)]))
+            two.answer(share_deleted(0, [("t", 0)]))
+            assert a.delete_share_group_offsets("g", ["t"])? == [topic_change("t", 0)]
+            assert one.requests()?.len() == 6 && two.requests()?.len() == 2
+
+            // The same code for a partition or a topic: the change can be done, so there is no new try.
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_set(0, [("t", 0, code), ("t", 1, 0)]))
+            let results = a.set_share_group_offsets("g", [at("t", 0, 5), at("t", 1, 5)])?
+            assert results == [change("t", 0, code), change("t", 1, 0)]
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_deleted(0, [("t", code)]))
+            assert a.delete_share_group_offsets("g", ["t"])? == [topic_change("t", code)]
+            assert one.requests()?.len() == 4
+        }
+        // After 16, the first broker can have made the change. The new try must not hide this. But if there are no
+        // offsets any more, a delete is done.
+        for (code, set_code, delete_code) in [
+            (NON_EMPTY_GROUP, NOT_COORDINATOR, NOT_COORDINATOR),
+            (GROUP_ID_NOT_FOUND, NOT_COORDINATOR, GROUP_ID_NOT_FOUND),
+            (REQUEST_TIMED_OUT, REQUEST_TIMED_OUT, REQUEST_TIMED_OUT),
+        ] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_set(NOT_COORDINATOR, []))
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_set(code, []))
+            assert a.set_share_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, set_code)]
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_deleted(NOT_COORDINATOR, []))
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_deleted(code, []))
+            assert a.delete_share_group_offsets("g", ["t"])? == [topic_change("t", delete_code)]
+        }
+        for (code, set_code, delete_code) in [(UNKNOWN_TOPIC_OR_PARTITION, NOT_COORDINATOR, UNKNOWN_TOPIC_OR_PARTITION)] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_set(NOT_COORDINATOR, []))
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_set(0, [("t", 0, code)]))
+            assert a.set_share_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, set_code)]
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_deleted(NOT_COORDINATOR, []))
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(share_deleted(0, [("t", code)]))
+            assert a.delete_share_group_offsets("g", ["t"])? == [topic_change("t", delete_code)]
+        }
+    }
+}
+
+test "a lost answer for a change of a share group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for deletes in [false, true] {
+            let a = admin()
+            defer a.close()
+            let one = fake_broker(mut a.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut a.cluster, 2)?
+            defer two.close()
+            // Broker 1 gets the request but does not answer, and there is time for a new try.
+            a.cluster.peers[0].conn.timeout_ms = 200
+            one.answer(coordinators([("g", 1, 0)]))
+            two.answer(coordinators([("g", 2, 0)]))
+            two.answer(if deletes { share_deleted(0, [("t", 0)]) } else { share_set(0, [("t", 0, 0)]) })
+            // Kafka can have made the change, so it is not sent again.
+            let error = if deletes { share_delete_error(mut a, ["t"]) } else { share_set_error(mut a, [at("t", 0, 5)]) }
+            assert error == .Some(.TimedOut)
+            assert one.requests()?.len() == 2 && two.requests()?.is_empty()
+        }
+    }
+}
+
+test "describe a share group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        a.cluster.peers[0].conn.apis.push(ApiRange { api_key: SHARE_GROUP_DESCRIBE, min_version: 1, max_version: 1 })
+        one.answer(coordinators([("c", 1, 0), ("s", 1, 0), ("x", 1, 0), ("y", 1, 0)]))
+        one.answer(new_groups(1, [("c", 0), ("s", 69), ("x", 69), ("y", 69)]))
+        one.answer(classic_groups([
+            ("s", 0, "Dead", "", .None), ("x", 0, "Dead", "", .None), ("y", 0, "Dead", "", .None),
+        ]))
+        one.answer(share_described([("s", 0), ("x", 69), ("y", 30)]))
+        let shared = with_member("s", .None, [MemberTopic { topic: "t", partitions: [1] }])
+        assert a.describe_groups(["s", "c", "x", "y"])? == [
+            shared.clone(), new_group("c"), refused_group("x", 69, ""), refused_group("y", 30, "why"),
+        ]
+        let sent = one.requests_with_version()?
+        // Only the groups that nobody knows yet.
+        assert sent.len() == 4 && sent[3] == (SHARE_GROUP_DESCRIBE, 1, names_body(["s", "x", "y"], true))
+
+        // Share groups are turned off.
+        one.answer(coordinators([("x", 1, 0)]))
+        one.answer(new_groups(1, [("x", 69)]))
+        one.answer(classic_groups([("x", 0, "Dead", "", .None)]))
+        one.answer(share_described([("x", 35)]))
+        assert a.describe_groups(["x"])? == [refused_group("x", 69, "")]
+        // No missing group, so there is no question about share groups.
+        let _ = one.requests()?
+        one.answer(coordinators([("k", 1, 0)]))
+        one.answer(new_groups(1, [("k", 69)]))
+        one.answer(classic_groups([("k", 0, "Empty", "", .None)]))
+        assert a.describe_groups(["k"])?[0].state == "Empty" && one.requests()?.len() == 3
+        // You may not see this group, which is not the same as missing.
+        one.answer(coordinators([("z", 1, 0)]))
+        one.answer(new_groups(1, [("z", 69)]))
+        one.answer(classic_groups([("z", 30, "", "", .None)]))
+        assert a.describe_groups(["z"])?[0].error is .Some(e) && e.code == 30 && one.requests()?.len() == 3
+        // A newer Kafka can have a version that this library does not know.
+        let last = a.cluster.peers[0].conn.apis.len() - 1
+        a.cluster.peers[0].conn.apis[last].max_version = 2
+        one.answer(coordinators([("s", 1, 0)]))
+        one.answer(new_groups(1, [("s", 69)]))
+        one.answer(classic_groups([("s", 0, "Dead", "", .None)]))
+        one.answer(share_described([("s", 0)]))
+        assert a.describe_groups(["s"])? == [shared]
+        assert one.requests_with_version()?[3].1 == 1
+        // Kafka 4.0 has only a version for tests.
+        a.cluster.peers[0].conn.apis[last] = ApiRange { api_key: SHARE_GROUP_DESCRIBE, min_version: 0, max_version: 0 }
+        one.answer(coordinators([("x", 1, 0)]))
+        one.answer(new_groups(1, [("x", 69)]))
+        one.answer(classic_groups([("x", 0, "Dead", "", .None)]))
+        assert a.describe_groups(["x"])? == [refused_group("x", 69, "")] && one.requests()?.len() == 3
+    }
+}

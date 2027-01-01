@@ -5,6 +5,7 @@ priv const DESCRIBE_GROUPS: i16 = 15
 priv const LIST_GROUPS: i16 = 16
 priv const DELETE_GROUPS: i16 = 42
 priv const CONSUMER_GROUP_DESCRIBE: i16 = 69
+priv const SHARE_GROUP_DESCRIBE: i16 = 77
 
 /// The state of a classic group that does not exist.
 priv const DEAD: str = "Dead"
@@ -82,7 +83,7 @@ pub fn Admin.groups(mut a: Admin) -> Vec<GroupListing>
 }
 
 /// Gets the state and the members of these groups. The order is the same as in `names`, and each group has its own
-/// error. This is only for groups of consumers and other classic groups, not for the kind "share" or "streams".
+/// error. This is for groups of consumers, other classic groups and share groups, but not for the kind "streams".
 pub fn Admin.describe_groups(mut a: Admin, names: [str]) -> Vec<GroupDescription>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -324,7 +325,7 @@ priv fn decode_list_groups(frame: [u8]) -> Vec<GroupListing> fails { Error } {
     all
 }
 
-/// Request body of ConsumerGroupDescribe v0 and v1, and of DescribeGroups v5.
+/// Request body of ConsumerGroupDescribe v0 and v1, of ShareGroupDescribe v1, and of DescribeGroups v5.
 priv fn write_describe_groups(mut w: std.bytes.Bytes, names: [str]) {
     write_len(mut w, names.len())
     for name in names { write_bytes(mut w, name) }
@@ -332,8 +333,9 @@ priv fn write_describe_groups(mut w: std.bytes.Bytes, names: [str]) {
     write_no_tags(mut w)
 }
 
-/// The answer to ConsumerGroupDescribe, v0 and v1.
-priv fn decode_consumer_groups(version: i16, frame: [u8]) -> Vec<GroupDescription> fails { Error } {
+/// The answer to ConsumerGroupDescribe, v0 and v1, and to ShareGroupDescribe, v1.
+priv fn decode_new_groups(api_key: i16, version: i16, frame: [u8]) -> Vec<GroupDescription> fails { Error } {
+    let is_share = api_key == SHARE_GROUP_DESCRIBE
     let r = std.bytes.Reader.new(frame)
     skip_header(mut r)?
     let all: Vec<GroupDescription> = []
@@ -348,17 +350,17 @@ priv fn decode_consumer_groups(version: i16, frame: [u8]) -> Vec<GroupDescriptio
         let members: Vec<GroupMember> = []
         for _ in 0..read_len(mut r)? {
             let id = read_string(frame, mut r)?
-            let instance_id = read_nullable_string(frame, mut r)?
+            let instance_id: Option<str> = if is_share { .None } else { read_nullable_string(frame, mut r)? }
             skip_nullable(mut r)? // rack
             let _epoch = read_i32(mut r)?
             let client_id = read_string(frame, mut r)?
             let host = read_string(frame, mut r)?
             for _ in 0..read_len(mut r)? { skip_nullable(mut r)? } // the topics that it wants
-            skip_nullable(mut r)? // pattern for topic names
+            if !is_share { skip_nullable(mut r)? } // pattern for topic names
             let topics = read_assignment(frame, mut r)?
             // What it gets after the other members gave partitions back.
-            let _ = read_assignment(frame, mut r)?
-            if version >= 1 { let _kind = read_u8(mut r)? }
+            if !is_share { let _ = read_assignment(frame, mut r)? }
+            if !is_share && version >= 1 { let _kind = read_u8(mut r)? }
             skip_tags(mut r)?
             members.push(GroupMember {
                 id: move id,
