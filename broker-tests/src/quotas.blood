@@ -213,7 +213,7 @@ priv fn kafka_refuses_topics(mut a: kafka.Admin)
     {
         let b = kafka.Admin.open(kafka.AdminConfig {
             hosts: ["localhost:19092"],
-            connection: kafka.Config { client_id: "slow", timeout_ms: 60_000, max_idle_ms: 1000 },
+            connection: kafka.Config { client_id: "slow", timeout_ms: 60_000, max_idle_ms: 1500 },
         })?
         defer b.close()
         // Both connections are open before the time is measured.
@@ -226,10 +226,11 @@ priv fn kafka_refuses_topics(mut a: kafka.Admin)
             let result = b.create_topics([kafka.NewTopic { name: name.clone(), brokers }])?
             if result[0].error is .Some(e) {
                 assert e.code == QUOTA_EXCEEDED
-                // Only the connection of the refused request waits, and it can be to each of the two brokers.
+                // Only the connection of the refused request waits, and it can be to each of the two brokers. It waits at
+                // most until it is too old, and that time started before the request.
                 let start = std.sys.Clock.now()
                 for id in [1i32, 2] { let _ = b.broker_settings(.Some(id))? }
-                assert std.sys.Clock.now() - start > 1_000_000_000
+                assert std.sys.Clock.now() - start > 500_000_000
                 assert a.metadata([name])?.topics[0].error_code == UNKNOWN_TOPIC
                 refused = true
                 break
