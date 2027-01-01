@@ -17,6 +17,7 @@ without C libraries. It has a producer, a consumer and an admin client.
   transaction.
 - **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. Kafka can share the
   partitions between the consumers of a group (Kafka 4.0 or newer), or you choose them.
+- **Share groups**: Kafka gives single records to the consumers of a group, as in a queue of jobs (Kafka 4.2 or newer).
 - **Admin client**: creates and deletes topics, adds partitions, reads and changes the settings of topics and brokers,
   deletes old records, and lists, describes and deletes groups. It also changes the offsets of groups, the access
   rules (ACLs), the limits for clients (quotas), and the passwords of users (SCRAM), it moves partitions to other
@@ -286,6 +287,67 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
 - Consumers with and without `share_partitions` cannot use the same group at the same time. Java
   consumers can be in the group if they use `group.protocol=consumer`.
 
+## Share groups
+
+In a share group, Kafka does not give partitions to the consumers, but single records. So you can have more
+consumers than partitions, and a record that fails does not stop the records after it. This is good for a queue of
+jobs. It needs Kafka 4.2 or newer. Kafka 4.1 has share groups only as a preview, which you must turn on.
+
+```blood
+namespace app
+
+pub fn main()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { kafka.Error, kafka.PollError, kafka.AcknowledgeError }
+{
+    let consumer = kafka.ShareConsumer.open(kafka.ShareConsumerConfig {
+        hosts: ["localhost:9092"],
+        topics: ["jobs"],
+        group: "workers",
+    })?
+    defer consumer.close()
+
+    while true {
+        for found in consumer.poll()? {
+            for i in 0..found.records.len() {
+                let r = found.records.record(i)
+                let is_good = r.value is .Some(value) && do_job(value)
+                // A job that fails each time must not come again and again.
+                let bad: kafka.Acknowledge = if found.deliveries[i] < 3 { .Release } else { .Reject }
+                let how: kafka.Acknowledge = if is_good { .Accept } else { bad }
+                consumer.acknowledge(found.topic, found.partition, r.offset, how)?
+            }
+        }
+        consumer.commit()?
+    }
+}
+
+fn do_job(job: [u8]) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("a job with ${job.len()} bytes")
+    true
+}
+```
+
+- Kafka locks the records of `poll` for this consumer, by default for 30 seconds. Without a `commit` in this time,
+  for example after a crash, another consumer gets them. So each record comes at least one time, but it can come
+  again, and the order can change.
+- `acknowledge` only keeps the result of a record: `.Accept` means that it is done, `.Release` that any consumer can
+  try it again, and `.Reject` that nobody gets it again. `commit` sends all results to Kafka, and accepts the
+  records without a result. `release` does the same, but gives these records back.
+- After 5 deliveries (the default), Kafka does not give a record to the group again, also if nobody accepted it.
+  `deliveries` has the number for each record.
+- If your work needs longer than the lock, call `consumer.renew()?` during this work, for example after each record.
+  Then all records since the last `commit` have the full time again. This needs Kafka 4.2.
+- If `commit` fails, `failed` in the error has the partitions with a problem. The other partitions are fine. The
+  group can get these records again. `Broker(121)` means that you were too slow.
+- You can call `poll` again before `commit`, to get more records. But Kafka locks only 2000 records of a partition
+  at the same time (the default).
+- A new group starts with the records that come after `open`. To start with the first ones, change a [setting of the
+  group](#settings-of-a-group) before you open the first consumer: `set: [("share.auto.offset.reset", "earliest")]`.
+- If producers use transactions, a share group also gets the records of transactions that were aborted or are still
+  open. If you do not want this, set `share.isolation.level` to `read_committed` for the group.
+- `close` gives all records without a `commit` back to Kafka at once.
+
 ## Read, process and write exactly once
 
 If your program reads records from Kafka and writes the results to Kafka, one transaction can have both the
@@ -473,7 +535,8 @@ for s in admin.group_settings("billing")? {
 ```
 
 - The settings with `consumer.` are for consumers with `share_partitions`, and for Java consumers with
-  `group.protocol=consumer`. Kafka does not use them for other consumers.
+  `group.protocol=consumer`. Kafka does not use them for other consumers. Those with `share.` are for
+  [share groups](#share-groups).
 - `group_settings` returns all settings. Those without `is_own` have the default of the brokers.
 - The group does not need to exist, and its settings stay if you delete the group. To remove them, use `reset`.
 - The result is an error if Kafka refuses the change, for example with 40 for an unknown name or a wrong value. The
@@ -775,8 +838,9 @@ for r in admin.delete_access_rules(rules)? {
 
 ## Monitoring
 
-`producer.stats()`, `queue.stats()` and `consumer.stats()` return counters. They start at 0 with `open` and only
-grow, except `used_bytes`, so you can give them to your monitoring from time to time. They do not ask Kafka.
+`producer.stats()`, `queue.stats()` and `consumer.stats()` (also of a `ShareConsumer`) return counters. They start at 0
+with `open` and only grow, except `used_bytes`, so you can give them to your monitoring from time to time. They do not
+ask Kafka.
 `admin.stats()` returns only the numbers of the network.
 
 ```blood
@@ -789,13 +853,15 @@ std.sys.Stdio.eprintln("${s.records / std.num.max(s.batches, 1)} records in each
   records to each `send`, or use a `SendQueue`.
 - Any task can call `queue.stats()`. If `used_bytes` is often near `max_bytes`, Kafka is slower than your tasks.
 - For the consumer, look at `problems`, and at `lag()` of each partition in `consumer.partitions()`.
+- For a `ShareConsumer`, look at `released`, `rejected` and `problems`. If `records` grows much faster than `accepted`,
+  the group gets many records again.
 - `network` has the connections, the requests and the bytes. Many new `connections` mean that brokers or the
   network have problems. But a client that is quiet for `connection.max_idle_ms`, by default 3 minutes, also opens
   new ones. If `throttle_ms` grows, the client is over a limit, see [Limits for clients](#limits-for-clients).
 
 ## TLS and login
 
-`ProducerConfig`, `ConsumerConfig` and `AdminConfig` have a `connection`:
+`ProducerConfig`, `ConsumerConfig`, `ShareConsumerConfig` and `AdminConfig` have a `connection`:
 
 ```blood
 connection: kafka.Config {

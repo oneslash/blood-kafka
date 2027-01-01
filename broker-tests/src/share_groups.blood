@@ -1,0 +1,402 @@
+/// Share groups: many consumers take single records from the same partitions. Topic "work" has 2 partitions on 2 brokers.
+namespace broker_tests
+
+/// How long a record is locked in the group "workers".
+priv const LOCK_MS: i64 = 3000
+
+priv const UNSUPPORTED_VERSION: i16 = 35
+priv const INVALID_RECORD_STATE: i16 = 121
+
+priv fn test_share_groups()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    create_topics("1:2,2:1", "work")?
+    if !has_share_groups()? {
+        let error: Option<kafka.Error> = try {
+            open_share("workers")?.close()
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.UnsupportedVersion) || error == .Some(.Broker(UNSUPPORTED_VERSION))
+        passed("this Kafka has no share groups, and open fails")
+        return
+    }
+    start_at_first_record("workers")?
+    let p = open_producer()?
+    defer p.close()
+    let a = open_share("workers")?
+    defer a.close()
+    let copies: Vec<u64> = []
+    more_consumers(mut p, mut a, mut copies)?
+    passed("three consumers of a share group read two partitions, and each record comes one time")
+    try_again(mut p, mut a, mut copies)?
+    passed("a released record comes again, and a rejected one does not")
+    locks(mut p, mut a, mut copies)?
+    passed("renew keeps the locks, and without it, the records come again")
+    one_closes(mut p, mut a, mut copies)?
+    passed("a consumer closes, and the other one gets its records at once")
+    offsets_without_records(mut a)?
+    passed("a share group skips the ends of transactions and aborted records")
+    with_java(mut p, mut a, mut copies)?
+    passed("a Java consumer and our consumer are in the same share group")
+    broker_restarts(mut p, mut a, mut copies)?
+    passed("a broker restarts, and the share group gets all records")
+}
+
+/// From Kafka 4.2, they are on by default.
+priv fn has_share_groups() -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let version = in_container("${TOOLS}/kafka-topics.sh --version 2>/dev/null")?
+    for old in ["3.", "4.0", "4.1"] { if std.text.starts_with(version, old) { return false } }
+    true
+}
+
+priv fn open_share(group: str) -> kafka.ShareConsumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    kafka.ShareConsumer.open(kafka.ShareConsumerConfig {
+        hosts: ["localhost:19093", "localhost:19092"],
+        topics: ["work"],
+        group: group.clone(),
+        // One thread uses two consumers, so they must not wait long for each other.
+        limits: kafka.ShareLimits { max_wait_ms: 100 },
+        // Broker 2 closes a connection after 2 seconds.
+        connection: kafka.Config { max_idle_ms: 1000 },
+    })?
+}
+
+/// By default, a new group starts with the next record.
+priv fn start_at_first_record(group: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let admin = open_admin("localhost:19092")?
+    defer admin.close()
+    assert admin.change_group_settings(kafka.GroupChange {
+        group: group.clone(),
+        set: [("share.auto.offset.reset", "earliest"), ("share.record.lock.duration.ms", "${LOCK_MS}")],
+    })? is .None
+    // Both brokers need the new settings.
+    for host in ["localhost:19092", "localhost:19093"] {
+        let other = open_admin(host)?
+        defer other.close()
+        group_setting_after(mut other, group, "share.record.lock.duration.ms", ("${LOCK_MS}", true))?
+    }
+}
+
+/// Sends the next `count` numbers.
+priv fn send_work(mut p: kafka.Producer, mut copies: Vec<u64>, count: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let first = copies.len()
+    for _ in 0..count { copies.push(0) }
+    let _ = send_numbers(mut p, "work", first, first + count - 1)?
+}
+
+/// Calls `poll` one time. Returns the partition, the offset, the number and the count of deliveries of each record.
+priv fn take_work(mut c: kafka.ShareConsumer) -> Vec<(i32, i64, u64, u16)>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.PollError }
+{
+    let all: Vec<(i32, i64, u64, u16)> = []
+    for p in c.poll()? {
+        assert p.topic == "work" && p.records.len() == p.deliveries.len()
+        for i in 0..p.records.len() {
+            let r = p.records.record(i)
+            all.push((p.partition, r.offset, std.text.parse_u64(text(r.value)) ?? 0, p.deliveries[i]))
+        }
+    }
+    all
+}
+
+/// Returns the partitions with a problem.
+priv fn commit_work(mut c: kafka.ShareConsumer) -> Vec<(i32, kafka.Error)>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let all: Vec<(i32, kafka.Error)> = []
+    try { c.commit()? } catch { e => { for f in e.failed { all.push((f.partition, f.error)) } } }
+    all
+}
+
+/// Takes and accepts records until each number came at least one time.
+priv fn finish_work(mut c: kafka.ShareConsumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.PollError }
+{
+    let end = std.sys.Clock.now() + 20 * SECOND
+    while copies.contains(0) {
+        assert std.sys.Clock.now() < end
+        for (_, _, n, _) in take_work(mut c)? { copies[n] += 1 }
+        assert commit_work(mut c) == []
+    }
+}
+
+/// The topic has only 2 partitions, but each of the 3 consumers gets records.
+priv fn more_consumers(mut p: kafka.Producer, mut a: kafka.ShareConsumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let b = open_share("workers")?
+    defer b.close()
+    let c = open_share("workers")?
+    defer c.close()
+    let end = std.sys.Clock.now() + 30 * SECOND
+    let counts: [u64; 3] = [0, 0, 0]
+    while counts[0] == 0 || counts[1] == 0 || counts[2] == 0 {
+        assert std.sys.Clock.now() < end
+        // Each consumer keeps its records while the next one gets others.
+        let all: Vec<(u64, u16)> = []
+        for i in 0..3u64 {
+            send_work(mut p, mut copies, 10)?
+            let mine = match i {
+                0 => take_work(mut a)?,
+                1 => take_work(mut b)?,
+                _ => take_work(mut c)?,
+            }
+            counts[i] += mine.len()
+            for (_, _, n, deliveries) in mine { all.push((n, deliveries)) }
+        }
+        for (n, deliveries) in all {
+            assert deliveries == 1
+            copies[n] += 1
+        }
+        assert commit_work(mut a) == [] && commit_work(mut b) == [] && commit_work(mut c) == []
+    }
+    // One consumer does not have all partitions.
+    while copies.contains(0) {
+        assert std.sys.Clock.now() < end
+        for (_, _, n, _) in take_work(mut a)? { copies[n] += 1 }
+        for (_, _, n, _) in take_work(mut b)? { copies[n] += 1 }
+        for (_, _, n, _) in take_work(mut c)? { copies[n] += 1 }
+        assert commit_work(mut a) == [] && commit_work(mut b) == [] && commit_work(mut c) == []
+    }
+    for n in copies { assert n == 1 }
+    let stats = a.stats()
+    assert stats.accepted == stats.records && stats.records >= counts[0] && stats.released == 0
+}
+
+priv fn try_again(mut p: kafka.Producer, mut c: kafka.ShareConsumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let first = copies.len()
+    send_work(mut p, mut copies, 5)?
+    let end = std.sys.Clock.now() + 20 * SECOND
+    // The second number fails 2 times, and the third one never works.
+    let seen: Vec<(u64, u16)> = []
+    while copies[first..].to_vec().contains(0) {
+        assert std.sys.Clock.now() < end
+        for (partition, offset, n, deliveries) in take_work(mut c)? {
+            seen.push((n - first, deliveries))
+            if n == first + 1 && deliveries < 3 {
+                c.acknowledge("work", partition, offset, .Release)?
+                continue
+            }
+            if n == first + 2 { c.acknowledge("work", partition, offset, .Reject)? }
+            copies[n] += 1
+        }
+        assert commit_work(mut c) == []
+    }
+    for _ in 0..3 { assert take_work(mut c)?.is_empty() }
+    seen.sort()
+    assert seen == [(0, 1), (1, 1), (1, 2), (1, 3), (2, 1), (3, 1), (4, 1)]
+
+    // All records go back.
+    send_work(mut p, mut copies, 1)?
+    let again: Vec<u16> = []
+    while again.len() < 2 {
+        assert std.sys.Clock.now() < end
+        for (_, _, _, deliveries) in take_work(mut c)? { again.push(deliveries) }
+        try { c.release()? } catch { _ => assert false }
+    }
+    assert again == [1, 2]
+    finish_work(mut c, mut copies)?
+}
+
+priv fn locks(mut p: kafka.Producer, mut c: kafka.ShareConsumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    send_work(mut p, mut copies, 1)?
+    let end = std.sys.Clock.now() + 30 * SECOND
+    let mine = take_work(mut c)?
+    while mine.is_empty() {
+        assert std.sys.Clock.now() < end
+        mine = take_work(mut c)?
+    }
+    assert mine.len() == 1 && mine[0].3 == 1
+    // Longer than the lock.
+    for _ in 0..4 {
+        std.sys.Clock.sleep(std.time.millis(LOCK_MS / 2))
+        try { c.renew()? } catch { e => {
+            let _ = dbg(e)
+            assert false
+        } }
+        assert take_work(mut c)?.is_empty()
+    }
+    std.sys.Clock.sleep(std.time.millis(LOCK_MS + 500))
+    assert commit_work(mut c) == [(mine[0].0, .Broker(INVALID_RECORD_STATE))]
+    let again = take_work(mut c)?
+    while again.is_empty() {
+        assert std.sys.Clock.now() < end
+        again = take_work(mut c)?
+    }
+    // Broker 2 closed the connection in this time, and then Kafka can forget a delivery.
+    assert again.len() == 1 && again[0].1 == mine[0].1 && again[0].2 == mine[0].2 && again[0].3 <= 2
+    copies[mine[0].2] += 1
+    assert commit_work(mut c) == []
+}
+
+/// Another consumer has records and closes without `commit`.
+priv fn one_closes(mut p: kafka.Producer, mut a: kafka.ShareConsumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let mine: Vec<u64> = []
+    {
+        let b = open_share("workers")?
+        defer b.close()
+        let end = std.sys.Clock.now() + 20 * SECOND
+        // Kafka gives one of the two partitions to each consumer.
+        while mine.is_empty() {
+            assert std.sys.Clock.now() < end
+            send_work(mut p, mut copies, 4)?
+            for (_, _, n, _) in take_work(mut b)? { mine.push(n) }
+        }
+        // The locks start again, so they end late.
+        try { b.renew()? } catch { _ => assert false }
+    }
+    let end = std.sys.Clock.now() + (LOCK_MS - 500).to_u64() * 1_000_000
+    while copies.contains(0) {
+        assert std.sys.Clock.now() < end
+        for (_, _, n, deliveries) in take_work(mut a)? {
+            assert deliveries == 1 || mine.contains(n)
+            copies[n] += 1
+        }
+        assert commit_work(mut a) == []
+    }
+}
+
+/// Transactions write a marker to the topic, and Kafka locks also its offset.
+priv fn offsets_without_records(mut c: kafka.ShareConsumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let t = open_transactional("work", 60_000)?
+    defer t.close()
+    // By default, a share group also gets aborted records.
+    let admin = open_admin("localhost:19092")?
+    defer admin.close()
+    let isolation = "share.isolation.level"
+    assert admin.change_group_settings(kafka.GroupChange {
+        group: "workers", set: [(isolation.clone(), "read_committed")],
+    })? is .None
+    for host in ["localhost:19092", "localhost:19093"] {
+        let other = open_admin(host)?
+        defer other.close()
+        group_setting_after(mut other, "workers", isolation, ("read_committed", true))?
+    }
+    for _ in 0..3 {
+        write(mut t, "work", ["1", "1", "1", "1"])?
+        t.commit()?
+        write(mut t, "work", ["2", "2"])?
+        t.abort()?
+    }
+    let end = std.sys.Clock.now() + 60 * SECOND
+    let count: u64 = 0
+    while count < 12 {
+        assert std.sys.Clock.now() < end
+        for (_, _, n, deliveries) in take_work(mut c)? {
+            assert n == 1 && deliveries == 1
+            count += 1
+        }
+        assert commit_work(mut c) == []
+    }
+    // `poll` sends the answers for the last markers, and then Kafka waits for nothing.
+    while true {
+        assert std.sys.Clock.now() < end
+        assert take_work(mut c)?.is_empty()
+        if nothing_left("workers")? { break }
+    }
+    assert count == 12
+}
+
+/// The group has an answer for each offset of topic "work".
+priv fn nothing_left(group: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    // On a busy computer, the 5 seconds that the tool waits by default are not enough.
+    let describe = "${TOOLS}/kafka-share-groups.sh ${SERVER} --timeout 30000 --describe --group ${group} 2>&1"
+    let table = in_container(describe)?
+    let (lines, done): (u64, u64) = (0, 0)
+    for line in std.text.split(table, "\n") {
+        let words: Vec<str> = []
+        for w in std.text.split(line, " ") { if !w.is_empty() { words.push(w.clone()) } }
+        // GROUP, TOPIC, PARTITION, START-OFFSET, LAG
+        if words.len() < 5 || words[1] != "work" { continue }
+        lines += 1
+        if words[4] == "0" { done += 1 }
+    }
+    if lines != 2 { let _ = dbg(table) }
+    lines == 2 && done == lines
+}
+
+priv fn with_java(mut p: kafka.Producer, mut a: kafka.ShareConsumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let tool = "${TOOLS}/kafka-console-share-consumer.sh ${SERVER} --topic work --group workers"
+    let _ = in_container("${tool} --max-messages 20 --timeout-ms 30000 > /tmp/share.txt 2>/tmp/share.log &")?
+    let first = copies.len()
+    let end = std.sys.Clock.now() + 40 * SECOND
+    let (java, mine): (Vec<str>, u64) = ([], 0)
+    while java.len() < 20 {
+        assert std.sys.Clock.now() < end
+        send_work(mut p, mut copies, 10)?
+        for (_, _, n, _) in take_work(mut a)? {
+            copies[n] += 1
+            mine += 1
+        }
+        // The Java consumer gets records while we have these.
+        std.sys.Clock.sleep(std.time.millis(100))
+        assert commit_work(mut a) == []
+        java = []
+        for line in std.text.split(in_container("cat /tmp/share.txt")?, "\n") {
+            if !line.is_empty() { java.push(line.clone()) }
+        }
+    }
+    assert mine > 0
+    for n in java { copies[std.text.parse_u64(n) ?? 0] += 1 }
+    finish_work(mut a, mut copies)?
+    for n in copies[first..] { assert n >= 1 }
+}
+
+/// The broker is the leader of one partition.
+priv fn broker_restarts(mut p: kafka.Producer, mut c: kafka.ShareConsumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let restart = std.sys.command("sh")
+    std.sys.arg(mut restart, "-c")
+    std.sys.arg(mut restart, "docker compose restart kafka2 > certificates/share-restart.log 2>&1 &")
+    let _ = std.sys.Process.run(restart)?
+    let end = std.sys.Clock.now() + 60 * SECOND
+    let until = std.sys.Clock.now() + 15 * SECOND
+    while copies.contains(0) || std.sys.Clock.now() < until {
+        assert std.sys.Clock.now() < end
+        if std.sys.Clock.now() < until { send_work(mut p, mut copies, 2)? }
+        // During the restart, these can fail for some time.
+        let work: Vec<(i32, i64, u64, u16)> = try { take_work(mut c)? } catch {
+            kafka.PollError { error, partition: _ } => {
+                if !(error is .Broker(_) | .Closed | .TimedOut | .Io(_)) { fail error }
+                std.sys.Clock.sleep(std.time.millis(50))
+                []
+            }
+        }
+        let failed = commit_work(mut c)
+        // Kafka gives these records again.
+        for (partition, _, n, _) in work {
+            if failed.find_index({ f => f.0 == partition }) is .None { copies[n] += 1 }
+        }
+    }
+    all_in_sync()?
+}

@@ -1,0 +1,462 @@
+/// The requests of a share group (KIP-932), from Kafka 4.1: ShareGroupHeartbeat v1, and ShareFetch and ShareAcknowledge
+/// v1 and v2.
+///
+/// A share session is what a broker knows about the partitions that a member reads from it. Each request in a session
+/// has the next epoch.
+namespace kafka
+
+priv const SHARE_GROUP_HEARTBEAT: i16 = 76
+priv const SHARE_FETCH: i16 = 78
+priv const SHARE_ACKNOWLEDGE: i16 = 79
+
+/// The epoch that opens a share session, and the one that closes it.
+priv const OPEN_SESSION: i32 = 0
+priv const CLOSE_SESSION: i32 = -1
+
+/// What to do with an offset. A gap has no record, for example because it is the end of a transaction.
+priv const GAP: u8 = 0
+priv const ACCEPT: u8 = 1
+priv const RELEASE: u8 = 2
+priv const REJECT: u8 = 3
+/// Lock the record for the full time again. From Kafka 4.2.
+priv const RENEW: u8 = 4
+
+/// Limits of one fetch from one broker.
+@derive(Copy)
+pub struct ShareLimits {
+    /// The broker waits this time for `min_bytes`.
+    pub max_wait_ms: u32 = 500,
+    pub min_bytes: i32 = 1,
+    /// The broker can send more, because it always sends the full first batch.
+    pub max_bytes: i32 = 52_428_800,
+    /// Kafka locks full batches. So it can send more records than this, but it does not start another batch after it.
+    pub max_records: i32 = 500,
+}
+
+/// All offsets from `first` to `last`. They get the same answer.
+@derive(Copy, Eq, Show)
+struct AckRange {
+    first: i64,
+    last: i64,
+    kind: u8,
+}
+
+/// The answers for one partition.
+struct AckPartition {
+    partition: GroupPartition,
+    /// Sorted, and no offset is there two times.
+    ranges: Vec<AckRange>,
+}
+
+/// The offsets from `first` to `last` are locked for us.
+@derive(Copy, Eq, Show)
+struct Locked {
+    first: i64,
+    last: i64,
+    /// How often Kafka gave them to a member, this time too.
+    deliveries: u16,
+}
+
+struct SharePartition {
+    partition: GroupPartition,
+    error_code: i16,
+    /// Position in the frame.
+    records: Span,
+    /// Sorted, and no offset is there two times.
+    locked: Vec<Locked>,
+}
+
+struct ShareFetchResponse {
+    /// How long the records are locked.
+    lock_ms: i32,
+    partitions: Vec<SharePartition>,
+    frame: Vec<u8>,
+}
+
+fn ShareFetchResponse.record_set(f: ShareFetchResponse, i: u64) -> [u8] from { f } {
+    let s = f.partitions[i].records
+    f.frame[s.from..s.to]
+}
+
+struct ShareAcknowledgeResponse {
+    /// The new time for the records with `RENEW`. 0 in v1.
+    lock_ms: i32,
+    /// The error code of each partition.
+    results: Vec<(GroupPartition, i16)>,
+}
+
+/// Request body, v1. The topics are null if the member leaves.
+priv fn write_share_heartbeat(mut w: std.bytes.Bytes, group: str, member_id: str, epoch: i32, topics: [str]) {
+    write_bytes(mut w, group)
+    write_bytes(mut w, member_id)
+    write_i32(mut w, epoch)
+    write_null(mut w) // rack
+    if epoch == LEAVE {
+        write_null(mut w)
+    } else {
+        write_len(mut w, topics.len())
+        for t in topics { write_bytes(mut w, t) }
+    }
+    write_no_tags(mut w)
+}
+
+/// Request body, v1 and v2. `wanted` are all partitions to read, and `forgotten` those that are in the session but not
+/// in `wanted`.
+priv fn write_share_fetch(
+    mut w: std.bytes.Bytes,
+    version: i16,
+    group: str,
+    member_id: str,
+    epoch: i32,
+    limits: ShareLimits,
+    wanted: [GroupPartition],
+    forgotten: [GroupPartition],
+) {
+    write_bytes(mut w, group)
+    write_bytes(mut w, member_id)
+    write_i32(mut w, epoch)
+    w.push_u32_be(limits.max_wait_ms)
+    write_i32(mut w, limits.min_bytes)
+    write_i32(mut w, limits.max_bytes)
+    write_i32(mut w, limits.max_records)
+    write_i32(mut w, limits.max_records) // the size of the batches that Kafka locks together
+    if version >= 2 {
+        w.push_byte(0) // lock full batches
+        w.push_byte(0) // no `RENEW`
+    }
+    let all: Vec<AckPartition> = []
+    for p in wanted { all.push(AckPartition { partition: p, ranges: [] }) }
+    write_ack_partitions(mut w, all)
+    write_group_partitions(mut w, forgotten)
+    write_no_tags(mut w)
+}
+
+/// Request body, v1 and v2. `RENEW` needs v2, and `renew` must be true then.
+priv fn write_share_acknowledge(
+    mut w: std.bytes.Bytes,
+    version: i16,
+    group: str,
+    member_id: str,
+    epoch: i32,
+    renew: bool,
+    partitions: [AckPartition],
+) {
+    write_bytes(mut w, group)
+    write_bytes(mut w, member_id)
+    write_i32(mut w, epoch)
+    if version >= 2 { w.push_byte(if renew { 1 } else { 0 }) }
+    write_ack_partitions(mut w, partitions)
+    write_no_tags(mut w)
+}
+
+/// An array of topics. Each partition must be there only one time.
+priv fn write_ack_partitions(mut w: std.bytes.Bytes, partitions: [AckPartition]) {
+    let ids: Vec<[u8; 16]> = []
+    for p in partitions { if !ids.contains(p.partition.topic_id) { ids.push(p.partition.topic_id) } }
+    write_len(mut w, ids.len())
+    for id in ids {
+        let count: u64 = 0
+        for p in partitions { if p.partition.topic_id == id { count += 1 } }
+        w.push_bytes(id)
+        write_len(mut w, count)
+        for p in partitions {
+            if p.partition.topic_id != id { continue }
+            write_i32(mut w, p.partition.partition)
+            write_len(mut w, p.ranges.len())
+            for r in p.ranges {
+                write_i64(mut w, r.first)
+                write_i64(mut w, r.last)
+                write_len(mut w, 1) // one answer for all offsets
+                w.push_byte(r.kind)
+                write_no_tags(mut w)
+            }
+            write_no_tags(mut w)
+        }
+        write_no_tags(mut w)
+    }
+}
+
+/// Decodes a response frame without its 4-byte length prefix. v1 and v2 are the same.
+priv fn decode_share_fetch(move frame: Vec<u8>) -> ShareFetchResponse fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let error_code = read_i16(mut r)?
+    skip_nullable(mut r)? // error message
+    let lock_ms = read_i32(mut r)?
+    let partitions: Vec<SharePartition> = []
+    for _ in 0..read_len(mut r)? {
+        let topic_id = read_topic_id(mut r)?
+        for _ in 0..read_len(mut r)? { partitions.push(read_share_partition(topic_id, mut r)?) }
+        skip_tags(mut r)?
+    }
+    skip_nodes(mut r)?
+    if error_code != 0 { fail .Broker(error_code) }
+    ShareFetchResponse { lock_ms, partitions: move partitions, frame: move frame }
+}
+
+priv fn read_share_partition(topic_id: [u8; 16], mut r: std.bytes.Reader) -> SharePartition fails { Error } {
+    let partition = GroupPartition { topic_id, partition: read_i32(mut r)? }
+    let error_code = read_i16(mut r)?
+    skip_nullable(mut r)? // error message
+    let _acknowledge_error_code = read_i16(mut r)? // we use ShareAcknowledge for this
+    skip_nullable(mut r)?
+    skip_current_leader(mut r)?
+    // Null is the same as empty here.
+    let size = read_compact_len(mut r)? ?? 0
+    let records = read_span(mut r, size)?
+    let locked: Vec<Locked> = []
+    let end: i64 = 0
+    for _ in 0..read_len(mut r)? {
+        let (first, last, deliveries) = (read_i64(mut r)?, read_i64(mut r)?, read_i16(mut r)?)
+        skip_tags(mut r)?
+        // The offset after the last one must be a number too.
+        if first < end || last < first || last == std.i64.MAX || deliveries < 0 { fail .Malformed }
+        end = last + 1
+        locked.push(Locked { first, last, deliveries: deliveries.to_u16() })
+    }
+    skip_tags(mut r)?
+    SharePartition { partition, error_code, records, locked: move locked }
+}
+
+priv fn decode_share_acknowledge(version: i16, frame: [u8]) -> ShareAcknowledgeResponse fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let error_code = read_i16(mut r)?
+    skip_nullable(mut r)? // error message
+    let lock_ms = if version >= 2 { read_i32(mut r)? } else { 0 }
+    let results: Vec<(GroupPartition, i16)> = []
+    for _ in 0..read_len(mut r)? {
+        let topic_id = read_topic_id(mut r)?
+        for _ in 0..read_len(mut r)? {
+            let partition = GroupPartition { topic_id, partition: read_i32(mut r)? }
+            results.push((partition, read_i16(mut r)?))
+            skip_nullable(mut r)? // error message
+            skip_current_leader(mut r)?
+            skip_tags(mut r)?
+        }
+        skip_tags(mut r)?
+    }
+    skip_nodes(mut r)?
+    if error_code != 0 { fail .Broker(error_code) }
+    ShareAcknowledgeResponse { lock_ms, results: move results }
+}
+
+/// We use the metadata to find a new leader.
+priv fn skip_current_leader(mut r: std.bytes.Reader) fails { Error } {
+    let _leader_id = read_i32(mut r)?
+    let _leader_epoch = read_i32(mut r)?
+    skip_tags(mut r)?
+}
+
+/// The end of the two answers: the addresses of new leaders, and tags.
+priv fn skip_nodes(mut r: std.bytes.Reader) fails { Error } {
+    for _ in 0..read_len(mut r)? {
+        let _node_id = read_i32(mut r)?
+        skip_nullable(mut r)? // host
+        let _port = read_i32(mut r)?
+        skip_nullable(mut r)? // rack
+        skip_tags(mut r)?
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+}
+
+/// The records that Kafka locked for us in one partition.
+struct LockedRecords {
+    /// Each one has the number of deliveries of each of its records. None of them is empty.
+    sets: Vec<(RecordSet, Vec<u16>)>,
+    /// The other locked offsets, sorted: gaps, and records that we cannot read and must release.
+    others: Vec<AckRange>,
+    /// The first batch that we cannot read, with its first locked offset.
+    problem: Option<(Error, i64)>,
+}
+
+/// Where a record batch starts.
+@derive(Copy)
+priv struct BatchStart {
+    at: u64,
+    base_offset: i64,
+}
+
+/// Decodes the records in `set` and keeps the locked ones. Kafka sends full batches, and it locks also offsets without
+/// a record.
+///
+/// If a batch is damaged or needs more than `max_bytes`, it continues with the next one. Kafka stops to send a record
+/// after some tries. So a good batch after a bad one must not go back to Kafka each time.
+fn read_locked(set: [u8], locked: [Locked], max_bytes: u64) -> LockedRecords {
+    let out = LockedRecords { sets: [], others: [], problem: .None }
+    let batches = batch_starts(set)
+    // All locked offsets before this one have an answer.
+    let next: i64 = 0
+    let b: u64 = 0
+    while b < batches.len() {
+        // Kafka does not lock all batches that it sends.
+        let .Some(first) = first_locked(locked, next) else { break }
+        next = first
+        if b + 1 < batches.len() && batches[b + 1].base_offset <= next {
+            b += 1
+            continue
+        }
+        let done: Result<RecordSet, Error> = try {
+            .Ok(RecordSet.decode_with_limit(set[batches[b].at..], next, max_bytes)?)
+        } catch { e => .Err(e) }
+        if done is .Err(_) && batches[b].base_offset < next && b + 1 < batches.len() {
+            // This batch can be good and end before `next`. Then the problem is in a later one.
+            let (from, to) = (batches[b], batches[b + 1])
+            let one: Result<RecordSet, Error> = try {
+                .Ok(RecordSet.decode_with_limit(set[from.at..to.at], next, max_bytes)?)
+            } catch { e => .Err(e) }
+            if move one is .Ok(rs) {
+                out.keep_locked(move rs, locked, next, to.base_offset)
+                next = to.base_offset
+                b += 1
+                continue
+            }
+        }
+        match move done {
+            .Ok(rs) => {
+                // There is no full batch with this offset.
+                if rs.next_offset <= next { break }
+                let end = rs.next_offset
+                out.keep_locked(move rs, locked, next, end)
+                next = end
+            }
+            .Err(e) => {
+                let end = if b + 1 < batches.len() { batches[b + 1].base_offset } else { std.i64.MAX }
+                if out.problem is .None { out.problem = .Some((e, next)) }
+                out.release(locked, next, end)
+                next = end
+            }
+        }
+        b += 1
+        while b < batches.len() && batches[b].base_offset < next { b += 1 }
+    }
+    out.release(locked, next, std.i64.MAX)
+    out
+}
+
+/// The complete batches. Their offsets only go up.
+priv fn batch_starts(set: [u8]) -> Vec<BatchStart> {
+    let all: Vec<BatchStart> = []
+    let at: u64 = 0
+    while at + BATCH_PREFIX <= set.len() {
+        let base_offset = std.bytes.load_u64_be(set, at).to_i64()
+        let length = std.bytes.load_u32_be(set, at + 8).to_u64()
+        if base_offset < 0 || length > set.len() - at - BATCH_PREFIX { break }
+        if !all.is_empty() && base_offset <= all[all.len() - 1].base_offset { break }
+        all.push(BatchStart { at, base_offset })
+        at += BATCH_PREFIX + length
+    }
+    all
+}
+
+/// The first locked offset that is not before `next`.
+priv fn first_locked(locked: [Locked], next: i64) -> Option<i64> {
+    for l in locked { if l.last >= next { return .Some(std.num.max(l.first, next)) } }
+    .None
+}
+
+/// Gives the locked offsets from `from` back, until the one before `to`.
+priv fn LockedRecords.release(mut all: LockedRecords, locked: [Locked], from: i64, to: i64) {
+    for l in locked {
+        let (first, end) = (std.num.max(l.first, from), std.num.min(l.last + 1, to))
+        if first < end { all.others.push(AckRange { first, last: end - 1, kind: RELEASE }) }
+    }
+}
+
+/// Keeps the locked records of `rs`. It has all records from `from`, until the one before `to`.
+priv fn LockedRecords.keep_locked(mut all: LockedRecords, move rs: RecordSet, locked: [Locked], from: i64, to: i64) {
+    let (kept, deliveries): (Vec<RecordPos>, Vec<u16>) = ([], [])
+    let i: u64 = 0
+    for l in locked {
+        let (at, end) = (std.num.max(l.first, from), std.num.min(l.last + 1, to))
+        while i < rs.records.len() && rs.records[i].offset < end {
+            let offset = rs.records[i].offset
+            // In a wrong answer, two batches can have the same offsets.
+            if offset >= at {
+                if offset > at { all.others.push(AckRange { first: at, last: offset - 1, kind: GAP }) }
+                at = offset + 1
+                kept.push(rs.records[i].clone())
+                deliveries.push(l.deliveries)
+            }
+            i += 1
+        }
+        if at < end { all.others.push(AckRange { first: at, last: end - 1, kind: GAP }) }
+    }
+    if kept.is_empty() { return }
+    rs.records = move kept
+    all.sets.push((move rs, move deliveries))
+}
+
+priv fn is_locked(locked: [Locked], offset: i64) -> bool {
+    let (from, to) = (0u64, locked.len())
+    while from < to {
+        let middle = (from + to) / 2
+        if locked[middle].last < offset { from = middle + 1 } else { to = middle }
+    }
+    from < locked.len() && locked[from].first <= offset
+}
+
+/// Joins a share group, tells Kafka that the member still works, or leaves the group with the epoch `LEAVE`. This
+/// broker must be the coordinator of the group.
+fn Connection.share_heartbeat(mut c: Connection, group: str, member_id: str, epoch: i32, topics: [str]) -> Heartbeat
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, SHARE_GROUP_HEARTBEAT, 1, 1)?
+    let w = c.request(SHARE_GROUP_HEARTBEAT, version)
+    write_share_heartbeat(mut w, group, member_id, epoch, topics)
+    decode_heartbeat(c.round_trip(move w, 0)?)?
+}
+
+/// Call `receive_share_fetch` before any other request. See `write_share_fetch`.
+fn Connection.send_share_fetch(
+    mut c: Connection,
+    group: str,
+    member_id: str,
+    epoch: i32,
+    limits: ShareLimits,
+    wanted: [GroupPartition],
+    forgotten: [GroupPartition],
+) -> Sent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, SHARE_FETCH, 1, 2)?
+    let w = c.request(SHARE_FETCH, version)
+    write_share_fetch(mut w, version, group, member_id, epoch, limits, wanted, forgotten)
+    c.send_request(move w, limits.max_wait_ms)?
+}
+
+fn Connection.receive_share_fetch(mut c: Connection, sent: Sent) -> ShareFetchResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    decode_share_fetch(c.receive_response(sent)?)?
+}
+
+/// Call `receive_share_acknowledge` before any other request. See `write_share_acknowledge`.
+fn Connection.send_share_acknowledge(
+    mut c: Connection,
+    group: str,
+    member_id: str,
+    epoch: i32,
+    renew: bool,
+    partitions: [AckPartition],
+) -> Sent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, SHARE_ACKNOWLEDGE, if renew { 2 } else { 1 }, 2)?
+    let w = c.request(SHARE_ACKNOWLEDGE, version)
+    write_share_acknowledge(mut w, version, group, member_id, epoch, renew, partitions)
+    c.send_request(move w, 0)?
+}
+
+fn Connection.receive_share_acknowledge(mut c: Connection, sent: Sent) -> ShareAcknowledgeResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, SHARE_ACKNOWLEDGE, 1, 2)?
+    decode_share_acknowledge(version, c.receive_response(sent)?)?
+}

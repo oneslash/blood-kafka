@@ -1,0 +1,1315 @@
+/// Broker 1 is the coordinator of share group "g". Topic "t" has partition 0 on broker 1 and partition 1 on broker 2. A
+/// lock takes 30 seconds.
+namespace kafka
+
+/// Is in the group with epoch 2, and reads these partitions.
+priv fn share_consumer(partitions: [i32]) -> ShareConsumer {
+    let c = ShareConsumer {
+        topics: ["t"],
+        group: "g",
+        limits: ShareLimits {},
+        max_records_bytes: DEFAULT_MAX_BYTES,
+        cluster: two_brokers(),
+        member: member(2, [], partitions),
+        coordinator: .Some(address_of(1)),
+        valid_until: NO_LIMIT,
+    }
+    c.member.heartbeat_at = NO_LIMIT
+    for p in partitions {
+        c.partitions.push(SharedPartition {
+            topic: Topic { name: "t", id: TOPIC_ID }, partition: p, leader: p + 1,
+            no_leader: .Broker(LEADER_NOT_AVAILABLE),
+        })
+    }
+    c
+}
+
+/// ShareFetch v2: partition, error code, records and locked offsets.
+priv fn share_fetched(partitions: [(i32, i16, Vec<u8>, Vec<Locked>)], lock_ms: i32 = 30_000) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00") // tags, throttle, error, no message
+    write_i32(mut w, lock_ms)
+    write_len(mut w, 1)
+    w.push_bytes(TOPIC_ID)
+    write_len(mut w, partitions.len())
+    for (partition, error_code, set, locked) in partitions {
+        write_i32(mut w, partition)
+        write_i16(mut w, error_code)
+        w.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00") // messages, leader
+        write_bytes(mut w, set)
+        write_len(mut w, locked.len())
+        for l in locked {
+            write_i64(mut w, l.first)
+            write_i64(mut w, l.last)
+            write_i16(mut w, l.deliveries.to_i16())
+            write_no_tags(mut w)
+        }
+        write_no_tags(mut w)
+    }
+    w.push_bytes(b"\x00\x01\x00")
+    w.into_vec()
+}
+
+/// `count` new records from `offset` in one partition.
+priv fn work(partition: i32, offset: u64, count: u64) -> Vec<u8> fails { Error } {
+    let last = (offset + count - 1).to_i64()
+    share_fetched([(partition, 0, records_from(offset, count)?, [lock(offset.to_i64(), last)])])
+}
+
+priv fn no_work(partition: i32) -> Vec<u8> { share_fetched([(partition, 0, [], [])]) }
+
+/// ShareAcknowledge v2: the code of each partition.
+priv fn saved(partitions: [(i32, i16)], lock_ms: i32 = 30_000) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00") // tags, throttle, error, no message
+    write_i32(mut w, lock_ms)
+    write_len(mut w, 1)
+    w.push_bytes(TOPIC_ID)
+    write_len(mut w, partitions.len())
+    for (partition, error_code) in partitions {
+        write_i32(mut w, partition)
+        write_i16(mut w, error_code)
+        w.push_bytes(b"\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00") // message, leader
+    }
+    w.push_bytes(b"\x00\x01\x00")
+    w.into_vec()
+}
+
+/// The answer to ShareFetch or ShareAcknowledge with a code for the full request.
+priv fn share_refused(code: i16) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00")
+    write_i16(mut w, code)
+    w.push_bytes(b"\x00\x00\x00\x00\x00\x01\x01\x00")
+    w.into_vec()
+}
+
+priv fn share_fetch_of(epoch: i32, wanted: [i32], forgotten: [i32], max_wait_ms: u32 = 500) -> (i16, Vec<u8>) {
+    let w = std.bytes.Bytes.new()
+    let (all, old) = (member(0, wanted, []).owned, member(0, forgotten, []).owned)
+    write_share_fetch(mut w, 2, "g", "member-a", epoch, ShareLimits { max_wait_ms }, all, old)
+    (SHARE_FETCH, w.into_vec())
+}
+
+priv fn results_of(epoch: i32, partitions: [(i32, Vec<AckRange>)], renew: bool = false) -> (i16, Vec<u8>) {
+    let all: Vec<AckPartition> = []
+    for (p, ranges) in partitions { all.push(AckPartition { partition: part(p), ranges: ranges.clone() }) }
+    let w = std.bytes.Bytes.new()
+    write_share_acknowledge(mut w, 2, "g", "member-a", epoch, renew, all)
+    (SHARE_ACKNOWLEDGE, w.into_vec())
+}
+
+priv fn share_heartbeat_of(epoch: i32) -> (i16, Vec<u8>) {
+    let w = std.bytes.Bytes.new()
+    write_share_heartbeat(mut w, "g", "member-a", epoch, ["t"])
+    (SHARE_GROUP_HEARTBEAT, w.into_vec())
+}
+
+/// Partition, offset and deliveries of each record.
+priv fn taken(mut c: ShareConsumer) -> Result<Vec<(i32, i64, u16)>, PollError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let all: Vec<(i32, i64, u16)> = []
+        for p in c.poll()? {
+            assert p.topic == "t" && p.records.len() == p.deliveries.len()
+            for i in 0..p.records.len() { all.push((p.partition, p.records.record(i).offset, p.deliveries[i])) }
+        }
+        .Ok(all)
+    } catch { e => .Err(e) }
+}
+
+/// The failed partitions of `commit`.
+priv fn not_committed(mut c: ShareConsumer) -> Vec<(i32, Error)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let all: Vec<(i32, Error)> = []
+    try { c.commit()? } catch { e => { for f in e.failed { all.push((f.partition, f.error)) } } }
+    all
+}
+
+priv fn not_renewed(mut c: ShareConsumer) -> Vec<(i32, Error)>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let all: Vec<(i32, Error)> = []
+    try { c.renew()? } catch { e => { for f in e.failed { all.push((f.partition, f.error)) } } }
+    all
+}
+
+priv fn mark_error(mut c: ShareConsumer, topic: str, partition: i32, offset: i64) -> Option<Error> {
+    try {
+        c.acknowledge(topic, partition, offset, .Release)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "poll opens a session with each leader, and commit accepts the records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0, 1])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+
+        one.answer(work(0, 10, 3)?)
+        // The record at offset 21 is not there, and the caller does not have to know this.
+        two.answer(share_fetched([(1, 0, all_of([records_from(20, 1)?, records_from(22, 1)?]), [lock(20, 20), lock(21, 22, 2)])]))
+        assert taken(mut c) == .Ok([(0, 10, 1), (0, 11, 1), (0, 12, 1), (1, 20, 1), (1, 22, 2)])
+        assert one.requests()? == [share_fetch_of(0, [0], [])] && two.requests()? == [share_fetch_of(0, [1], [])]
+
+        one.answer(saved([(0, 0)]))
+        two.answer(saved([(1, 0)]))
+        assert not_committed(mut c) == []
+        assert one.requests()? == [results_of(1, [(0, [ack(10, 12, ACCEPT)])])]
+        assert two.requests()? == [results_of(1, [(1, [ack(20, 20, ACCEPT), ack(21, 21, GAP), ack(22, 22, ACCEPT)])])]
+        // Nothing is left.
+        assert not_committed(mut c) == [] && one.requests()?.is_empty()
+
+        // After records, a broker without new ones does not make the other one wait.
+        one.answer(no_work(0))
+        two.answer(no_work(1))
+        assert taken(mut c) == .Ok([])
+        assert one.requests()? == [share_fetch_of(2, [0], [], 0)]
+        let stats = c.stats()
+        assert stats.records == 5 && stats.accepted == 5 && stats.released == 0 && stats.problems == 0
+        assert stats.bytes == (records_from(10, 3)?.len() + 2 * records_from(20, 1)?.len())
+        assert stats.network.requests == 6
+    }
+}
+
+test "acknowledge changes the result of one record" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+
+        // Two polls before one commit.
+        one.answer(work(0, 10, 4)?)
+        one.answer(work(0, 14, 2)?)
+        assert taken(mut c) is .Ok(a) && a.len() == 4
+        assert taken(mut c) is .Ok(a) && a.len() == 2
+        c.acknowledge("t", 0, 11, .Release)?
+        c.acknowledge("t", 0, 12, .Release)?
+        c.acknowledge("t", 0, 12, .Reject)?
+        c.acknowledge("t", 0, 15, .Accept)?
+        for (topic, partition, offset) in [("x", 0i32, 11i64), ("t", 1, 11), ("t", 0, 9), ("t", 0, 16)] {
+            assert mark_error(mut c, topic, partition, offset) == .Some(.InvalidInput)
+        }
+        one.answer(saved([(0, 0)]))
+        assert not_committed(mut c) == []
+        assert one.requests()?[2] == results_of(2, [(0, [
+            ack(10, 10, ACCEPT), ack(11, 11, RELEASE), ack(12, 12, REJECT), ack(13, 15, ACCEPT),
+        ])])
+        assert mark_error(mut c, "t", 0, 11) == .Some(.InvalidInput)
+        assert c.stats.accepted == 4 && c.stats.released == 1 && c.stats.rejected == 1
+
+        // `release` gives back only the records without a result.
+        one.answer(work(0, 20, 3)?)
+        one.answer(saved([(0, 0)]))
+        assert taken(mut c) is .Ok(_)
+        c.acknowledge("t", 0, 21, .Accept)?
+        c.release()?
+        assert one.requests()?[1] == results_of(4, [(0, [ack(20, 20, RELEASE), ack(21, 21, ACCEPT), ack(22, 22, RELEASE)])])
+        assert c.stats.accepted == 5 && c.stats.released == 3
+    }
+}
+
+test "commit says which partitions have a problem" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0, 1])
+        defer c.close()
+        for p in 0..2u64 { c.partitions[p].leader = 1 }
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let both = share_fetched([(0, 0, records_from(10, 1)?, [lock(10, 10)]), (1, 0, records_from(20, 1)?, [lock(20, 20)])])
+
+        one.answer(both)
+        one.answer(saved([(1, INVALID_RECORD_STATE), (0, 0)]))
+        assert taken(mut c) is .Ok(_)
+        assert not_committed(mut c) == [(1, .Broker(INVALID_RECORD_STATE))]
+        assert c.stats.accepted == 1 && c.stats.problems == 1
+        // The consumer forgets all of them, and the session is still good.
+        assert not_committed(mut c) == []
+        let _ = one.requests()?
+
+        // The broker that saves the results moves. Kafka did nothing, so the same request is right.
+        one.answer(both)
+        one.answer(saved([(0, 0), (1, COORDINATOR_NOT_AVAILABLE)]))
+        one.answer(saved([(1, 0)]))
+        assert taken(mut c) is .Ok(_)
+        let before = std.sys.Clock.now()
+        assert not_committed(mut c) == []
+        assert std.sys.Clock.now() - before == 100_000_000
+        assert one.requests()? == [
+            share_fetch_of(2, [0, 1], []),
+            results_of(3, [(0, [ack(10, 10, ACCEPT)]), (1, [ack(20, 20, ACCEPT)])]),
+            results_of(4, [(1, [ack(20, 20, ACCEPT)])]),
+        ]
+
+        // An answer without one of the partitions.
+        one.answer(both)
+        one.answer(saved([(0, 0)]))
+        assert taken(mut c) is .Ok(_)
+        assert not_committed(mut c) == [(1, .Malformed)]
+
+        // It moves for a long time.
+        one.answer(both)
+        for _ in 0..10 { one.answer(saved([(0, NOT_COORDINATOR), (1, REQUEST_TIMED_OUT)])) }
+        assert taken(mut c) is .Ok(_)
+        assert not_committed(mut c) == [(0, .Broker(NOT_COORDINATOR)), (1, .Broker(REQUEST_TIMED_OUT))]
+    }
+}
+
+test "after an error for the full request, poll opens a new session" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(work(0, 10, 1)?)
+        one.answer(share_refused(SHARE_SESSION_NOT_FOUND))
+        assert taken(mut c) is .Ok(_)
+        assert not_committed(mut c) == [(0, .Broker(SHARE_SESSION_NOT_FOUND))]
+        assert c.stats.accepted == 0
+
+        // `poll` solves the same problem itself. But the old locks are gone.
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) is .Ok(_)
+        one.answer(share_refused(INVALID_SHARE_SESSION_EPOCH))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(work(0, 11, 1)?)
+        assert taken(mut c) == .Ok([(0, 11, 1)])
+        one.answer(saved([(0, 0)]))
+        assert not_committed(mut c) == [(0, .Closed)]
+        let sent = one.requests()?
+        assert sent[2] == share_fetch_of(0, [0], []) && sent[3] == share_fetch_of(1, [0], [])
+        assert sent[5] == share_fetch_of(0, [0], []) && sent[6] == results_of(1, [(0, [ack(11, 11, ACCEPT)])])
+
+        // A wrong answer.
+        one.answer(work(1, 10, 1)?)
+        assert taken(mut c) == .Err(PollError { error: .Malformed, partition: .None })
+        assert c.cluster.peers[0].session.number == 0
+    }
+}
+
+test "the locks end if the connection closes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        {
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(work(0, 10, 1)?)
+            assert taken(mut c) is .Ok(_)
+        }
+        let failed = not_committed(mut c)
+        assert failed.len() == 1 && failed[0].1 is .Closed | .Io(_)
+        c.cluster.drop_peer(0)
+
+        // A new connection to the same broker does not know the old session.
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) is .Ok(_)
+        c.cluster.drop_peer(0)
+        let next = fake_broker(mut c.cluster, 1)?
+        defer next.close()
+        assert not_committed(mut c) == [(0, .Closed)]
+        assert next.requests()?.is_empty()
+    }
+}
+
+test "a slow program does not send the results of old locks" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        c.cluster.config.max_idle_ms = 1000
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) is .Ok(_)
+        std.sim.Env.advance(std.time.millis(20_000))
+        // The connection was idle for too long, and its login ends soon. But only this one has the locks.
+        c.cluster.peers[0].conn.login_until = 0
+        one.answer(work(0, 11, 1)?)
+        assert taken(mut c) is .Ok(_)
+        std.sim.Env.advance(std.time.millis(10_000))
+        one.answer(saved([(0, 0)]))
+        assert not_committed(mut c) == [(0, .Broker(INVALID_RECORD_STATE))]
+        assert one.requests()?[2] == results_of(2, [(0, [ack(11, 11, ACCEPT)])])
+        assert c.stats.accepted == 1
+        // Without locks, the next request needs a new connection.
+        assert taken(mut c) is .Err(e) && e.error == .HostNotFound
+    }
+}
+
+test "the same record comes again after its lock" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // Offsets 10 to 12, and a gap at 13.
+        one.answer(share_fetched([(0, 0, all_of([records_from(10, 3)?, records_from(14, 1)?]), [lock(10, 14)])]))
+        one.answer(share_fetched([(0, 0, all_of([records_from(10, 3)?, records_from(14, 1)?]), [lock(11, 11, 2), lock(13, 13, 2)])]))
+        assert taken(mut c) is .Ok(a) && a.len() == 4
+        c.acknowledge("t", 0, 11, .Reject)?
+        assert taken(mut c) == .Ok([(0, 11, 2)])
+        one.answer(saved([(0, 0)]))
+        assert not_committed(mut c) == []
+        // Each offset is there one time, and the new record has no result from `acknowledge`.
+        assert one.requests()?[2] == results_of(2, [(0, [ack(10, 12, ACCEPT), ack(13, 13, GAP), ack(14, 14, ACCEPT)])])
+    }
+}
+
+test "poll itself sends the results that the program does not know" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let control = build(TestBatch { base_offset: 10, attributes: CONTROL_FLAG }, RECORD_A)
+        one.answer(share_fetched([(0, 0, move control, [lock(10, 10)])]))
+        assert taken(mut c) == .Ok([])
+        one.answer(saved([(0, 0)]))
+        one.answer(share_fetched([(0, 0, all_of([damaged(11)?, records_from(12, 1)?]), [lock(11, 12)])]))
+        assert taken(mut c) == .Ok([(0, 12, 1)])
+        // The next poll reports the bad batch. The good record waits for `commit`.
+        assert taken(mut c) == .Err(PollError {
+            error: .BadCrc, partition: .Some(PartitionPosition { topic: "t", partition: 0, offset: 11 }),
+        })
+        one.answer(saved([(0, 0)]))
+        assert not_committed(mut c) == []
+        assert one.requests()? == [
+            share_fetch_of(0, [0], []),
+            results_of(1, [(0, [ack(10, 10, GAP)])]),
+            share_fetch_of(2, [0], []),
+            results_of(3, [(0, [ack(11, 11, RELEASE), ack(12, 12, ACCEPT)])]),
+        ]
+
+        // Without a good record, the program gets only the error, and `commit` has no problem.
+        one.answer(share_fetched([(0, 0, damaged(13)?, [lock(13, 13, 5)])]))
+        assert taken(mut c) is .Err(e) && e.error == .BadCrc
+        one.answer(saved([(0, INVALID_RECORD_STATE)]))
+        assert not_committed(mut c) == [] && c.held.is_empty()
+        assert one.requests()?[1] == results_of(5, [(0, [ack(13, 13, RELEASE)])])
+
+        // If this fails in `poll`, the locks end, and Kafka sends the record again.
+        one.answer(share_fetched([(0, 0, damaged(14)?, [lock(14, 14)])]))
+        assert taken(mut c) is .Err(_)
+        let before = c.stats.problems
+        one.answer(saved([(0, INVALID_RECORD_STATE)]))
+        one.answer(no_work(0))
+        assert taken(mut c) == .Ok([]) && c.held.is_empty() && c.stats.problems == before + 1
+    }
+}
+
+test "renew keeps the locks" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // Without records, there is nothing to send.
+        assert not_renewed(mut c) == [] && one.requests()?.is_empty()
+
+        one.answer(share_fetched([(0, 0, records_from(10, 2)?, [lock(10, 11)])]))
+        one.answer(share_fetched([(0, 0, all_of([records_from(12, 1)?, records_from(14, 1)?]), [lock(12, 14)])]))
+        assert taken(mut c) is .Ok(_)
+        assert taken(mut c) is .Ok(_)
+        c.acknowledge("t", 0, 10, .Release)?
+        std.sim.Env.advance(std.time.millis(20_000))
+        // The heartbeat is late too.
+        c.member.heartbeat_at = 1
+        one.answer(saved([(0, 0)], 40_000))
+        one.answer(assigned(3, [0]))
+        assert not_renewed(mut c) == []
+        assert c.member.epoch == 3
+        std.sim.Env.advance(std.time.millis(39_000))
+        one.answer(saved([(0, 0)]))
+        assert not_committed(mut c) == []
+        let sent = one.requests()?
+        assert sent[2] == results_of(2, [(0, [ack(10, 12, RENEW), ack(13, 13, GAP), ack(14, 14, RENEW)])], true)
+        assert sent[3] == share_heartbeat_of(2)
+        // Kafka already has the answer for the gap.
+        assert sent[4] == results_of(3, [(0, [ack(10, 10, RELEASE), ack(11, 12, ACCEPT), ack(14, 14, ACCEPT)])])
+    }
+}
+
+test "after a problem with renew, commit can still work" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) is .Ok(_)
+        one.answer(saved([(0, COORDINATOR_NOT_AVAILABLE)]))
+        assert not_renewed(mut c) == [(0, .Broker(COORDINATOR_NOT_AVAILABLE))]
+        // Kafka 4.1 does not know renew, and the client does not send it.
+        for i in 0..c.cluster.peers[0].conn.apis.len() { c.cluster.peers[0].conn.apis[i].max_version = 1 }
+        let _ = one.requests()?
+        assert not_renewed(mut c) == [(0, .UnsupportedVersion)] && one.requests()?.is_empty()
+        // v1 has no lock time in this answer.
+        let answer = saved([(0, 0)])
+        let old = all_of([answer[0..8].to_vec(), answer[12..].to_vec()])
+        one.answer(old)
+        assert not_committed(mut c) == [] && c.stats.accepted == 1
+        assert one.requests_with_version()?[0].1 == 1
+    }
+}
+
+test "poll follows the partitions of the group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0, 1])
+        defer c.close()
+        for p in 0..2u64 { c.partitions[p].leader = 1 }
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) == .Ok([(0, 10, 1)])
+
+        // Partition 0 goes to another member, and partition 2 is new.
+        c.member.heartbeat_at = 0
+        one.answer(assigned(3, [1, 2]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
+        one.answer(work(2, 0, 1)?)
+        assert taken(mut c) == .Ok([(2, 0, 1)])
+        assert one.requests()? == [
+            share_fetch_of(0, [0, 1], []), share_heartbeat_of(2), metadata_request(), share_fetch_of(1, [1, 2], [0]),
+        ]
+        // The locks of partition 0 do not need the group.
+        one.answer(saved([(0, 0), (2, 0)]))
+        assert not_committed(mut c) == []
+        assert one.requests()? == [results_of(2, [(0, [ack(10, 10, ACCEPT)]), (2, [ack(0, 0, ACCEPT)])])]
+
+        // Kafka removed the member, so it joins again.
+        c.member.heartbeat_at = 0
+        one.answer(refused(UNKNOWN_MEMBER_ID))
+        one.answer(assigned(5, [1, 2]))
+        one.answer(work(1, 7, 1)?)
+        assert taken(mut c) == .Ok([(1, 7, 1)])
+        assert one.requests()? == [share_heartbeat_of(3), share_heartbeat_of(JOIN), share_fetch_of(3, [1, 2], [])]
+
+        // No partitions: `poll` waits, and sends no fetch.
+        c.member.heartbeat_at = 0
+        one.answer(assigned(6, []))
+        let before = std.sys.Clock.now()
+        assert taken(mut c) == .Ok([]) && std.sys.Clock.now() - before == 500_000_000
+        assert one.requests()? == [share_heartbeat_of(5)]
+    }
+}
+
+test "poll finds the new leader" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0, 1])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        one.answer(share_fetched([(0, NOT_LEADER, [], [])]))
+        two.answer(work(1, 20, 1)?)
+        one.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(share_fetched([(0, 0, records_from(10, 1)?, [lock(10, 10)]), (1, 0, [], [])]))
+        assert taken(mut c) == .Ok([(1, 20, 1), (0, 10, 1)])
+        assert two.requests()? == [share_fetch_of(0, [1], []), share_fetch_of(1, [0, 1], [], 0)]
+
+        // The partition has no leader now. The other one still works, and the next poll reports the problem.
+        two.answer(share_fetched([(0, NOT_LEADER, [], []), (1, 0, records_from(21, 1)?, [lock(21, 21)])]))
+        // Broker 1 has none of our partitions, so its connection is closed.
+        two.answer(metadata_with(TOPIC_ID, [-1, 2]))
+        two.answer(no_work(1))
+        assert taken(mut c) == .Ok([(1, 21, 1)])
+        assert taken(mut c) == .Err(PollError {
+            error: .Broker(LEADER_NOT_AVAILABLE),
+            partition: .Some(PartitionPosition { topic: "t", partition: 0, offset: -1 }),
+        })
+        // Each `poll` asks for a new leader itself.
+        assert c.valid_until == deadline_after(METADATA_MAX_AGE_MS)
+        assert c.cluster.peers.len() == 1 && c.cluster.peers[0].address == address_of(2)
+        let _ = two.requests()?
+
+        // A topic that was created again has another ID.
+        c.valid_until = 0
+        for _ in 0..2 { two.answer(metadata_with(b"another topic id", [1, 1])) }
+        assert taken(mut c) is .Err(e) && e.error == .Broker(UNKNOWN_TOPIC_ID)
+        assert two.requests()? == [metadata_request(), metadata_request()]
+    }
+}
+
+test "new metadata does not solve a lasting problem" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0, 1])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        let denied: Result<Vec<(i32, i64, u16)>, PollError> = .Err(PollError {
+            error: .Broker(TOPIC_AUTHORIZATION_FAILED),
+            partition: .Some(PartitionPosition { topic: "t", partition: 0, offset: -1 }),
+        })
+        one.answer(share_fetched([(0, TOPIC_AUTHORIZATION_FAILED, [], [])]))
+        two.answer(no_work(1))
+        assert taken(mut c) == denied
+        // Only the two fetches.
+        assert one.requests()?.len() == 1
+
+        // Another problem needs a second try, and broker 1 does not read requests then.
+        one.answer(throttled(share_fetched([(0, TOPIC_AUTHORIZATION_FAILED, [], [])]), 400))
+        two.answer(share_fetched([(1, NOT_LEADER, [], [])]))
+        two.answer(metadata_with(TOPIC_ID, [1, 2]))
+        two.answer(no_work(1))
+        assert taken(mut c) == denied
+        assert one.requests()?.len() == 1 && two.requests()?.len() == 4
+    }
+}
+
+test "poll does not ask a broker that wants less requests" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0, 1])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        let control = build(TestBatch { base_offset: 10, attributes: CONTROL_FLAG }, RECORD_A)
+        one.answer(throttled(share_fetched([(0, 0, move control, [lock(10, 10)])]), 700))
+        two.answer(no_work(1))
+        assert taken(mut c) == .Ok([])
+        // Also the answer for the gap waits.
+        two.answer(no_work(1))
+        assert taken(mut c) == .Ok([])
+        assert one.requests()?.len() == 1 && c.held.len() == 1
+
+        // Both are quiet: `poll` waits, and this is not a problem.
+        two.answer(throttled(no_work(1), 2000))
+        assert taken(mut c) == .Ok([])
+        std.sim.Env.advance(std.time.millis(100))
+        for i in 0..2u64 { c.cluster.peers[i].conn.quiet_until = deadline_after(900) }
+        let before = std.sys.Clock.now()
+        assert taken(mut c) == .Ok([]) && std.sys.Clock.now() - before == 500_000_000
+        // Until they read again.
+        one.answer(no_work(0))
+        two.answer(no_work(1))
+        assert taken(mut c) == .Ok([]) && std.sys.Clock.now() - before == 900_000_000
+        one.answer(saved([(0, 0)]))
+        one.answer(work(0, 11, 1)?)
+        two.answer(no_work(1))
+        assert taken(mut c) == .Ok([(0, 11, 1)])
+        assert one.requests()?[1] == results_of(2, [(0, [ack(10, 10, GAP)])])
+        assert c.stats.problems == 0
+    }
+}
+
+test "poll does not wait longer than the next heartbeat" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        c.member.heartbeat_at = deadline_after(200)
+        one.answer(no_work(0))
+        assert taken(mut c) == .Ok([])
+        assert one.requests()? == [share_fetch_of(0, [0], [], 200)]
+        // The answer can take `timeout_ms` more.
+        c.cluster.peers[0].conn.until = NO_LIMIT
+        let s = c.cluster.peers[0].conn.send_share_fetch("g", "member-a", 1, ShareLimits {}, [part(0)], [])?
+        assert s.deadline == deadline_after(1500)
+    }
+}
+
+test "after records, poll waits again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0, 1])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        one.answer(work(0, 10, 1)?)
+        for _ in 0..3 { two.answer(no_work(1)) }
+        for _ in 0..2 { one.answer(no_work(0)) }
+        for _ in 0..3 { assert taken(mut c) is .Ok(_) }
+        let sent = two.requests()?
+        assert sent == [share_fetch_of(0, [1], []), share_fetch_of(1, [1], [], 0), share_fetch_of(2, [1], [])]
+    }
+}
+
+test "poll uses the time for a new leader if the old one does not answer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(work(0, 10, 1)?)
+        // The time for the old leader is over, and the connection is closed.
+        assert taken(mut c) == .Ok([(0, 10, 1)])
+        assert one.requests()?.len() == 1 && two.requests()? == [metadata_request(), share_fetch_of(0, [0], [], 0)]
+    }
+}
+
+test "a new try of poll for each temporary problem" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        for code in [NOT_LEADER, COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR] {
+            one.answer(share_fetched([(0, code, [], [])]))
+            one.answer(metadata_with(TOPIC_ID, [1]))
+            one.answer(work(0, 10, 1)?)
+            assert taken(mut c) == .Ok([(0, 10, 1)])
+        }
+        for code in [SHARE_SESSION_NOT_FOUND, INVALID_SHARE_SESSION_EPOCH] {
+            one.answer(share_refused(code))
+            one.answer(metadata_with(TOPIC_ID, [1]))
+            one.answer(work(0, 10, 1)?)
+            assert taken(mut c) == .Ok([(0, 10, 1)])
+        }
+        let _ = one.requests()?
+
+        // No broker has metadata, so the next poll asks again. The error is from broker 2, the last one.
+        one.answer(share_fetched([(0, NOT_LEADER, [], [])]))
+        one.answer(b"\0")
+        assert taken(mut c) == .Err(PollError { error: .HostNotFound, partition: .None })
+        assert one.requests()?.len() == 2 && c.valid_until == 0
+    }
+}
+
+test "the old leaders can work without new metadata" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        c.valid_until = 0
+        one.answer(b"\0")
+        one.answer(work(0, 10, 1)?)
+        one.answer(work(0, 11, 1)?)
+        assert taken(mut c) == .Ok([(0, 10, 1)]) && c.stats.problems == 1
+        // It does not ask again at once.
+        assert taken(mut c) == .Ok([(0, 11, 1)])
+        assert one.requests()? == [metadata_request(), share_fetch_of(0, [0], []), share_fetch_of(1, [0], [])]
+    }
+}
+
+test "poll reports a broker that it cannot ask" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0, 1])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // There is no connection to broker 2.
+        one.answer(no_work(0))
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        one.answer(no_work(0))
+        assert taken(mut c) == .Err(PollError { error: .HostNotFound, partition: .None })
+        let _ = one.requests()?
+
+        // Kafka does not allow the topic. The metadata has no leader that is right.
+        // Kafka does not send the ID then, but other errors can have it.
+        c.forget_session(0)
+        for id in [NO_TOPIC_ID, TOPIC_ID] {
+            let denied = metadata_with(id, [1, 2])
+            denied[51] = TOPIC_AUTHORIZATION_FAILED.to_u8()
+            c.valid_until = 0
+            one.answer(denied)
+            assert taken(mut c) == .Err(PollError {
+                error: .Broker(TOPIC_AUTHORIZATION_FAILED),
+                partition: .Some(PartitionPosition { topic: "t", partition: 0, offset: -1 }),
+            })
+        }
+        assert one.requests()? == [metadata_request(), metadata_request()]
+        // It asks again after 5 seconds, because the user can get the permission.
+        std.sim.Env.advance(std.time.millis(4999))
+        assert taken(mut c) is .Err(e) && e.error == .Broker(TOPIC_AUTHORIZATION_FAILED)
+        assert one.requests()?.is_empty()
+        std.sim.Env.advance(std.time.millis(1))
+        c.partitions.truncate(1)
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) == .Ok([(0, 10, 1)])
+    }
+}
+
+test "poll needs a broker with share groups" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        for i in 0..c.cluster.peers[0].conn.apis.len() {
+            if c.cluster.peers[0].conn.apis[i].api_key == SHARE_FETCH { c.cluster.peers[0].conn.apis[i].max_version = 0 }
+        }
+        assert taken(mut c) == .Err(PollError { error: .UnsupportedVersion, partition: .None })
+        assert one.requests()?.is_empty()
+    }
+}
+
+test "poll uses nothing of an answer with the same partition two times" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let twice = share_fetched([
+            (0, 0, records_from(10, 1)?, [lock(10, 10)]), (0, 0, records_from(10, 1)?, [lock(10, 10)]),
+        ])
+        one.answer(twice)
+        assert taken(mut c) == .Err(PollError { error: .Malformed, partition: .None })
+        assert c.held.is_empty() && c.stats.records == 0
+    }
+}
+
+test "the same offsets in two partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0, 1])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        for p in 0..2u64 { c.partitions[p].leader = 1 }
+        one.answer(share_fetched([(0, 0, records_from(10, 1)?, [lock(10, 10)]), (1, 0, records_from(10, 1)?, [lock(10, 10)])]))
+        one.answer(work(1, 10, 1)?)
+        assert taken(mut c) is .Ok(_)
+        assert taken(mut c) is .Ok(_)
+        // Partition 0 still has its record, and nothing is left of the old lock in partition 1.
+        assert c.held.len() == 2
+        one.answer(saved([(0, 0), (1, 0)]))
+        assert not_committed(mut c) == []
+        assert one.requests()?[2] == results_of(2, [(0, [ack(10, 10, ACCEPT)]), (1, [ack(10, 10, ACCEPT)])])
+
+        // Records from two polls have one error for each partition.
+        one.answer(work(0, 11, 1)?)
+        one.answer(work(0, 12, 1)?)
+        one.answer(saved([(0, INVALID_RECORD_STATE)]))
+        assert taken(mut c) is .Ok(_)
+        assert taken(mut c) is .Ok(_)
+        assert not_committed(mut c) == [(0, .Broker(INVALID_RECORD_STATE))]
+    }
+}
+
+test "the first of two problems with partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0, 1])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        for p in 0..2u64 { c.partitions[p].leader = 1 }
+        one.answer(share_fetched([(0, TOPIC_AUTHORIZATION_FAILED, [], []), (1, TOPIC_AUTHORIZATION_FAILED, [], [])]))
+        assert taken(mut c) is .Err(e) && e.partition is .Some(p) && p.partition == 0
+        assert c.stats.problems == 2
+    }
+}
+
+test "a broker that does not say how long a lock takes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(share_fetched([(0, 0, records_from(10, 1)?, [lock(10, 10)])], 0))
+        assert taken(mut c) is .Ok(_)
+        one.answer(saved([(0, 0)]))
+        assert not_committed(mut c) == [] && c.stats.accepted == 1
+    }
+}
+
+test "close does not wait for a broker that wants less requests" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        let one = fake_broker(mut c.cluster, 1) catch { e => { c.close(); fail e } }
+        defer one.close()
+        one.answer(no_work(0))
+        assert taken(mut c) is .Ok(_)
+        c.member.epoch = JOIN
+        c.cluster.peers[0].conn.quiet_until = deadline_after(200)
+        let before = std.sys.Clock.now()
+        c.close()
+        assert std.sys.Clock.now() == before && one.requests()?.len() == 1
+    }
+}
+
+test "acknowledge is for the newest record with this offset" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) is .Ok(_)
+        // The topic was deleted and created again, and Kafka says this only in the next heartbeat.
+        c.held[0].topic.id = OTHER_ID
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) is .Ok(_)
+        c.acknowledge("t", 0, 10, .Reject)?
+        one.answer(saved([(0, 0)]))
+        // The old topic is not in the answer.
+        assert not_committed(mut c) == [(0, .Malformed)]
+        assert c.stats.rejected == 1 && c.stats.accepted == 0
+    }
+}
+
+test "renew does not close the connection with the locks" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) is .Ok(_)
+        // Broker 1 is also the coordinator.
+        c.cluster.peers[0].conn.login_until = 0
+        c.member.heartbeat_at = 0
+        one.answer(saved([(0, 0)]))
+        one.answer(assigned(3, [0]))
+        assert not_renewed(mut c) == [] && c.member.epoch == 3
+        one.answer(saved([(0, 0)]))
+        assert not_committed(mut c) == [] && one.requests()?.len() == 4
+    }
+}
+
+test "the connection breaks after renew" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) is .Ok(_)
+        c.member.heartbeat_at = 0
+        one.answer(saved([(0, 0)]))
+        std.sys.Net.shutdown_write(one.fd)?
+        // Kafka renewed the lock, but it ended with the connection.
+        assert not_renewed(mut c) == [(0, .Closed)]
+        assert one.requests()?[1] == results_of(1, [(0, [ack(10, 10, RENEW)])], true)
+    }
+}
+
+test "renew without records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let control = build(TestBatch { base_offset: 10, attributes: CONTROL_FLAG }, RECORD_A)
+        one.answer(share_fetched([(0, 0, move control, [lock(10, 10)])]))
+        assert taken(mut c) == .Ok([])
+        one.answer(saved([(0, 0)]))
+        assert not_renewed(mut c) == [] && c.held.is_empty()
+        // Kafka has the answer for the gap, so there is nothing to send.
+        let _ = one.requests()?
+        assert not_renewed(mut c) == [] && not_committed(mut c) == []
+        assert one.requests()?.is_empty() && c.stats.problems == 0
+    }
+}
+
+test "an answer with two results for one partition" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(work(0, 10, 1)?)
+        one.answer(saved([(0, 0), (0, INVALID_RECORD_STATE)]))
+        assert taken(mut c) is .Ok(_)
+        assert not_committed(mut c) == [(0, .Malformed)] && c.stats.accepted == 0
+    }
+}
+
+test "poll closes the session on a broker that it does not need" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        // The group needs broker 2, and broker 1 has the partition.
+        c.coordinator = .Some(address_of(2))
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) is .Ok(_)
+        c.partitions[0].leader = 2
+        two.answer(work(0, 11, 1)?)
+        assert taken(mut c) is .Ok(_)
+        // Broker 1 still has a lock for us.
+        assert one.requests()?.len() == 1
+        one.answer(saved([(0, 0)]))
+        two.answer(saved([(0, 0)]))
+        assert not_committed(mut c) == []
+        // A broker that does not read requests now can wait.
+        c.cluster.peers[0].conn.quiet_until = deadline_after(100)
+        two.answer(no_work(0))
+        assert taken(mut c) is .Ok(_)
+        assert one.requests()?.len() == 1 && c.cluster.peers[0].session.number == 1
+        std.sim.Env.advance(std.time.millis(100))
+        // The connection is closed, and with it the session. `poll` does not wait for this.
+        two.answer(no_work(0))
+        assert taken(mut c) is .Ok(_)
+        assert c.cluster.peers.len() == 1 && c.cluster.peers[0].address == address_of(2)
+
+        // No partitions are left.
+        let _ = two.requests()?
+        c.member.heartbeat_at = 0
+        two.answer(assigned(3, []))
+        assert taken(mut c) == .Ok([])
+        assert two.requests()? == [share_heartbeat_of(2)] && c.cluster.peers.is_empty()
+    }
+}
+
+test "poll sends a heartbeat while it waits" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        c.coordinator = .Some(address_of(2))
+        c.cluster.peers[0].conn.quiet_until = deadline_after(300)
+        c.member.heartbeat_at = deadline_after(200)
+        two.answer(assigned(3, [0]))
+        one.answer(work(0, 10, 1)?)
+        let before = std.sys.Clock.now()
+        assert taken(mut c) == .Ok([(0, 10, 1)]) && std.sys.Clock.now() - before == 300_000_000
+        assert two.requests()? == [share_heartbeat_of(2)] && c.member.epoch == 3
+        // 300 of the 500 milliseconds are over.
+        assert one.requests()? == [share_fetch_of(0, [0], [], 200)]
+    }
+}
+
+test "ranges without the offsets that are locked again" {
+    let ranges = [ack(10, 14, GAP), ack(20, 20, RELEASE), ack(30, 31, GAP)]
+    assert without_locked(ranges, []) == ranges.to_vec()
+    assert without_locked(ranges, [lock(10, 10)]) == [ack(11, 14, GAP), ack(20, 20, RELEASE), ack(30, 31, GAP)]
+    assert without_locked(ranges, [lock(0, 9), lock(11, 11), lock(13, 20)]) == [
+        ack(10, 10, GAP), ack(12, 12, GAP), ack(30, 31, GAP),
+    ]
+    assert without_locked(ranges, [lock(14, 30), lock(40, 50)]) == [ack(10, 13, GAP), ack(31, 31, GAP)]
+    assert without_locked(ranges, [lock(0, 100)]) == []
+}
+
+test "how long a connection stays open for its locks" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0, 1])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        one.answer(work(0, 10, 1)?)
+        two.answer(share_fetched([(1, 0, records_from(20, 1)?, [lock(20, 20)])], 10_000))
+        assert taken(mut c) is .Ok(_)
+        one.answer(share_fetched([(0, 0, records_from(11, 1)?, [lock(11, 11)])], 20_000))
+        two.answer(no_work(1))
+        assert taken(mut c) is .Ok(_)
+        // The lock that ends last.
+        assert c.cluster.peers[0].conn.busy_until == deadline_after(30_000)
+        assert c.cluster.peers[1].conn.busy_until == deadline_after(10_000)
+        one.answer(saved([(0, 0)], 40_000))
+        two.answer(saved([(1, 0)], 40_000))
+        assert not_renewed(mut c) == [] && c.cluster.peers[1].conn.busy_until == deadline_after(40_000)
+        one.answer(saved([(0, 0)]))
+        two.answer(saved([(1, 0)]))
+        assert not_committed(mut c) == []
+        for i in 0..2u64 { assert c.cluster.peers[i].conn.busy_until == 0 }
+
+        // The answer for a gap does not need the connection after this.
+        let control = build(TestBatch { base_offset: 12, attributes: CONTROL_FLAG }, RECORD_A)
+        one.answer(share_fetched([(0, 0, move control, [lock(12, 12)])]))
+        two.answer(no_work(1))
+        assert taken(mut c) == .Ok([])
+        c.cluster.peers[0].conn.login_until = 0
+        one.answer(saved([(0, 0)]))
+        two.answer(no_work(1))
+        two.answer(metadata_with(TOPIC_ID, [1, 2]))
+        two.answer(no_work(1))
+        let _ = one.requests()?
+        assert taken(mut c) is .Err(e) && e.error == .HostNotFound
+        assert one.requests()? == [results_of(5, [(0, [ack(12, 12, GAP)])])]
+    }
+}
+
+test "a problem with another topic" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        c.valid_until = 0
+        let other = metadata_with(NO_TOPIC_ID, [1], "u")
+        other[51] = TOPIC_AUTHORIZATION_FAILED.to_u8()
+        for _ in 0..2 { one.answer(other) }
+        assert taken(mut c) is .Err(e) && e.error == .Broker(UNKNOWN_TOPIC_ID)
+        assert one.requests()? == [metadata_request(), metadata_request()]
+        // It remembers only its own topics, and only the last ID.
+        for (id, name) in [(OTHER_ID, "u"), (OTHER_ID, "t"), (TOPIC_ID, "t"), (NO_TOPIC_ID, "t")] {
+            c.valid_until = 0
+            one.answer(metadata_with(id, [1], name))
+            let _ = c.refresh(deadline_after(1000))?
+        }
+        assert c.known == [Topic { name: "t", id: TOPIC_ID }]
+    }
+}
+
+test "a partition without a leader for a moment does not close the session" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(no_work(0))
+        assert taken(mut c) is .Ok(_)
+        c.valid_until = 0
+        one.answer(metadata_with(TOPIC_ID, [-1]))
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) == .Ok([(0, 10, 1)])
+        assert one.requests()?[3] == share_fetch_of(1, [0], [])
+    }
+}
+
+test "without its session, an old connection is not used again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) is .Ok(_)
+        // The login ends soon, but the connection has a lock. Then Kafka forgets the session.
+        c.cluster.peers[0].conn.login_until = 0
+        one.answer(share_refused(SHARE_SESSION_NOT_FOUND))
+        assert taken(mut c) == .Err(PollError { error: .HostNotFound, partition: .None })
+        assert one.requests()? == [share_fetch_of(0, [0], []), share_fetch_of(1, [0], [])]
+    }
+}
+
+test "the connection breaks after renew without records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let control = build(TestBatch { base_offset: 10, attributes: CONTROL_FLAG }, RECORD_A)
+        one.answer(share_fetched([(0, 0, move control, [lock(10, 10)])]))
+        assert taken(mut c) == .Ok([])
+        c.member.heartbeat_at = 0
+        one.answer(saved([(0, 0)]))
+        std.sys.Net.shutdown_write(one.fd)?
+        // The only problem is the heartbeat.
+        assert not_renewed(mut c) == [] && c.stats.problems == 1
+    }
+}
+
+test "a new partition of a topic that the user may not read" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        c.known = [Topic { name: "t", id: TOPIC_ID }, Topic { name: "u", id: OTHER_ID }]
+        // Broker 1 has the session, but not the new partition.
+        one.answer(no_work(0))
+        assert taken(mut c) is .Ok(_)
+        c.coordinator = .Some(address_of(2))
+        c.member.heartbeat_at = 0
+        two.answer(assigned(3, [1]))
+        let denied = metadata_with(NO_TOPIC_ID, [1, 2])
+        denied[51] = TOPIC_AUTHORIZATION_FAILED.to_u8()
+        one.answer(denied)
+        assert taken(mut c) == .Err(PollError {
+            error: .Broker(TOPIC_AUTHORIZATION_FAILED),
+            partition: .Some(PartitionPosition { topic: "t", partition: 1, offset: -1 }),
+        })
+        // This problem stays, so the session of broker 1 is not necessary.
+        assert c.cluster.peers.len() == 1 && c.cluster.peers[0].address == address_of(2)
+    }
+}
+
+test "close does not use a connection with an old login for the group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let answer = work(0, 10, 1)?
+        let c = share_consumer([0])
+        let one = fake_broker(mut c.cluster, 1) catch { e => { c.close(); fail e } }
+        defer one.close()
+        one.answer(answer)
+        assert taken(mut c) is .Ok(_)
+        c.cluster.peers[0].conn.login_until = 0
+        one.answer(saved([]))
+        c.close()
+        // The connection is only good for its locks. There is no other one to leave the group.
+        assert one.requests()?.len() <= 2
+    }
+}
+
+test "a problem with the group does not stop the records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // The coordinator moves.
+        c.member.heartbeat_at = 0
+        one.answer(refused(NOT_COORDINATOR))
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) == .Ok([(0, 10, 1)]) && c.coordinator is .None
+        // It does not ask again before some time.
+        one.answer(work(0, 11, 1)?)
+        assert taken(mut c) == .Ok([(0, 11, 1)])
+        std.sim.Env.advance(std.time.millis(100))
+        one.answer(coordinator_is(1))
+        one.answer(assigned(3, [0]))
+        one.answer(work(0, 12, 1)?)
+        assert taken(mut c) == .Ok([(0, 12, 1)]) && c.group_fails_at == NO_LIMIT
+        assert c.stats.problems == 1
+
+        // The user lost the permission for the group.
+        c.member.heartbeat_at = 0
+        one.answer(refused(30))
+        one.answer(work(0, 13, 1)?)
+        assert taken(mut c) == .Ok([(0, 13, 1)])
+        assert taken(mut c) == .Err(PollError { error: .Broker(30), partition: .None })
+
+        // The coordinator moves for more than `timeout_ms`.
+        c.group_fails_at = std.sys.Clock.now() + 1
+        std.sim.Env.advance(std.time.millis(100))
+        one.answer(coordinator_is(1))
+        one.answer(refused(COORDINATOR_LOAD_IN_PROGRESS))
+        one.answer(no_work(0))
+        assert taken(mut c) == .Err(PollError { error: .Broker(COORDINATOR_LOAD_IN_PROGRESS), partition: .None })
+    }
+}
+
+test "open joins the share group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([])
+        defer c.close()
+        c.member = member(JOIN, [], [])
+        c.coordinator = .None
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(coordinator_is(1))
+        one.answer(refused(COORDINATOR_LOAD_IN_PROGRESS))
+        one.answer(coordinator_is(1))
+        one.answer(assigned(1, [1]))
+        c.join(deadline_after(1000))?
+        let sent = one.requests()?
+        assert sent.len() == 5 && sent[0] == metadata_request() && sent[2] == share_heartbeat_of(JOIN)
+        assert c.member.epoch == 1
+
+        // The user lost the permission for the topic after this. Kafka sends only its name.
+        let denied = metadata_with(NO_TOPIC_ID, [1, 1])
+        denied[51] = TOPIC_AUTHORIZATION_FAILED.to_u8()
+        one.answer(denied)
+        assert taken(mut c) == .Err(PollError {
+            error: .Broker(TOPIC_AUTHORIZATION_FAILED),
+            partition: .Some(PartitionPosition { topic: "t", partition: 1, offset: -1 }),
+        })
+        c.valid_until = 0
+
+        // The first poll finds the leader.
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(work(1, 10, 1)?)
+        assert taken(mut c) == .Ok([(1, 10, 1)])
+    }
+}
+
+priv fn join_error(mut c: ShareConsumer) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        c.join(deadline_after(1000))?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "open fails without a share group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([])
+        defer c.close()
+        c.member = member(JOIN, [], [])
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // The topic does not exist.
+        one.answer(metadata_with(TOPIC_ID, [1], "other"))
+        assert join_error(mut c) == .Some(.Malformed)
+        // The group has another type.
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(refused(GROUP_ID_NOT_FOUND))
+        assert join_error(mut c) == .Some(.Broker(GROUP_ID_NOT_FOUND))
+        // Kafka 4.0.
+        for i in 0..c.cluster.peers[0].conn.apis.len() {
+            if c.cluster.peers[0].conn.apis[i].api_key == SHARE_GROUP_HEARTBEAT { c.cluster.peers[0].conn.apis[i].max_version = 0 }
+        }
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        assert join_error(mut c) == .Some(.UnsupportedVersion)
+    }
+}
+
+test "close gives the records back and leaves the group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for is_member in [true, false] {
+            let answer = work(0, 10, 1)?
+            let c = share_consumer([0])
+            let one = fake_broker(mut c.cluster, 1) catch { e => { c.close(); fail e } }
+            defer one.close()
+            // No session with this one.
+            let two = fake_broker(mut c.cluster, 2) catch { e => { c.close(); fail e } }
+            defer two.close()
+            one.answer(answer)
+            assert taken(mut c) is .Ok(_)
+            if !is_member { c.member.epoch = JOIN }
+            one.answer(saved([]))
+            one.answer(refused(NOT_COORDINATOR))
+            one.answer(coordinator_is(1))
+            one.answer(assigned(-1, []))
+            c.close()
+            let sent = one.requests()?
+            assert sent[1] == results_of(CLOSE_SESSION, []) && two.requests()?.is_empty()
+            if is_member {
+                assert sent.len() == 5 && sent[2] == share_heartbeat_of(LEAVE) && sent[4] == share_heartbeat_of(LEAVE)
+            } else {
+                assert sent.len() == 2
+            }
+        }
+    }
+}
+
+test "the settings of a share consumer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (topics, group, max_records) in [("", "g", 1i32), ("t", "", 1), ("t u t", "g", 1), ("t", "g", 0)] {
+            let names: Vec<str> = []
+            for t in std.text.split(topics, " ") { if !t.is_empty() { names.push(t.clone()) } }
+            let limits = ShareLimits { max_records }
+            let error: Option<Error> = try {
+                let c = ShareConsumer.open(ShareConsumerConfig {
+                    hosts: ["a:1"], topics: move names, group: group.clone(), limits,
+                })?
+                c.close()
+                .None
+            } catch { e => .Some(e) }
+            assert error == .Some(.InvalidInput)
+        }
+    }
+    // A UUID of version 4 in the format of Kafka, which never starts with a minus sign.
+    let id = share_member_id(Vec.filled<u8>(16, 0xff))
+    assert id.len() == 22
+    let bytes = std.enc.base64_decode_vec(id, .UrlNoPad)?
+    assert bytes[0] == 0x7f && bytes[6] == 0x4f && bytes[8] == 0xbf && bytes[15] == 0xff
+}
+
+test "the epoch of a share session" {
+    let s = ShareSession { epoch: std.i32.MAX - 1 }
+    s.next()
+    assert s.epoch == std.i32.MAX
+    s.next()
+    assert s.epoch == 1
+}

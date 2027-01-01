@@ -58,6 +58,30 @@ pub struct ConsumerStats {
     pub network: NetworkStats = NetworkStats {},
 }
 
+@derive(Eq, Show)
+pub struct ShareConsumerStats {
+    /// The records that `poll` returned. A record that comes again counts again.
+    pub records: u64 = 0,
+    /// The size of the batches with these records, as Kafka sent them, so usually compressed. Other consumers can have
+    /// got records from the same batch.
+    pub bytes: u64 = 0,
+    /// The records that `commit` and `release` accepted, gave back or rejected. Only those where Kafka saved this.
+    pub accepted: u64 = 0,
+    pub released: u64 = 0,
+    pub rejected: u64 = 0,
+    /// Same as in `ConsumerStats`.
+    pub problems: u64 = 0,
+    pub network: NetworkStats = NetworkStats {},
+}
+
+fn ShareConsumerStats.count(mut s: ShareConsumerStats, how: Acknowledge) {
+    match how {
+        .Accept => s.accepted += 1,
+        .Release => s.released += 1,
+        .Reject => s.rejected += 1,
+    }
+}
+
 /// Adds the requests and the bytes of one connection.
 fn NetworkStats.add(mut n: NetworkStats, c: Connection) {
     n.requests += c.requests

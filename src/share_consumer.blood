@@ -1,0 +1,981 @@
+/// Consumers of a share group (KIP-932) get single records and not partitions, so more consumers than partitions can
+/// work at the same time. Kafka locks each record for one consumer, and gives it to another one if it gets no answer.
+namespace kafka
+
+/// The lock of a record ended, or another member has it.
+priv const INVALID_RECORD_STATE: i16 = 121
+priv const SHARE_SESSION_NOT_FOUND: i16 = 122
+priv const INVALID_SHARE_SESSION_EPOCH: i16 = 123
+
+/// When to ask again for a topic that we may not read.
+priv const LASTING_PROBLEM_MS: u64 = 5000
+
+pub struct ShareConsumerConfig {
+    /// Some brokers of the cluster, for example "localhost:9092" or "[::1]:9092". The consumer finds the others.
+    pub hosts: Vec<str>,
+    /// Use each topic one time.
+    pub topics: Vec<str>,
+    /// The name of the share group. It must not be the name of another type of group.
+    pub group: str,
+    pub limits: ShareLimits = ShareLimits {},
+    /// The most memory for the decompressed records of one `SharedRecords`. If one batch needs more, `poll` fails with
+    /// `TooLarge` and gives its records back. One `poll` can return many `SharedRecords` of each partition.
+    pub max_records_bytes: u64 = DEFAULT_MAX_BYTES,
+    pub connection: Config = Config {},
+}
+
+/// Records of one partition that are locked for this consumer. There is at least one.
+pub struct SharedRecords {
+    pub topic: str,
+    pub partition: i32,
+    pub records: RecordSet,
+    /// How often Kafka gave each record to a consumer, this time too. So it is 1 for a new record. But Kafka can forget
+    /// a delivery, for example if a connection breaks. It has as many numbers as `records` has records.
+    pub deliveries: Vec<u16>,
+}
+
+/// The result of your work with a record.
+@derive(Copy, Eq, Show)
+pub enum Acknowledge {
+    /// It is done. The group does not get the record again.
+    Accept,
+    /// Try again later. Kafka gives the record to any consumer of the group, but after 5 deliveries (the default of
+    /// Kafka) it stops.
+    Release,
+    /// This record never works. The group does not get it again.
+    Reject,
+}
+
+/// Why `commit`, `release` or `renew` failed. All other partitions are fine.
+@derive(Eq, Show)
+pub struct AcknowledgeError {
+    /// At least one.
+    pub failed: Vec<AcknowledgeFailure>,
+}
+
+@derive(Eq, Show)
+pub struct AcknowledgeFailure {
+    pub topic: str,
+    pub partition: i32,
+    pub error: Error,
+}
+
+/// A partition that Kafka wants us to read.
+priv struct SharedPartition {
+    /// The name is empty if we do not know it yet.
+    topic: Topic,
+    partition: i32,
+    /// The `node_id` of the leader, or -1.
+    leader: i32,
+    /// Why there is no leader.
+    no_leader: Error,
+}
+
+priv fn SharedPartition.key(p: SharedPartition) -> GroupPartition {
+    GroupPartition { topic_id: p.topic.id, partition: p.partition }
+}
+
+@derive(Copy)
+priv struct HeldRecord {
+    offset: i64,
+    /// From `acknowledge`.
+    how: Option<Acknowledge>,
+}
+
+/// Locked offsets of one partition from one answer. They need an answer from us.
+priv struct Held {
+    /// `ShareSession.number`. Kafka unlocks them if this session ends.
+    session: u64,
+    topic: Topic,
+    partition: i32,
+    /// When the lock ends.
+    until: u64,
+    /// Sorted. The caller has these records. Can be empty.
+    records: Vec<HeldRecord>,
+    /// Sorted. The caller does not know these offsets.
+    others: Vec<AckRange>,
+}
+
+priv fn Held.key(h: Held) -> GroupPartition { GroupPartition { topic_id: h.topic.id, partition: h.partition } }
+
+/// An open consumer of a share group. Close it with `close`.
+///
+/// `poll` returns records that Kafka locked for this consumer, by default for 30 seconds. After your work, call
+/// `commit` before the locks end. Without it, for example after a crash, another consumer gets the records. So each
+/// record comes at least one time, but it can come again, and not always in the order of the offsets.
+///
+/// If the work with some records failed, call `acknowledge` for them before `commit`. If you need more time, call
+/// `renew`.
+pub linear struct ShareConsumer {
+    priv topics: Vec<str>,
+    priv group: str,
+    priv limits: ShareLimits,
+    priv max_records_bytes: u64,
+    priv cluster: Cluster,
+    priv member: Member,
+    /// The coordinator of the group.
+    priv coordinator: Option<Address> = .None,
+    /// When `poll` fails because of a temporary problem with the group. `NO_LIMIT` if there is none.
+    priv group_fails_at: u64 = NO_LIMIT,
+    /// After a problem with the group, do not try again before this time.
+    priv group_try_at: u64 = 0,
+    /// The partitions in `member.assigned`.
+    priv partitions: Vec<SharedPartition> = [],
+    /// The last ID of each topic.
+    priv known: Vec<Topic> = [],
+    /// All locked records that have no answer yet. The oldest are first.
+    priv held: Vec<Held> = [],
+    /// The number of sessions until now.
+    priv sessions: u64 = 0,
+    /// The last fetch returned data.
+    priv busy: bool = false,
+    /// The next error of `poll`.
+    priv problem: Option<PollError> = .None,
+    /// New metadata or a new session can solve a problem.
+    priv retry: bool = false,
+    /// When to get new metadata.
+    priv valid_until: u64 = 0,
+    /// Without `network`.
+    priv stats: ShareConsumerStats = ShareConsumerStats {},
+}
+
+/// Connects and joins the group. It takes at most `connection.timeout_ms`, and only a DNS lookup can take longer. In
+/// this time, it tries again after a temporary problem. If a topic does not exist, it fails at once.
+///
+/// This needs Kafka 4.1 or newer, and fails with `UnsupportedVersion` or `Broker(35)` if the cluster has no share
+/// groups. They are on by default from Kafka 4.2. In 4.1, they are a preview that you must turn on.
+///
+/// A new group starts with the records that come after this. To start with the first ones, set
+/// `share.auto.offset.reset` to `earliest` with `Admin.change_group_settings` before this.
+pub fn ShareConsumer.open(move config: ShareConsumerConfig) -> ShareConsumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let ShareConsumerConfig { hosts, topics, group, limits, max_records_bytes, connection } = move config
+    if topics.is_empty() || group.is_empty() || limits.max_records < 1 { fail .InvalidInput }
+    for i in 0..topics.len() { if topics.find_index({ t => t == topics[i] }) != .Some(i) { fail .InvalidInput } }
+    let member = Member { id: share_member_id(random_bytes(16)?) }
+    let cluster = Cluster.new(hosts, move connection)?
+    let c = ShareConsumer {
+        topics: move topics, group, limits, max_records_bytes, cluster: move cluster, member: move member,
+    }
+    c.start()?
+}
+
+/// The ID must be a UUID in the format of Kafka. Java does not use IDs that start with a minus sign, because tools
+/// could read them as an option.
+priv fn share_member_id(bytes: [u8]) -> str {
+    let id = bytes.to_vec()
+    // The format of a random UUID (RFC 9562, version 4).
+    id[0] &= 0x7f
+    id[6] = id[6] & 0x0f | 0x40
+    id[8] = id[8] & 0x3f | 0x80
+    std.enc.base64_str(id, .UrlNoPad)
+}
+
+/// Closes the consumer after an error.
+fn ShareConsumer.start(move c: ShareConsumer) -> ShareConsumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
+    let ready: Result<(), Error> = try { .Ok(c.join(until)?) } catch { e => .Err(e) }
+    if ready is .Err(e) {
+        c.close_until(until)
+        fail e
+    }
+    c
+}
+
+/// Leaves the group. All records without a `commit` go back to Kafka at once, so that other consumers get them. This
+/// takes at most `connection.timeout_ms`, and only a DNS lookup can take longer. If it does not work, Kafka does the
+/// same after some time.
+pub fn ShareConsumer.close(move c: ShareConsumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
+    c.close_until(until)
+}
+
+fn ShareConsumer.close_until(move c: ShareConsumer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    if true {
+        // In a `defer`, a cancelled task can still send these requests.
+        defer {
+            c.close_sessions(share(until, 2))
+            c.leave(until) ?? ()
+        }
+    }
+    let ShareConsumer {
+        topics: _, group: _, limits: _, max_records_bytes: _, cluster, member: _, coordinator: _, group_fails_at: _,
+        group_try_at: _, partitions: _, known: _, held: _, sessions: _, busy: _, problem: _, retry: _, valid_until: _,
+        stats: _,
+    } = move c
+    cluster.close()
+}
+
+/// The locks end with their connection. So do not open a new one before they end, only because the old one was idle or
+/// its login ends soon.
+priv fn ShareConsumer.keep_connections(mut c: ShareConsumer) {
+    for i in 0..c.cluster.peers.len() {
+        let number = c.cluster.peers[i].session.number
+        let until: u64 = 0
+        for h in c.held { if h.session == number { until = std.num.max(until, h.until) } }
+        c.cluster.peers[i].conn.busy_until = until
+    }
+}
+
+/// Returns records that Kafka locked for this consumer. Empty if there are none after `limits.max_wait_ms`.
+///
+/// You can call it again before `commit`, to get more records. But Kafka locks at most 2000 records of a partition for
+/// the whole group (the default). If there are so many without an answer, this returns no more.
+///
+/// If a leader moved or a connection broke, it tries one more time with new metadata. All this takes at most
+/// `connection.timeout_ms` more. Only a DNS lookup can take longer.
+///
+/// A problem with one partition or one broker does not stop the others: `poll` returns their records, and the next
+/// `poll` fails with the problem. You can wait a short time and call it again.
+///
+/// If a batch is damaged or too large, the error has the offset of its first record, and the records go back to Kafka.
+/// Kafka gives them to the group again, but after 5 deliveries (the default) it stops.
+pub fn ShareConsumer.poll(mut c: ShareConsumer) -> Vec<SharedRecords>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { PollError }
+{
+    if c.problem.take() is .Some(e) { fail e }
+    let wait_until = deadline_after(c.limits.max_wait_ms.to_u64())
+    let until = wait_until + c.timeout_ns()
+    c.send_others(share(until, 3))
+    loop {
+        // A cancelled task does not wait, so it must not call `poll` again and again.
+        if std.tasks.scope_cancelled() { fail PollError { error: .Closed, partition: .None } }
+        let group_error = c.update_group(share(until, 3))
+        // Stop for the next request to the group.
+        let step = std.num.min(wait_until, c.group_at())
+        // A slow broker must not stop the requests to the group for long.
+        let step_until = std.num.min(until, std.num.max(step, std.sys.Clock.now()) + c.timeout_ns())
+        let records = c.poll_leaders(step, step_until)?
+        if group_error is .Some(error) {
+            let problem = PollError { error, partition: .None }
+            if records.is_empty() { fail problem }
+            if c.problem is .None { c.problem = .Some(move problem) }
+            return records
+        }
+        if !records.is_empty() { return records }
+        let now = std.sys.Clock.now()
+        // The brokers did not wait, for example because of `min_bytes: 0`.
+        if !c.partitions.is_empty() && now + EARLY_NS < step { return records }
+        sleep_until(step)
+        if std.sys.Clock.now() >= wait_until { return records }
+    }
+}
+
+/// Keeps the result of your work with a record until the next `commit` or `release`, which sends it to Kafka. You can
+/// change it until then.
+///
+/// Fails with `InvalidInput` if this record is not from a `poll` after the last `commit` or `release`.
+pub fn ShareConsumer.acknowledge(mut c: ShareConsumer, topic: str, partition: i32, offset: i64, how: Acknowledge)
+    fails { Error }
+{
+    // The newest first: if a topic was deleted and created again, an old record can have the same name and offset.
+    for n in 0..c.held.len() {
+        let h = c.held.len() - 1 - n
+        if c.held[h].partition != partition || c.held[h].topic.name != topic { continue }
+        let .Some(i) = find_held(c.held[h].records, offset) else { continue }
+        c.held[h].records[i].how = .Some(how)
+        return
+    }
+    fail .InvalidInput
+}
+
+/// Sends the results to Kafka. Each record of the last `poll` calls without an `acknowledge` is accepted, so call it
+/// after you used all of them.
+///
+/// It takes at most `connection.timeout_ms`, and tries again after a temporary problem. If it fails, the error has all
+/// partitions with a problem. The group can get their records again, but after an error like `TimedOut` or `Closed`,
+/// Kafka can also have the results. `Broker(121)` means that you were too slow: the lock of a record ended.
+///
+/// Also after an error, the consumer forgets all these records. Call `poll` to continue.
+pub fn ShareConsumer.commit(mut c: ShareConsumer)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { AcknowledgeError }
+{
+    c.finish(.Accept)?
+}
+
+/// Same as `commit`, but the records without an `acknowledge` go back to Kafka, so that any consumer of the group gets
+/// them again. Use it if your program could not do its work.
+pub fn ShareConsumer.release(mut c: ShareConsumer)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { AcknowledgeError }
+{
+    c.finish(.Release)?
+}
+
+/// Locks all records since the last `commit` or `release` for the full time again, by default for 30 seconds. Use it if
+/// your work needs longer, for example after each record. It also tells Kafka that this consumer still works, because
+/// Kafka removes a consumer that is silent for some time, by default 45 seconds.
+///
+/// This needs Kafka 4.2, and fails with `UnsupportedVersion` on 4.1. After an error, the consumer keeps the records,
+/// and `commit` can still work.
+pub fn ShareConsumer.renew(mut c: ShareConsumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { AcknowledgeError }
+{
+    let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
+    let held = std.mem.replace(mut c.held, [])
+    let results = c.send_once(held, .Accept, true, share(until, 2))
+    for i in 0..held.len() {
+        let .Ok(lock_until) = results[i] else { continue }
+        held[i].until = lock_until
+        // Kafka has the answer for these.
+        held[i].others = []
+    }
+    c.held = held.clone()
+    c.held.retain { h => !h.records.is_empty() || !h.others.is_empty() }
+    c.keep_connections()
+    // The next `poll` reports a problem with the group.
+    let _ = c.update_group(until)
+
+    let failed: Vec<AcknowledgeFailure> = []
+    for i in 0..held.len() {
+        let result = results[i]
+        // The heartbeat can use the same connection. If that broke, the new locks are gone.
+        let has_locks = !held[i].records.is_empty()
+        if result is .Ok(_) && has_locks && !c.is_open(held[i].session) { result = .Err(.Closed) }
+        if result is .Err(e) {
+            c.stats.problems += 1
+            add_failure(mut failed, held[i], e)
+        }
+    }
+    if !failed.is_empty() { fail AcknowledgeError { failed: move failed } }
+}
+
+/// What the consumer did since `open`. It does not ask Kafka.
+pub fn ShareConsumer.stats(c: ShareConsumer) -> ShareConsumerStats {
+    let all = c.stats.clone()
+    all.network = c.cluster.network_stats()
+    all
+}
+
+priv fn ShareConsumer.timeout_ns(c: ShareConsumer) -> u64 { c.cluster.config.timeout_ms.to_u64() * 1_000_000 }
+
+/// The index of this offset.
+priv fn find_held(records: [HeldRecord], offset: i64) -> Option<u64> {
+    let (from, to) = (0u64, records.len())
+    while from < to {
+        let middle = (from + to) / 2
+        if records[middle].offset < offset { from = middle + 1 } else { to = middle }
+    }
+    if from < records.len() && records[from].offset == offset { .Some(from) } else { .None }
+}
+
+// The group.
+
+/// The part of `open` that needs the network.
+fn ShareConsumer.join(mut c: ShareConsumer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let m = c.cluster.metadata(c.topics, until)?
+    for t in c.topics { let _ = topic_metadata(m, t)? }
+    c.remember(m)
+    let last: Option<Error> = .None
+    while true {
+        // A coordinator that does not answer leaves time to find the new one.
+        let done: Result<(), Error> = try { .Ok(c.follow_group(end_of_try(until))?) } catch { e => .Err(e) }
+        let .Err(e) = done else { return }
+        c.stats.problems += 1
+        last = error_after(last, e)
+        if !is_group_moving(e) || !can_wait(until) { fail last ?? e }
+        c.coordinator = .None
+        std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
+    }
+}
+
+/// When to send the next request to the group.
+priv fn ShareConsumer.group_at(c: ShareConsumer) -> u64 {
+    if c.group_fails_at == NO_LIMIT { c.member.heartbeat_at } else { c.group_try_at }
+}
+
+/// Sends a heartbeat if it is time. Returns a problem that the caller must know. A coordinator that moves is not one
+/// before `connection.timeout_ms`, because `poll` can read without it.
+priv fn ShareConsumer.update_group(mut c: ShareConsumer, until: u64) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    if std.sys.Clock.now() < c.group_at() { return .None }
+    let done: Result<(), Error> = try { .Ok(c.follow_group(until)?) } catch { e => .Err(e) }
+    let .Err(e) = done else {
+        c.group_fails_at = NO_LIMIT
+        return .None
+    }
+    c.stats.problems += 1
+    c.coordinator = .None
+    c.group_try_at = deadline_after(TRY_AGAIN_MS)
+    if c.group_fails_at == NO_LIMIT { c.group_fails_at = std.sys.Clock.now() + c.timeout_ns() }
+    if is_group_moving(e) && std.sys.Clock.now() < c.group_fails_at { .None } else { .Some(e) }
+}
+
+/// Joins the group if necessary, and gets the partitions.
+priv fn ShareConsumer.follow_group(mut c: ShareConsumer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    while std.sys.Clock.now() >= c.member.heartbeat_at {
+        let done: Result<(), Error> = try { .Ok(c.heartbeat(until)?) } catch { e => .Err(e) }
+        if done is .Err(e) {
+            // Then it joins again. The locks do not depend on this.
+            if !c.member.lost_place(e) { fail e }
+            c.stats.problems += 1
+        }
+    }
+    let assigned = c.member.assigned.clone()
+    c.partitions.retain { p => assigned.contains(p.key()) }
+    // Another member can read the same partition, so it is not necessary to tell Kafka that we stopped.
+    for a in assigned {
+        if c.partitions.find_index({ p => p.key() == a }) is .Some(_) { continue }
+        let topic = Topic { name: "", id: a.topic_id }
+        for t in c.known { if t.id == a.topic_id { topic.name = t.name.clone() } }
+        c.partitions.push(SharedPartition {
+            topic: move topic, partition: a.partition, leader: -1, no_leader: .Broker(UNKNOWN_TOPIC_ID),
+        })
+        // `poll_leaders` finds the leader, and the name of a new topic.
+        c.valid_until = 0
+    }
+}
+
+priv fn ShareConsumer.heartbeat(mut c: ShareConsumer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let i = c.coordinator_peer(until)?
+    let sent_at = std.sys.Clock.now()
+    let h = c.cluster.peers[i].conn.share_heartbeat(c.group, c.member.id, c.member.epoch, c.topics)?
+    c.member.use_heartbeat(move h, sent_at)?
+}
+
+/// If the coordinator moved or closed the connection, it tries one more time.
+fn ShareConsumer.leave(mut c: ShareConsumer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    // The member is not in the group.
+    if c.member.epoch == JOIN { return }
+    c.member.epoch = LEAVE
+    c.heartbeat(end_of_try(until)) catch { e => {
+        if !is_group_moving(e) || !can_wait(until) { fail e }
+        c.coordinator = .None
+        std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
+        c.heartbeat(until)?
+    } }
+}
+
+/// The index of an open connection to the coordinator. All requests on it end at `until`.
+priv fn ShareConsumer.coordinator_peer(mut c: ShareConsumer, until: u64) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if c.coordinator is .None { c.coordinator = .Some(c.cluster.find_coordinator(.Group, c.group, until)?) }
+    let .Some(a) = c.coordinator.clone() else { fail .Broker(COORDINATOR_NOT_AVAILABLE) }
+    c.cluster.group_peer(a, until)?
+}
+
+// The records.
+
+/// The part of `poll` for the leaders. They wait for new records until `wait_until`.
+priv fn ShareConsumer.poll_leaders(mut c: ShareConsumer, wait_until: u64, until: u64) -> Vec<SharedRecords>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { PollError }
+{
+    if !c.partitions.is_empty() && std.sys.Clock.now() >= c.valid_until {
+        let done: Result<(), Error> = try { .Ok(c.refresh(share(until, 3))?) } catch { e => .Err(e) }
+        if done is .Err(_) {
+            // The old leaders can still work.
+            c.stats.problems += 1
+            c.valid_until = deadline_after(TRY_AGAIN_MS)
+        }
+    }
+    c.drop_old_sessions()
+    if c.partitions.is_empty() { return [] }
+    // If no leader reads a request now, because this client is over a limit, this is not a problem.
+    let quiet = c.quiet_until()
+    sleep_until(std.num.min(quiet, wait_until))
+    if std.tasks.scope_cancelled() { fail PollError { error: .Closed, partition: .None } }
+    if std.sys.Clock.now() < quiet { return [] }
+
+    c.retry = false
+    let records: Vec<SharedRecords> = []
+    // A leader that does not answer leaves time to find the new one.
+    c.fetch_once(mut records, wait_until, until - c.timeout_ns() / 2)
+    if c.retry {
+        let old = c.problem.take()
+        let done: Result<(), Error> = try { .Ok(c.refresh(until)?) } catch { e => .Err(e) }
+        if done is .Err(e) { c.report(e, .None) } else { c.fetch_once(mut records, wait_until, until) }
+        // The second try cannot solve this problem, and maybe it did not ask the same broker.
+        if old is .Some(e) && !is_share_moving(e.error) { c.keep_problem(move e) }
+    }
+    if records.is_empty() && c.problem.take() is .Some(e) { fail e }
+    records
+}
+
+/// When the first of the leaders reads the next request. This can be in the past.
+priv fn ShareConsumer.quiet_until(mut c: ShareConsumer) -> u64 needs { std.sys.Poll, std.sys.Clock } {
+    let first = NO_LIMIT
+    for id in c.leaders() { first = std.num.min(first, c.cluster.leader_quiet_until(id)) }
+    if first == NO_LIMIT { 0 } else { first }
+}
+
+/// The `node_id` of each leader that we know.
+priv fn ShareConsumer.leaders(c: ShareConsumer) -> Vec<i32> {
+    let ids: Vec<i32> = []
+    for p in c.partitions { if p.leader >= 0 && !ids.contains(p.leader) { ids.push(p.leader) } }
+    ids
+}
+
+/// Gets new metadata.
+fn ShareConsumer.refresh(mut c: ShareConsumer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    // After an error, the next `poll` tries again.
+    c.valid_until = 0
+    let m = c.cluster.metadata(c.topics, until)?
+    c.remember(m)
+    for i in 0..c.partitions.len() {
+        try {
+            // If the topic was deleted and created again, Kafka gives us its new partitions soon.
+            let id = c.partitions[i].topic.id
+            let .Some(n) = m.topics.find_index { t => t.topic.id == id } else {
+                // For some problems, for example without the permission, Kafka does not send the ID.
+                let name = c.partitions[i].topic.name.clone()
+                for t in m.topics { if t.topic.name == name && t.error_code != 0 { fail Error.Broker(t.error_code) } }
+                fail Error.Broker(UNKNOWN_TOPIC_ID)
+            }
+            c.partitions[i].topic.name = m.topics[n].topic.name.clone()
+            if m.topics[n].error_code != 0 { fail Error.Broker(m.topics[n].error_code) }
+            c.partitions[i].leader = leader_of(m.topics[n], c.partitions[i].partition)?
+            c.partitions[i].no_leader = .Broker(LEADER_NOT_AVAILABLE)
+        } catch { e => {
+            c.partitions[i].leader = -1
+            c.partitions[i].no_leader = e
+        } }
+    }
+    // After a moving leader, `poll` asks again itself. But nobody tells us when the user gets a permission.
+    let is_lasting = c.partitions.find_index({ p => p.leader < 0 && !is_share_moving(p.no_leader) }) is .Some(_)
+    c.valid_until = deadline_after(if is_lasting { LASTING_PROBLEM_MS } else { METADATA_MAX_AGE_MS })
+}
+
+/// The heartbeats have only the IDs, and if we may not read a topic any more, the metadata has only the name.
+priv fn ShareConsumer.remember(mut c: ShareConsumer, m: Metadata) {
+    for t in m.topics {
+        if t.topic.id == NO_TOPIC_ID || !c.topics.contains(t.topic.name) { continue }
+        c.known.retain { k => k.name != t.topic.name }
+        c.known.push(t.topic.clone())
+    }
+}
+
+/// Keeps a problem for `poll`. `partition` has an index in `partitions` and an offset, or -1. It is `.None` if the
+/// problem is not in one partition.
+priv fn ShareConsumer.report(mut c: ShareConsumer, error: Error, partition: Option<(u64, i64)>) {
+    c.stats.problems += 1
+    if is_share_moving(error) { c.retry = true }
+    let place: Option<PartitionPosition> = .None
+    if partition is .Some((i, offset)) && !c.partitions[i].topic.name.is_empty() {
+        let p = c.partitions[i]
+        place = .Some(PartitionPosition { topic: p.topic.name.clone(), partition: p.partition, offset })
+    }
+    c.keep_problem(PollError { error, partition: move place })
+}
+
+/// There is only one place.
+priv fn ShareConsumer.keep_problem(mut c: ShareConsumer, move e: PollError) {
+    if c.problem is .Some(old) && importance(e.error) <= importance(old.error) { return }
+    c.problem = .Some(move e)
+}
+
+/// New metadata or a new session can help.
+priv fn is_share_moving(e: Error) -> bool {
+    match e {
+        .Broker(SHARE_SESSION_NOT_FOUND | INVALID_SHARE_SESSION_EPOCH) => true,
+        _ => is_partition_moving(e) || is_state_moving(e),
+    }
+}
+
+/// The broker that saves the state of the records moves. Then Kafka did nothing.
+priv fn is_state_moving(e: Error) -> bool {
+    e is .Broker(COORDINATOR_LOAD_IN_PROGRESS | COORDINATOR_NOT_AVAILABLE | NOT_COORDINATOR)
+}
+
+/// One fetch from each leader. Adds the new records to `records`. The brokers wait for new records until `wait_until`,
+/// and all steps end at `until`.
+priv fn ShareConsumer.fetch_once(mut c: ShareConsumer, mut records: Vec<SharedRecords>, wait_until: u64, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    for i in 0..c.partitions.len() {
+        if c.partitions[i].leader < 0 { c.report(c.partitions[i].no_leader, .Some((i, NO_OFFSET))) }
+    }
+    let ids: Vec<i32> = []
+    let now = std.sys.Clock.now()
+    for id in c.leaders() { if c.cluster.leader_quiet_until(id) <= now { ids.push(id) } }
+    let (peers, failed) = c.cluster.leaders(ids, until)
+    for (_, e) in failed { c.report(e, .None) }
+
+    let limits = c.limits
+    // A broker without new records must not slow down a broker that has more.
+    let no_wait = !records.is_empty() || (c.busy && peers.len() > 1)
+    limits.max_wait_ms = if no_wait { 0 } else { ms_until(wait_until) }
+
+    // All brokers wait at the same time. Read each answer, also after an error, because an open connection must not
+    // have an old answer.
+    let sent: Vec<(u64, Vec<GroupPartition>, Sent)> = []
+    for (id, i) in peers {
+        let wanted: Vec<GroupPartition> = []
+        for p in c.partitions { if p.leader == id { wanted.push(p.key()) } }
+        let forgotten: Vec<GroupPartition> = []
+        for p in c.cluster.peers[i].session.partitions { if !wanted.contains(p) { forgotten.push(p) } }
+        let epoch = c.cluster.peers[i].session.epoch
+        try {
+            let s = c.cluster.peers[i].conn.send_share_fetch(
+                c.group, c.member.id, epoch, limits, wanted, forgotten,
+            )?
+            sent.push((i, move wanted, s))
+        } catch { e => c.report(e, .None) }
+    }
+    c.busy = false
+    for (i, wanted, s) in sent {
+        try {
+            let f = c.cluster.peers[i].conn.receive_share_fetch(s)?
+            c.use_response(i, wanted, f, mut records)?
+        } catch { e => {
+            // Nobody knows the next epoch. The next fetch opens a new session.
+            c.forget_session(i)
+            c.report(e, .None)
+        } }
+    }
+}
+
+/// Adds the new records to `records` and to `held`. `i` is the index of the connection. After an error, nothing has
+/// changed.
+priv fn ShareConsumer.use_response(
+    mut c: ShareConsumer,
+    i: u64,
+    wanted: [GroupPartition],
+    f: ShareFetchResponse,
+    mut records: Vec<SharedRecords>,
+)
+    needs { std.sys.Clock }
+    fails { Error }
+{
+    let answered: Vec<GroupPartition> = []
+    for p in f.partitions {
+        if wanted.find_index({ w => w == p.partition }) is .None || answered.contains(p.partition) { fail .Malformed }
+        answered.push(p.partition)
+    }
+    if c.cluster.peers[i].session.epoch == OPEN_SESSION {
+        c.sessions += 1
+        c.cluster.peers[i].session.number = c.sessions
+    }
+    c.cluster.peers[i].session.next()
+    c.cluster.peers[i].session.partitions = wanted.to_vec()
+    let session = c.cluster.peers[i].session.number
+    // Kafka locked them some time before this.
+    let until = lock_end(f.lock_ms)
+    for n in 0..f.partitions.len() {
+        let key = f.partitions[n].partition
+        let .Some(at) = c.partitions.find_index { p => p.key() == key } else { continue }
+        if f.partitions[n].error_code != 0 {
+            c.report(.Broker(f.partitions[n].error_code), .Some((at, NO_OFFSET)))
+            continue
+        }
+        if f.partitions[n].locked.is_empty() { continue }
+        c.busy = true
+        let all = read_locked(f.record_set(n), f.partitions[n].locked, c.max_records_bytes)
+        if all.problem is .Some((e, offset)) { c.report(e, .Some((at, offset))) }
+        c.forget_old(key, f.partitions[n].locked)
+        let h = Held {
+            session, topic: c.partitions[at].topic.clone(), partition: key.partition, until, records: [], others: [],
+        }
+        let LockedRecords { sets, others, problem: _ } = move all
+        h.others = move others
+        for (rs, deliveries) in move sets {
+            for r in rs.records { h.records.push(HeldRecord { offset: r.offset, how: .None }) }
+            c.stats.records += rs.len()
+            c.stats.bytes += rs.bytes
+            let topic = h.topic.name.clone()
+            records.push(SharedRecords {
+                topic, partition: key.partition, records: move rs, deliveries: move deliveries,
+            })
+        }
+        c.held.push(move h)
+    }
+    c.keep_connections()
+}
+
+/// The next fetch on this connection opens a new session. The locks of the old one are gone.
+fn ShareConsumer.forget_session(mut c: ShareConsumer, i: u64) {
+    c.cluster.peers[i].session = ShareSession {}
+    c.cluster.peers[i].conn.busy_until = 0
+}
+
+/// The epoch of the next request.
+fn ShareSession.next(mut s: ShareSession) { s.epoch = if s.epoch == std.i32.MAX { 1 } else { s.epoch + 1 } }
+
+/// Kafka locked these offsets again, so the old locks of the same offsets ended. One request must not have an offset
+/// two times.
+priv fn ShareConsumer.forget_old(mut c: ShareConsumer, key: GroupPartition, locked: [Locked]) {
+    for i in 0..c.held.len() {
+        if c.held[i].key() != key { continue }
+        c.held[i].records.retain { r => !is_locked(locked, r.offset) }
+        c.held[i].others = without_locked(c.held[i].others, locked)
+    }
+    c.held.retain { h => !h.records.is_empty() || !h.others.is_empty() }
+}
+
+/// The parts of `ranges` that are not in `locked`. Both are sorted.
+priv fn without_locked(ranges: [AckRange], locked: [Locked]) -> Vec<AckRange> {
+    let all: Vec<AckRange> = []
+    for r in ranges {
+        let next = r.first
+        for l in locked {
+            if l.last < next { continue }
+            if l.first > r.last { break }
+            if l.first > next { all.push(AckRange { first: next, last: l.first - 1, kind: r.kind }) }
+            next = l.last + 1
+        }
+        if next <= r.last { all.push(AckRange { first: next, last: r.last, kind: r.kind }) }
+    }
+    all
+}
+
+// The answers for the records.
+
+/// Sends the answers for offsets that the caller does not know. If there are also records from the same answer of
+/// Kafka, `commit` does this.
+priv fn ShareConsumer.send_others(mut c: ShareConsumer, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (all, keep): (Vec<Held>, Vec<Held>) = ([], [])
+    let now = std.sys.Clock.now()
+    for h in move std.mem.replace(mut c.held, []) {
+        // A broker that does not read requests now must not stop `poll`.
+        let is_next = h.records.is_empty() && c.session_quiet_until(h.session) <= now
+        if is_next { all.push(move h) } else { keep.push(move h) }
+    }
+    c.held = move keep
+    if all.is_empty() { return }
+    c.keep_connections()
+    // After an error, the locks end, and Kafka sends these offsets again.
+    for r in c.send_once(all, .Release, false, until) { if r is .Err(_) { c.stats.problems += 1 } }
+}
+
+/// The index of the connection with this session.
+priv fn ShareConsumer.session_peer(c: ShareConsumer, number: u64) -> Option<u64> {
+    c.cluster.peers.find_index { p => p.session.number == number }
+}
+
+/// Kafka still knows this session, as far as we know.
+priv fn ShareConsumer.is_open(c: ShareConsumer, number: u64) -> bool {
+    if c.session_peer(number) is .Some(i) { c.cluster.peers[i].conn.usable } else { false }
+}
+
+priv fn ShareConsumer.session_quiet_until(c: ShareConsumer, number: u64) -> u64 {
+    if c.session_peer(number) is .Some(i) { c.cluster.peers[i].conn.quiet_until } else { 0 }
+}
+
+/// Sends the answers for all records. Those without an `acknowledge` get `rest`.
+priv fn ShareConsumer.finish(mut c: ShareConsumer, rest: Acknowledge)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { AcknowledgeError }
+{
+    let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
+    let failed: Vec<AcknowledgeFailure> = []
+    let left = std.mem.replace(mut c.held, [])
+    c.keep_connections()
+    while !left.is_empty() {
+        let all = move left
+        left = []
+        let results = c.send_once(all, rest, false, until)
+        let n: u64 = 0
+        for h in move all {
+            let result = results[n]
+            n += 1
+            if result is .Ok(_) {
+                for r in h.records { c.stats.count(r.how ?? rest) }
+                continue
+            }
+            let .Err(e) = result else { continue }
+            c.stats.problems += 1
+            if (is_state_moving(e) || e == .Broker(REQUEST_TIMED_OUT)) && can_wait(until) {
+                left.push(move h)
+            } else {
+                add_failure(mut failed, h, e)
+            }
+        }
+        if !left.is_empty() { std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64())) }
+    }
+    if !failed.is_empty() { fail AcknowledgeError { failed: move failed } }
+}
+
+/// The caller knows nothing about a failure without records.
+priv fn add_failure(mut failed: Vec<AcknowledgeFailure>, h: Held, error: Error) {
+    if h.records.is_empty() { return }
+    let f = AcknowledgeFailure { topic: h.topic.name.clone(), partition: h.partition, error }
+    if !failed.contains(f) { failed.push(move f) }
+}
+
+/// One request to each broker. Returns for each of `all` when its lock ends, or the problem. With `renew`, the records
+/// stay locked, and the time is only right then.
+priv fn ShareConsumer.send_once(mut c: ShareConsumer, all: [Held], rest: Acknowledge, renew: bool, until: u64)
+    -> Vec<Result<u64, Error>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    // Without its session, Kafka unlocked the records.
+    let results = Vec.filled<Result<u64, Error>>(all.len(), .Err(.Closed))
+    let sessions: Vec<(u64, u64)> = []
+    let now = std.sys.Clock.now()
+    for n in 0..all.len() {
+        // One offset with an ended lock would stop the answers for the full partition.
+        if all[n].until <= now {
+            results[n] = .Err(.Broker(INVALID_RECORD_STATE))
+            continue
+        }
+        let s = (c.session_quiet_until(all[n].session), all[n].session)
+        if !sessions.contains(s) { sessions.push(s) }
+    }
+    // The brokers that do not read requests now are last.
+    sessions.sort_by { x, y => x.0.cmp(y.0) }
+
+    // Read each answer, also after an error.
+    let sent: Vec<(u64, u64, Sent)> = []
+    for (_, number) in sessions {
+        let .Some(i) = c.session_peer(number) else { continue }
+        // Do not check if the connection was idle for too long: on a new one, the locks would be gone.
+        c.cluster.peers[i].conn.until = until
+        let mine: Vec<AckPartition> = []
+        for h in all { if h.session == number && h.until > now { add_answers(mut mine, h, rest, renew) } }
+        for n in 0..mine.len() { mine[n].ranges = joined(mine[n].ranges) }
+        let epoch = c.cluster.peers[i].session.epoch
+        try {
+            let s = c.cluster.peers[i].conn.send_share_acknowledge(c.group, c.member.id, epoch, renew, mine)?
+            sent.push((number, i, s))
+        } catch { e => {
+            for n in 0..all.len() { if all[n].session == number && all[n].until > now { results[n] = .Err(e) } }
+        } }
+    }
+    for (number, i, s) in sent {
+        let done: Result<ShareAcknowledgeResponse, Error> = try {
+            .Ok(c.cluster.peers[i].conn.receive_share_acknowledge(s)?)
+        } catch { e => .Err(e) }
+        // After an error, nobody knows the next epoch.
+        if done is .Ok(_) { c.cluster.peers[i].session.next() } else { c.forget_session(i) }
+        for n in 0..all.len() {
+            if all[n].session != number || all[n].until <= now { continue }
+            results[n] = match done {
+                .Ok(a) => a.result_of(all[n].key()),
+                .Err(e) => .Err(e),
+            }
+        }
+    }
+    results
+}
+
+/// When the new lock ends.
+priv fn ShareAcknowledgeResponse.result_of(a: ShareAcknowledgeResponse, key: GroupPartition) -> Result<u64, Error>
+    needs { std.sys.Clock }
+{
+    let found: Option<i16> = .None
+    for (partition, code) in a.results {
+        if partition != key { continue }
+        // Two answers for the same partition.
+        if found is .Some(_) { return .Err(.Malformed) }
+        found = .Some(code)
+    }
+    let .Some(code) = found else { return .Err(.Malformed) }
+    if code != 0 { return .Err(.Broker(code)) }
+    .Ok(lock_end(a.lock_ms))
+}
+
+priv fn lock_end(lock_ms: i32) -> u64 needs { std.sys.Clock } {
+    if lock_ms > 0 { deadline_after(lock_ms.to_u64()) } else { NO_LIMIT }
+}
+
+priv fn add_answers(mut all: Vec<AckPartition>, h: Held, rest: Acknowledge, renew: bool) {
+    let key = h.key()
+    let i = if all.find_index({ p => p.partition == key }) is .Some(i) { i } else {
+        all.push(AckPartition { partition: key, ranges: [] })
+        all.len() - 1
+    }
+    for o in h.others { all[i].ranges.push(o) }
+    for r in h.records {
+        let kind = if renew { RENEW } else { kind_of(r.how ?? rest) }
+        all[i].ranges.push(AckRange { first: r.offset, last: r.offset, kind })
+    }
+}
+
+priv fn kind_of(how: Acknowledge) -> u8 {
+    match how {
+        .Accept => ACCEPT,
+        .Release => RELEASE,
+        .Reject => REJECT,
+    }
+}
+
+/// Sorted, and neighbours with the same answer are one range.
+priv fn joined(ranges: [AckRange]) -> Vec<AckRange> {
+    let sorted = ranges.to_vec()
+    sorted.sort_by { x, y => x.first.cmp(y.first) }
+    let all: Vec<AckRange> = []
+    for r in sorted {
+        let n = all.len()
+        if n > 0 && all[n - 1].last + 1 == r.first && all[n - 1].kind == r.kind {
+            all[n - 1].last = r.last
+        } else {
+            all.push(r)
+        }
+    }
+    all
+}
+
+/// Closes the sessions on all brokers, so that they unlock the records that are left.
+fn ShareConsumer.close_sessions(mut c: ShareConsumer, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let count = c.cluster.peers.len()
+    for i in 0..count {
+        // If this does not work, Kafka does the same when the connection closes.
+        if c.cluster.peers[i].session.number != 0 { c.close_session(i, share(until, count - i)) ?? () }
+    }
+}
+
+/// Closes the connections with a session that we do not need, because the broker is not the leader of any of our
+/// partitions now. Then Kafka closes the session at once, and it has only a limited number of them. A request would do
+/// the same, but `poll` would wait for a broker that does not answer.
+priv fn ShareConsumer.drop_old_sessions(mut c: ShareConsumer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Maybe the old leader is also the new one.
+    if c.partitions.find_index({ p => p.leader < 0 && is_share_moving(p.no_leader) }) is .Some(_) { return }
+    let leaders = c.leaders()
+    let used: Vec<Address> = []
+    for n in c.cluster.nodes { if leaders.contains(n.id) { used.push(n.address.clone()) } }
+    let count = c.cluster.peers.len()
+    for n in 0..count {
+        // `drop_peer` moves the last one to this place.
+        let i = count - 1 - n
+        let number = c.cluster.peers[i].session.number
+        if number == 0 || used.contains(c.cluster.peers[i].address) { continue }
+        // `commit` needs the session.
+        if c.held.find_index({ h => h.session == number }) is .Some(_) { continue }
+        // A new connection would not wait as long as Kafka wants.
+        if c.cluster.peers[i].conn.quiet_until > std.sys.Clock.now() { continue }
+        c.cluster.drop_peer(i)
+    }
+}
+
+priv fn ShareConsumer.close_session(mut c: ShareConsumer, i: u64, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    c.forget_session(i)
+    c.cluster.peers[i].conn.check()
+    // Do not wait for a broker that does not read requests now.
+    if c.cluster.peers[i].conn.quiet_until > std.sys.Clock.now() { return }
+    c.cluster.peers[i].conn.until = until
+    let s = c.cluster.peers[i].conn.send_share_acknowledge(c.group, c.member.id, CLOSE_SESSION, false, [])?
+    let _ = c.cluster.peers[i].conn.receive_share_acknowledge(s)?
+}

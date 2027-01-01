@@ -1,0 +1,258 @@
+/// The layout of the requests and answers comes from the message files of Kafka 4.4.
+namespace kafka
+
+priv const OTHER_ID: [u8; 16] = b"fedcba9876543210"
+
+priv fn other_part(partition: i32) -> GroupPartition { GroupPartition { topic_id: OTHER_ID, partition } }
+
+priv fn ack(first: i64, last: i64, kind: u8) -> AckRange { AckRange { first, last, kind } }
+
+priv fn lock(first: i64, last: i64, deliveries: u16 = 1) -> Locked { Locked { first, last, deliveries } }
+
+test "the heartbeat request of a share group" {
+    let w = std.bytes.Bytes.new()
+    write_share_heartbeat(mut w, "work", "member-a", 7, ["orders", "a"])
+    assert w.view_of() == b"\x05work\x09member-a\x00\x00\x00\x07\x00\x03\x07orders\x02a\x00"
+    let bye = std.bytes.Bytes.new()
+    write_share_heartbeat(mut bye, "work", "member-a", LEAVE, ["orders", "a"])
+    assert bye.view_of() == b"\x05work\x09member-a\xff\xff\xff\xff\x00\x00\x00"
+}
+
+test "the request for locked records" {
+    let limits = ShareLimits { max_wait_ms: 500, min_bytes: 1, max_bytes: 4096, max_records: 10 }
+    let start = b"\x02g\x02m\x00\x00\x00\x05\x00\x00\x01\xf4\x00\x00\x00\x01\x00\x00\x10\x00\x00\x00\x00\x0a\x00\x00\x00\x0a"
+    let topics = b"\x030123456789abcdef\x03\x00\x00\x00\x00\x01\x00\x00\x00\x00\x02\x01\x00\x00fedcba9876543210\x02\x00\x00\x00\x01\x01\x00\x00"
+    let forgotten = b"\x020123456789abcdef\x02\x00\x00\x00\x01\x00\x00"
+    for version in 1..=2i16 {
+        let want = std.bytes.Bytes.new()
+        want.push_bytes(start)
+        // Full batches, and no renew.
+        if version == 2 { want.push_bytes(b"\x00\x00") }
+        want.push_bytes(topics)
+        want.push_bytes(forgotten)
+        let w = std.bytes.Bytes.new()
+        write_share_fetch(mut w, version, "g", "m", 5, limits, [part(0), other_part(1), part(2)], [part(1)])
+        assert w.view_of() == want.view_of()
+    }
+}
+
+test "the request with the results" {
+    let all: Vec<AckPartition> = [
+        AckPartition { partition: part(0), ranges: [ack(5, 9, ACCEPT), ack(10, 10, GAP)] },
+        AckPartition { partition: part(1), ranges: [ack(0, 0, RENEW)] },
+    ]
+    let topics = b"\x020123456789abcdef\x03\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x09\x02\x01\x00\x00\x00\x00\x00\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x0a\x02\x00\x00\x00\x00\x00\x00\x01\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x04\x00\x00\x00\x00"
+    for (version, renew, flag) in [(1i16, false, ""), (2, false, "\0"), (2, true, "\x01")] {
+        let want = std.bytes.Bytes.new()
+        want.push_bytes(b"\x02g\x02m\x00\x00\x00\x05")
+        want.push_bytes(flag)
+        want.push_bytes(topics)
+        let w = std.bytes.Bytes.new()
+        write_share_acknowledge(mut w, version, "g", "m", 5, renew, all)
+        assert w.view_of() == want.view_of()
+    }
+}
+
+/// Partition, error code, records and locked offsets.
+priv fn share_answer(move frame: Vec<u8>) -> Result<(i32, Vec<(GroupPartition, i16, Vec<u8>, Vec<Locked>)>), Error> {
+    try {
+        let f = decode_share_fetch(move frame)?
+        let all: Vec<(GroupPartition, i16, Vec<u8>, Vec<Locked>)> = []
+        for i in 0..f.partitions.len() {
+            let p = f.partitions[i]
+            all.push((p.partition, p.error_code, f.record_set(i).to_vec(), p.locked.clone()))
+        }
+        .Ok((f.lock_ms, move all))
+    } catch { e => .Err(e) }
+}
+
+test "the answer with locked records" {
+    let frame = std.bytes.Bytes.new()
+    // Correlation ID, tags, throttle time, error code, no message, 30 seconds, one topic with two partitions.
+    frame.push_bytes(b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x75\x30\x020123456789abcdef\x03")
+    // Partition 1: no error, no message, no acknowledge error, leader 2 with epoch 3, "abc", and two ranges.
+    frame.push_bytes(b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x03\x00\x04abc\x03")
+    frame.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x09\x00\x01\x00")
+    frame.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x0a\x00\x03\x00\x00")
+    // Partition 0: code 6, with messages, null records and no ranges.
+    frame.push_bytes(b"\x00\x00\x00\x00\x00\x06\x04old\x00\x79\x04end\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x01\x00")
+    // The end of the topic, and the address of broker 1.
+    frame.push_bytes(b"\x00\x02\x00\x00\x00\x01\x02h\x00\x00\x23\x84\x03r1\x00\x00")
+    let all = frame.into_vec()
+    assert share_answer(all.clone()) == .Ok((30_000, [
+        (part(1), 0, b"abc".to_vec(), [lock(5, 9), lock(10, 10, 3)]),
+        (part(0), 6, [], []),
+    ]))
+    for n in 0..all.len() { assert share_answer(all[0..n].to_vec()) is .Err(_) }
+    let long = all.clone()
+    long.push(0)
+    assert share_answer(move long) == .Err(.Malformed)
+
+    // The code for the full request is after the throttle time.
+    let refused = all.clone()
+    refused[10] = 122
+    assert share_answer(move refused) == .Err(.Broker(122))
+}
+
+priv fn frame_with(ranges: [(i64, i64, i16)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x75\x30\x020123456789abcdef\x02")
+    w.push_bytes(b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x03\x00\x01")
+    write_len(mut w, ranges.len())
+    for (first, last, deliveries) in ranges {
+        write_i64(mut w, first)
+        write_i64(mut w, last)
+        write_i16(mut w, deliveries)
+        write_no_tags(mut w)
+    }
+    w.push_bytes(b"\x00\x00\x01\x00")
+    w.into_vec()
+}
+
+test "wrong ranges of locked records" {
+    assert share_answer(frame_with([(0, 0, 1), (1, 5, 2)])) is .Ok(_)
+    assert share_answer(frame_with([(0, std.i64.MAX - 1, 1)])) is .Ok(_)
+    for wrong in [[(5i64, 4i64, 1i16), (6, 6, 1)], [(-1, 4, 1), (5, 5, 1)], [(0, 3, 1), (3, 5, 1)], [(4, 5, 1), (0, 1, 1)]] {
+        assert share_answer(frame_with(wrong)) == .Err(.Malformed)
+    }
+    assert share_answer(frame_with([(0, 3, -1)])) == .Err(.Malformed)
+    assert share_answer(frame_with([(0, std.i64.MAX, 1)])) == .Err(.Malformed)
+}
+
+priv fn results_in(version: i16, frame: [u8]) -> Result<(i32, Vec<(GroupPartition, i16)>), Error> {
+    try {
+        let a = decode_share_acknowledge(version, frame)?
+        .Ok((a.lock_ms, a.results.clone()))
+    } catch { e => .Err(e) }
+}
+
+test "the answer for the results" {
+    let start = b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00"
+    let rest = b"\x020123456789abcdef\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x79\x04bad\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00\x02\x00\x00\x00\x01\x02h\x00\x00\x23\x84\x00\x00\x00"
+    let old = start.to_vec()
+    old.push_bytes(rest)
+    let new = start.to_vec()
+    new.push_bytes(b"\x00\x00\x75\x30")
+    new.push_bytes(rest)
+    let want = [(part(1), 0i16), (part(0), 121)].to_vec()
+    assert results_in(1, old) == .Ok((0, want.clone())) && results_in(2, new) == .Ok((30_000, want.clone()))
+    for n in 0..new.len() { assert results_in(2, new[0..n]) is .Err(_) }
+    new.push(0)
+    assert results_in(2, new) == .Err(.Malformed)
+    old[10] = 123
+    assert results_in(1, old) == .Err(.Broker(123))
+}
+
+/// The record sets, the other offsets, and the problem. For example, "10x1 11x1 | 15x2" are two sets. Offset 15 is there
+/// for the second time.
+priv fn locked_in(set: [u8], locked: [Locked], max_bytes: u64 = DEFAULT_MAX_BYTES)
+    -> (str, Vec<AckRange>, Option<(Error, i64)>)
+{
+    let all = read_locked(set, locked, max_bytes)
+    let text = ""
+    for (rs, deliveries) in all.sets {
+        assert rs.len() == deliveries.len() && rs.len() > 0
+        if !text.is_empty() { text = "${text} |" }
+        for i in 0..rs.len() {
+            let space = if text.is_empty() { "" } else { " " }
+            text = "${text}${space}${rs.record(i).offset}x${deliveries[i]}"
+        }
+    }
+    (text, all.others.clone(), all.problem)
+}
+
+priv fn all_of(sets: [Vec<u8>]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    for s in sets { w.push_bytes(s) }
+    w.into_vec()
+}
+
+test "only the locked records" {
+    // Batches 10-12, 13-14 and 20-21. Offsets 15 to 19 have no records.
+    let set = all_of([records_from(10, 3)?, records_from(13, 2)?, records_from(20, 2)?])
+    assert locked_in(set, [lock(10, 21)]) == (
+        "10x1 11x1 12x1 13x1 14x1 20x1 21x1", [ack(15, 19, GAP)], .None,
+    )
+    // Other consumers have some of them.
+    assert locked_in(set, [lock(11, 11, 2), lock(14, 16), lock(18, 20, 3)]) == (
+        "11x2 14x1 20x3", [ack(15, 16, GAP), ack(18, 19, GAP)], .None,
+    )
+    // Only gaps.
+    assert locked_in(set, [lock(15, 19)]) == ("", [ack(15, 19, GAP)], .None)
+    // Without locks, we have nothing to do.
+    assert locked_in(set, []) == ("", [], .None)
+    // The end of a transaction.
+    let control = build(TestBatch { base_offset: 12, attributes: CONTROL_FLAG }, RECORD_A)
+    assert locked_in(all_of([records_from(10, 2)?, move control]), [lock(10, 12)]) == (
+        "10x1 11x1", [ack(12, 12, GAP)], .None,
+    )
+}
+
+test "locked offsets that are not in the answer go back" {
+    let set = all_of([records_from(10, 2)?, records_from(12, 2)?])
+    // Kafka can lock more than it sends, or cut the last batch.
+    let first = "10x1 11x1"
+    assert locked_in(set[0..set.len() - 1], [lock(10, 13)]) == (first.clone(), [ack(12, 13, RELEASE)], .None)
+    assert locked_in(records_from(10, 2)?, [lock(10, 30)]) == (first.clone(), [ack(12, 30, RELEASE)], .None)
+    assert locked_in([], [lock(10, 11), lock(15, 15)]) == ("", [ack(10, 11, RELEASE), ack(15, 15, RELEASE)], .None)
+    // Only the cut batch has locks. It is not a damaged one.
+    assert locked_in(set[0..set.len() - 1], [lock(12, 13)]) == ("", [ack(12, 13, RELEASE)], .None)
+    // All records are older than the locks.
+    assert locked_in(set, [lock(50, 51)]) == ("", [ack(50, 51, RELEASE)], .None)
+}
+
+test "a bad batch goes back, and the others do not" {
+    let set = all_of([records_from(10, 2)?, damaged(12)?, records_from(15, 2)?, damaged(17)?, records_from(18, 1)?])
+    assert locked_in(set, [lock(10, 18)]) == (
+        "10x1 11x1 | 15x1 16x1 | 18x1",
+        [ack(12, 14, RELEASE), ack(17, 17, RELEASE)],
+        .Some((.BadCrc, 12)),
+    )
+    // Another consumer has the bad batch.
+    assert locked_in(set, [lock(10, 11), lock(15, 16)]) == (
+        "10x1 11x1 | 15x1 16x1", [], .None,
+    )
+    // Offset 11 is a gap after a good batch, and not a part of the bad one.
+    let gap = all_of([records_from(10, 1)?, damaged(15)?, records_from(18, 1)?])
+    assert locked_in(gap, [lock(11, 12), lock(15, 15), lock(18, 18)]) == (
+        "18x1", [ack(11, 12, GAP), ack(15, 15, RELEASE)], .Some((.BadCrc, 15)),
+    )
+    // The bad batch is the last one.
+    assert locked_in(all_of([records_from(10, 1)?, damaged(11)?]), [lock(10, 11)]) == (
+        "10x1", [ack(11, 11, RELEASE)], .Some((.BadCrc, 11)),
+    )
+    // The offsets of the batches must go up, so this one is not in the answer.
+    let wrong_order = all_of([records_from(10, 2)?, records_from(10, 2)?])
+    assert locked_in(wrong_order, [lock(10, 13)]) == (
+        "10x1 11x1", [ack(12, 13, RELEASE)], .None,
+    )
+}
+
+test "the memory limit is for one record set" {
+    let set = all_of([records_from(10, 2)?, records_from(12, 2)?, records_from(14, 9)?, records_from(23, 1)?])
+    // Two records and their bytes, but not three records.
+    let one = std.mem.size_of<RecordPos>() * 2 + 40
+    assert locked_in(set, [lock(10, 23)], one) == (
+        "10x1 11x1 | 12x1 13x1 | 23x1",
+        [ack(14, 22, RELEASE)],
+        .Some((.TooLarge, 14)),
+    )
+}
+
+test "each byte of a wrong record set" {
+    let set = all_of([records_from(10, 2)?, records_from(12, 1)?])
+    let locked = [lock(10, 11), lock(12, 14, 2)]
+    for at in 0..set.len() {
+        for bit in 0..8u64 {
+            let wrong = set.clone()
+            wrong[at] ^= (1u64 << bit).to_u8()
+            let all = read_locked(wrong, locked, DEFAULT_MAX_BYTES)
+            // Each locked offset has one answer.
+            let seen: Vec<i64> = []
+            for (rs, _) in all.sets { for r in rs.records { seen.push(r.offset) } }
+            for o in all.others { for offset in o.first..=o.last { seen.push(offset) } }
+            seen.sort()
+            assert seen == [10, 11, 12, 13, 14]
+        }
+    }
+}
