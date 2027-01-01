@@ -5,7 +5,7 @@ priv const HOST: str = "localhost"
 priv const PORT: u16 = 19092
 priv const TIMESTAMP: i64 = 1_797_752_972_000
 
-/// Broker 2 closes a connection that is idle for 2 seconds. If it does this at the moment of a change, the change has no
+/// Broker 2 closes a connection that is idle for 4 seconds. If it does this at the moment of a change, the change has no
 /// known result.
 priv fn open_admin(host: str) -> kafka.Admin
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
@@ -78,6 +78,8 @@ pub fn broker_tests.main()
         defer a.close()
         test_brokers(mut a)?
         passed("our admin client lists the brokers, and reads and changes their settings")
+        test_quorum(mut a)?
+        passed("our admin client shows the controllers of the cluster")
         test_log_levels(mut a)?
         passed("our admin client reads and changes the log levels of a broker")
         test_disks(mut a)?

@@ -741,7 +741,7 @@ priv fn throttle_time_in(api_key: i16, frame: [u8]) -> i32 {
             // It is at another place, see `receive_produce` and `api_versions`.
             PRODUCE | API_VERSIONS => .Ok(0),
             // They do not have it.
-            SASL_HANDSHAKE | SASL_AUTHENTICATE | WRITE_TXN_MARKERS => .Ok(0),
+            SASL_HANDSHAKE | SASL_AUTHENTICATE | WRITE_TXN_MARKERS | DESCRIBE_QUORUM => .Ok(0),
             OFFSET_DELETE => {
                 let _error_code = read_i16(mut r)?
                 .Ok(read_i32(mut r)?)

@@ -2,6 +2,7 @@
 namespace broker_tests
 
 priv const NO_BROKER: i16 = 5
+priv const NOT_REGISTERED: i16 = 102
 
 /// Some settings of broker 2 change, and are the same as before at the end.
 priv fn test_brokers(mut a: kafka.Admin)
@@ -17,7 +18,7 @@ priv fn test_brokers(mut a: kafka.Admin)
 
     // Each broker answers for itself. In `compose.yml`, only broker 2 has a value for the second one.
     let name = "connections.max.idle.ms"
-    for (id, idle, source) in [(1i32, "600000", kafka.SettingSource.Default), (2, "2000", .File)] {
+    for (id, idle, source) in [(1i32, "600000", kafka.SettingSource.Default), (2, "4000", .File)] {
         let all = a.broker_settings(.Some(id))?
         assert setting_in(all, "node.id") == .Some(broker_setting("node.id", "${id}", .File, false))
         assert setting_in(all, name) == .Some(broker_setting(name, idle, source, false))
@@ -182,4 +183,41 @@ priv fn broker_2_is_down()
     // The output of the program has this error.
     if error is .Some(e) && e != .Broker(NO_BROKER) { fail e }
     assert error == .Some(.Broker(NO_BROKER))
+
+    // Kafka forgets the broker.
+    assert a.unregister_broker(2)? is .None
+    assert a.unregister_broker(2)? is .Some(e) && e.code == NOT_REGISTERED
+    // Broker 1 reads this from the metadata a moment later.
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while a.cluster_info()?.brokers.len() != 1 {
+        assert std.sys.Clock.now() < until
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    assert a.cluster_info()?.brokers[0].node_id == 1
+}
+
+/// Broker 1 is the only controller, and broker 2 reads the metadata from it.
+priv fn test_quorum(mut a: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let q = a.quorum()?
+    assert q.leader == 1 && q.leader_epoch >= 1 && q.voters.len() == 1 && q.observers.len() == 1
+    let (one, two) = (q.voters[0].clone(), q.observers[0].clone())
+    assert one.node_id == 1 && two.node_id == 2 && two.listeners.is_empty()
+    assert q.committed is .Some(committed) && one.end_offset is .Some(end) && committed > 0 && end >= committed
+    assert two.end_offset is .Some(end) && end > 0
+    // The clock of the container can be a bit different.
+    for time in [one.last_fetch_ms, one.last_caught_up_ms, two.last_fetch_ms, two.last_caught_up_ms] {
+        assert time is .Some(ms) && ms > now - 60_000 && ms < now + 60_000
+    }
+    // Kafka 3.9 and newer say the address of the controller.
+    for l in one.listeners { assert l.name == "CONTROLLER" && l.host == "kafka" && l.port == 9093 }
+    let status = in_container("${TOOLS}/kafka-metadata-quorum.sh ${SERVER} describe --status")?
+    assert status.contains("LeaderId:") && status.contains("${q.leader_epoch}")
+    // The IDs are the same as in the tool.
+    if two.directory_id is .Some(id) { assert status.contains(id) }
+    assert one.listeners.is_empty() || two.directory_id is .Some(_)
+    assert a.unregister_broker(77)? is .Some(e) && e.code == NOT_REGISTERED
 }

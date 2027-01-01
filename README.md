@@ -21,7 +21,7 @@ without C libraries. It has a producer, a consumer and an admin client.
 - **Admin client**: creates and deletes topics, adds partitions, reads and changes the settings of topics and brokers,
   deletes old records, and lists, describes and deletes groups. It also changes the offsets of groups, the access
   rules (ACLs), the limits for clients (quotas), and the passwords of users (SCRAM), it moves partitions to other
-  brokers, and it finds open transactions and ends those that hang.
+  brokers, it shows the controllers and removes old brokers, and it finds open transactions and ends those that hang.
 - **Monitoring**: counters for records, bytes, new tries, problems and connections, and the lag of a consumer.
 - **Compression**: gzip, snappy, lz4 and zstd.
 - **Security**: TLS 1.3, and logins with PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
@@ -618,6 +618,43 @@ if admin.change_broker_settings(change)? is .Some(e) { std.sys.Stdio.eprintln("$
 - Each broker with a copy of a partition needs space for it. The sizes are without the index files.
 - If a disk is broken, its directory has an `error`, and the other directories still have their values.
 - `Broker(31)` means that you may not see this, and `Broker(5)` that the broker is not there.
+
+### Controllers
+
+The controllers keep the metadata of the cluster: its topics, settings, access rules and so on. More than half of them
+must work, or the cluster cannot change anything. With an open `kafka.Admin`:
+
+```blood
+let quorum = admin.quorum()?
+std.sys.Stdio.eprintln("controller ${quorum.leader} is the leader")
+let now = std.sys.Clock.wall().ns / 1_000_000
+for v in quorum.voters {
+    if v.last_caught_up_ms is .Some(ms) && now - ms < 10_000 { continue }
+    std.sys.Stdio.eprintln("controller ${v.node_id} is down or slow")
+}
+```
+
+- `voters` are the controllers, and `observers` are the servers that only read the metadata, for example the brokers.
+- `last_fetch_ms` says when a server last asked for new metadata, and `last_caught_up_ms` when it last had all of it. If
+  these times are old, the server is down or slow. They come from the clock of the leader.
+- `Broker(31)` means that you may not see this. If there is no leader, the call waits for one until the end of
+  `connection.timeout_ms`.
+
+### Remove a broker
+
+Kafka remembers a broker that stopped. If it never comes back, remove it:
+
+```blood
+if admin.unregister_broker(3)? is .Some(e) { std.sys.Stdio.eprintln("${e.message} (${e.code})") }
+```
+
+- First [move its partitions](#move-partitions) to other brokers, and then stop it. **Kafka does not check this.** If a
+  partition has copies only on this broker, nobody can use it any more.
+- A broker that still runs gets no more work, and comes back after a restart.
+- The result is an error if Kafka refuses this, for example with 102 if it does not know the broker, or with 31 if you
+  may not do it.
+- If the call fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have
+  removed the broker. You can call it again if the broker did not start since then.
 
 ### Log levels
 

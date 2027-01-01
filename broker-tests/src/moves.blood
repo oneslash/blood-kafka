@@ -95,7 +95,7 @@ priv fn slow_move(mut a: kafka.Admin)
     setting_after(mut a, .Some(2), rate, .None)?
 }
 
-/// Changes a setting of broker 2. It closes a connection after 2 seconds without a request, and a change is sent only
+/// Changes a setting of broker 2. It closes a connection after 4 seconds without a request, and a change is sent only
 /// one time, so the change follows right after another request.
 priv fn change_two(mut a: kafka.Admin, change: kafka.BrokerChange)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }

@@ -36,7 +36,7 @@ priv fn test_scram(trusted: kafka.Tls)
     let shown = in_container("${TOOLS}/kafka-configs.sh ${SERVER} --describe --entity-type users --entity-name carol")?
     assert shown.contains("SCRAM-SHA-512=iterations=16384")
 
-    // The tool needs some time, and broker 2 closes connections after 2 seconds. A read can connect again.
+    // The tool needs some time, and broker 2 closes connections after 4 seconds. A read can connect again.
     scram_after(mut a, .Some("carol"), [carol.clone()])?
 
     // A password for the other mechanism does not change the first one.
