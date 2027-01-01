@@ -164,7 +164,7 @@ test "the leader moves before it deletes records" {
         assert sent.len() == 2 && sent[1].1 == asked_to_delete([(0, 5)], 400).2
 
         // For the end of the partition, a new leader can have newer records.
-        for code in [NOT_LEADER, UNKNOWN_TOPIC_OR_PARTITION, LEADER_NOT_AVAILABLE, UNKNOWN_SERVER_ERROR] {
+        for code in [NOT_LEADER, UNKNOWN_TOPIC_OR_PARTITION, UNKNOWN_SERVER_ERROR] {
             one.answer(metadata_with(TOPIC_ID, [1]))
             one.answer(records_deleted([(0, -1, code)]))
             assert a.delete_records([before(0, .None)])? == [refused_records(0, code)]
@@ -354,7 +354,7 @@ test "error codes for deleted records" {
             assert one.requests()?.len() == 2
         }
         // After these codes, it asks for the leader again.
-        for code in [UNKNOWN_TOPIC_OR_PARTITION, LEADER_NOT_AVAILABLE, NOT_LEADER] {
+        for code in [UNKNOWN_TOPIC_OR_PARTITION, NOT_LEADER] {
             one.answer(metadata_with(TOPIC_ID, [1]))
             one.answer(records_deleted([(0, -1, code)]))
             one.answer(metadata_with(TOPIC_ID, [1]))
@@ -500,6 +500,13 @@ test "the error of a new try does not hide that Kafka can have deleted the recor
             assert a.delete_records([before(0, .Some(5))])? == [refused_records(0, want)]
             assert one.requests()?.len() == 4
         }
+        // Partition 1 had no leader at first, so Kafka did nothing there.
+        one.answer(metadata_with(TOPIC_ID, [1, -1]))
+        one.answer(records_deleted([(0, -1, NOT_LEADER)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(records_deleted([(0, -1, 1), (1, -1, 1)]))
+        let results = a.delete_records([before(0, .Some(5)), before(1, .Some(5))])?
+        assert results == [refused_records(0, NOT_LEADER), refused_records(1, 1)] && one.requests()?.len() == 4
         // The new leader does not get the request.
         let two = fake_broker(mut a.cluster, 2)?
         defer two.close()

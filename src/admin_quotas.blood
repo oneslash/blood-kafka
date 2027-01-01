@@ -108,7 +108,7 @@ pub fn Admin.quotas(mut a: Admin, filter: QuotaFilter = QuotaFilter {}) -> Vec<Q
 ///
 /// Returns one result for each change, in the order of `changes`. For each target, Kafka makes all changes, or none of
 /// them if one is wrong. The code is for example 42 for a wrong name or value, and 31 if you may not change the limits.
-/// After the codes 7 (Kafka needed too much time) and -1, Kafka can have made the change.
+/// After the codes 7 (timeout), 41 (new controller) and -1, Kafka can have made the change.
 ///
 /// If the call fails with an error, for example `TimedOut` or `Closed`, Kafka can have made the changes, and this
 /// function does not send them again. You can call it again with the same changes.

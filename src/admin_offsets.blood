@@ -162,7 +162,7 @@ fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset], cha
                     .Save | .Delete =>
                         results.find_index({ r => r.error == .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS)) }) is .Some(_)
                             && results.find_index({ r => can_be_done(r.error) }) is .None,
-                    // Another broker has the offsets of share groups, and the coordinator can use these codes after
+                    // Another broker has the offsets of share groups, and the coordinator can use this code after
                     // this broker made the change.
                     .SaveShare | .DeleteShare => false,
                 }

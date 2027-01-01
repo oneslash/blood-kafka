@@ -74,7 +74,7 @@ pub fn Admin.metrics_subscription(mut a: Admin, name: str) -> Vec<Setting>
 /// Returns `.None` if Kafka saved the change. It can take a moment until all brokers use it. If not, it returns the
 /// error of Kafka, for example 42 for an unknown setting, an empty name or an interval that is too short or too long, 40
 /// for a wrong `match`, and 31 if you may not change it. An interval that is not a number gives 40, and -1 before Kafka
-/// 4.0. After the codes 7 (Kafka needed too much time) and -1, Kafka can have made the change.
+/// 4.0. After the codes 7 (timeout), 41 (new controller) and -1, Kafka can have made the change.
 ///
 /// After an error like `TimedOut` or `Closed`, Kafka can have made the change, and this function does not send it again.
 /// You can call it again with the same change.

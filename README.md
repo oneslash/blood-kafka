@@ -133,8 +133,8 @@ pub fn main()
   need `isolation.level=read_committed`.
 - After an error of `send`, also in one of its results, `send` and `commit` fail with the same error until
   you call `abort`. So you cannot commit only a part of the records.
-- After an error like `Closed` or `TimedOut` from `commit`, Kafka can have the commit. Then `abort` fails
-  too. Call `commit` again, or close the producer.
+- After an error like `Closed` or `TimedOut` from `commit`, Kafka can have the commit. The docs of `commit` list the
+  codes where this is also true. Then `abort` fails too. Call `commit` again, or close the producer.
 - Give each producer that works at the same time its own `transactional_id`, and use the same one after a
   restart. A new producer aborts the open transaction of the old one. The old one then fails with
   `Broker(47)`, `Broker(49)` or `Broker(90)`, also in `abort`, and you can only close it.
@@ -167,7 +167,7 @@ pub fn main()
     provide { std.tasks.PoolTasks } {
         scope {
             let running = fork {
-                queue.run { move record, e => std.sys.Stdio.eprintln("${record.topic}: not stored, ${e}") }
+                queue.run { move record, e => std.sys.Stdio.eprintln("${record.topic}: no offset, ${e}") }
             }
             // Sends the rest, and waits for it.
             defer {
@@ -281,8 +281,8 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
   `consumer.keep_alive()?` during this work, for example after each record. But if Kafka wants to move
   partitions, it waits only 5 minutes for the next `poll`, and then it removes the consumer.
 - If `commit` or `keep_alive` fails with `Broker(22)`, `Broker(25)`, `Broker(27)`, `Broker(69)` or `Broker(110)`, the
-  consumer lost its place in the group. Other consumers get the records since the last `commit` again. Both functions
-  fail until you call `poll`, which joins the group again.
+  consumer lost its place in the group. Other consumers usually get the records since the last `commit` again. Both
+  functions fail until you call `poll`, which joins the group again.
 - `close` leaves the group, and the other consumers get the partitions soon. After a crash, this takes
   as long as Kafka waits for a silent consumer.
 - Consumers with and without `share_partitions` cannot use the same group at the same time. Java consumers can be in
@@ -358,7 +358,8 @@ fn do_job(job: [u8]) -> bool needs { std.sys.Stdio } {
 - If your work needs longer than the lock, call `consumer.renew()?` during this work, for example after each record.
   Then all records since the last `commit` have the full time again. This needs Kafka 4.2.
 - If `commit` fails, `failed` in the error has the partitions with a problem. The other partitions are fine. The
-  group can get these records again. `Broker(121)` means that you were too slow.
+  group can get these records again. But after an error like `TimedOut`, `Closed` or `Broker(15)`, Kafka can also have
+  the results. `Broker(121)` means that you were too slow.
 - You can call `poll` again before `commit`, to get more records. But Kafka locks only 2000 records of a partition
   at the same time (the default).
 - A new group starts with the records that come after `open`. To start with the first ones, change a [setting of the
@@ -480,8 +481,8 @@ pub fn main()
 - `change_settings([kafka.TopicChange { topic: "orders", set: [("retention.ms", "3600000")], reset: ["cleanup.policy"] }])`
   changes only these settings. The ones in `reset` get the default of the brokers again.
 - Each call ends after at most `connection.timeout_ms`, by default 30 seconds. Only a DNS lookup can take longer.
-- If a call fails with an error like `TimedOut` or `Closed`, Kafka can have done the work. Then the same call again
-  can say that a topic exists (36), or that it does not exist (3) after `delete_topics`.
+- If a call fails with an error like `TimedOut` or `Closed`, or a result has the code 7 or -1, Kafka can have done the
+  work. Then the same call again can say that a topic exists (36), or that it does not exist (3) after `delete_topics`.
 - A connection that was idle for `connection.max_idle_ms`, by default 3 minutes, is not used again. The next call opens a
   new one. This must be less than the limit of the brokers (`connections.max.idle.ms`, by default 10 minutes) and of all
   firewalls on the way. If a broker closes a connection at the moment of a change, the call fails with `Closed`.
@@ -595,8 +596,8 @@ for s in admin.group_settings("billing")? {
 - The code 30 means that you may not do this, and 42 that Kafka is too old. `group_settings` fails with them, and
   `change_group_settings` has them in its result. The code 42 is also for an empty name of a group, and for a setting
   that is in a change two times.
-- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
-  it. You can make the same call again.
+- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7, 41 or -1, Kafka can have
+  made it. You can make the same call again.
 
 ## Brokers and their settings
 
@@ -629,8 +630,8 @@ if admin.change_broker_settings(change)? is .Some(e) { std.sys.Stdio.eprintln("$
 - For all brokers, only one of them checks the values. If another one cannot use a value, it only writes this to its log.
 - `Broker(31)` means that you may not see the settings. `change_broker_settings` has the 31 in its result. `Broker(5)`
   means that the broker is not there, and each call waits for it until the end of `connection.timeout_ms`.
-- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
-  it. You can make the same call again.
+- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7, 41 or -1, Kafka can have
+  made it. You can make the same call again.
 
 ### Disk use
 
@@ -825,8 +826,8 @@ for r in admin.elect_leaders([("orders", 0), ("orders", 1)])? {
   `follower.replication.throttled.rate` (bytes for each second) for each broker, and
   `leader.replication.throttled.replicas` and `follower.replication.throttled.replicas` (`*` for all) for the topic,
   and reset them after the move. Before Kafka 4.0, the two rates do nothing with `broker: .None`.
-- If a call fails with an error like `TimedOut` or `Closed`, or a result has the code 7 or -1, Kafka can have done the
-  work. You can make the same call again. Then the codes 85 (no move to stop) and 84 can mean that the first call
+- If a call fails with an error like `TimedOut` or `Closed`, or a result has the code 7, 41 or -1, Kafka can have done
+  the work. You can make the same call again. Then the codes 85 (no move to stop) and 84 can mean that the first call
   worked.
 
 ## Find open transactions
@@ -904,8 +905,8 @@ for q in admin.quotas(kafka.QuotaFilter { user: .Some(.Name("billing")) })? {
 - Two limits are different. Over the `controller_mutation_rate`, the client waits too, but Kafka also does not create or
   delete the topic or the partitions, and the result has the code 89. Try it again later. Over the
   `connection_creation_rate`, Kafka closes the new connection after some time.
-- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
-  it. You can make the same call again.
+- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7, 41 or -1, Kafka can have
+  made it. You can make the same call again.
 
 ## Metrics of clients
 
@@ -939,8 +940,8 @@ for name in admin.metrics_subscriptions()? {
   says if it would work.
 - The code 31 means that you may not do this, and 42 is also for an empty name. `metrics_subscriptions` and
   `metrics_subscription` fail with them, and `change_metrics_subscription` has them in its result.
-- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
-  it. You can make the same call again.
+- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7, 41 or -1, Kafka can have
+  made it. You can make the same call again.
 
 ## Passwords of users
 
@@ -967,8 +968,8 @@ for p in admin.scram_passwords()? { std.sys.Stdio.eprintln("${p.user}: ${p.mecha
   password for the other mechanism stays, so look at `scram_passwords` to delete all of a user. The access rules stay
   too.
 - It can take a moment until all brokers know a change.
-- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
-  it. You can make the same call again, but a second delete can have the code 91.
+- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7, 41 or -1, Kafka can have
+  made it. You can make the same call again, but a second delete can have the code 91.
 
 ## Access rules
 
@@ -1004,9 +1005,11 @@ for r in admin.delete_access_rules(rules)? {
   default.
 - `delete_access_rules` deletes only exactly the same rules. Look at `error` and at `existed`: if there is an error, or
   if `existed` is false, the user can still have access.
+- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7, 41 or -1, Kafka can have
+  made it. Make the same call again: Kafka never has a rule two times. But after a second delete, `existed` can be
+  false.
 - The code 54 means that the brokers have no authorizer, and 31 that you may not see or change the rules. `access_rules`
   fails with `Broker(54)` or `Broker(31)`. The other two functions have the code in the `error` of each result.
-- After an error like `TimedOut` or `Closed`, call it again with the same rules. Kafka never has a rule two times.
 - It can take a moment until all brokers know a change.
 
 ## Monitoring

@@ -10,12 +10,17 @@ priv const TXN_OFFSET_COMMIT: i16 = 28
 
 /// Something failed in the broker, before or after it did the work.
 priv const UNKNOWN_SERVER_ERROR: i16 = -1
+/// A newer producer has the ID, or Kafka aborted the transaction because it was open for too long.
+priv const INVALID_PRODUCER_EPOCH: i16 = 47
 /// There is no transaction to end.
 priv const INVALID_TXN_STATE: i16 = 48
+priv const INVALID_PRODUCER_ID_MAPPING: i16 = 49
 /// Kafka still ends the last transaction.
 priv const CONCURRENT_TRANSACTIONS: i16 = 51
 /// Another partition of the same request has the real error.
 priv const OPERATION_NOT_ATTEMPTED: i16 = 55
+/// Same as 47, from newer brokers.
+priv const PRODUCER_FENCED: i16 = 90
 
 /// Kafka usually ends a transaction in some milliseconds.
 priv const TRANSACTION_ENDS_MS: u64 = 20
@@ -65,9 +70,11 @@ fn Transaction.failed(mut t: Transaction, e: Error) { if t.is_used() && t.proble
 /// If a `send` of this transaction had an error, `commit` fails with the same error, and you must call
 /// `abort`. So Kafka never shows only a part of the records.
 ///
-/// It takes at most `connection.timeout_ms`, and only a DNS lookup can take longer. After an error like
-/// `Closed` or `TimedOut`, you cannot know if Kafka did the commit. Then call `commit` again, or close the
-/// producer.
+/// It takes at most `connection.timeout_ms`, and only a DNS lookup can take longer.
+///
+/// After an error that is not `Broker`, for example `Closed` or `TimedOut`, Kafka can have done the commit. In rare
+/// cases, this is also true for the codes -1, 14, 15, 16, 48, 49, 51 and 90. Then `abort` fails too. Call `commit`
+/// again, or close the producer. If `abort` works, Kafka did not do the commit.
 ///
 /// `Broker(47)`, `Broker(49)` and `Broker(90)` mean that a newer producer has the same `transactional_id`,
 /// that the transaction was open for longer than `transaction_timeout_ms`, or that Kafka forgot the ID because
@@ -139,8 +146,10 @@ priv fn Producer.end_with_commit(mut p: Producer, until: u64)
 {
     if !p.transaction.open { return }
     p.ask_coordinator(.End(true), until) catch { e => {
-        p.transaction.problem = .Some(e)
-        fail e
+        // If Kafka can have the commit from an earlier try, `problem` has its error, and a clear error must not hide it.
+        let reason = p.transaction.problem ?? e
+        p.transaction.problem = .Some(reason)
+        fail reason
     } }
 }
 
@@ -251,7 +260,11 @@ priv fn Producer.ask_coordinator(mut p: Producer, question: TransactionRequest, 
         // A coordinator that does not answer leaves time to find the new one.
         let done: Result<(), Error> = try { .Ok(p.ask_once(question, end_of_try(until))?) } catch { e => .Err(e) }
         let .Err(e) = done else { return }
-        if question is .End(true) && can_have_commit(e) { p.transaction.unknown = true }
+        if question is .End(true) && can_have_commit(e) {
+            p.transaction.unknown = true
+            // The caller must know that this producer cannot work any more, also if later no broker answers.
+            if !is_fenced(p.transaction.problem) { p.transaction.problem = .Some(e) }
+        }
         p.prepare_next_question(e, until)?
     }
 }
@@ -267,9 +280,19 @@ priv fn Producer.prepare_next_question(mut p: Producer, e: Error, until: u64) ne
     std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
 }
 
-/// Only a clear answer says that Kafka did not commit. A cancelled task or a broken answer is not one.
+/// Only a clear answer says that Kafka did not commit. A cancelled task or a broken answer is not one. Kafka looks at
+/// the producer again after it saved the commit, so also the codes about the producer are not clear.
 priv fn can_have_commit(e: Error) -> bool {
-    !(e is .Broker(_)) || can_ask_again(e) || e == .Broker(UNKNOWN_SERVER_ERROR)
+    match e {
+        .Broker(UNKNOWN_SERVER_ERROR | INVALID_TXN_STATE) => true,
+        .Broker(_) => is_fenced(.Some(e)) || can_ask_again(e),
+        _ => true,
+    }
+}
+
+/// Kafka does not work with this producer any more.
+priv fn is_fenced(e: Option<Error>) -> bool {
+    e is .Some(.Broker(INVALID_PRODUCER_EPOCH | INVALID_PRODUCER_ID_MAPPING | PRODUCER_FENCED))
 }
 
 /// The coordinator moves or starts, or there is no answer.
@@ -316,12 +339,13 @@ priv fn write_add_partitions(mut w: std.bytes.Bytes, id: str, current: Sequence,
 }
 
 /// Fails with the most useful error of all partitions.
-priv fn decode_add_partitions(frame: [u8], count: u64) fails { Error } {
+priv fn decode_add_partitions(frame: [u8], partitions: [PartitionOffset]) fails { Error } {
     let r = std.bytes.Reader.new(frame)
     skip_header(mut r)?
-    let results = read_topics(ADD_PARTITIONS_TO_TXN, false, frame, mut r)?
+    let all = read_topics(ADD_PARTITIONS_TO_TXN, false, frame, mut r)?
     skip_tags(mut r)?
-    if !r.is_empty() || results.len() != count { fail .Malformed }
+    if !r.is_empty() { fail .Malformed }
+    let results = answers_for(partitions, all)?
     let last: i16 = 0
     for p in results {
         if p.error_code != 0 { last = p.error_code }

@@ -494,11 +494,13 @@ priv fn Consumer.quiet_until(mut c: Consumer) -> u64 needs { std.sys.Poll, std.s
 /// after 7 days, so `commit` saves all of them again every hour.
 ///
 /// Fails with `InvalidInput` if the consumer has no group. It takes at most `connection.timeout_ms`,
-/// and only a DNS lookup can take longer. After an error, you can call it again.
+/// and only a DNS lookup can take longer. After an error, Kafka can have the position of some or all partitions, and
+/// you can call it again.
 ///
 /// With `share_partitions`, the errors `Broker(22)`, `Broker(25)`, `Broker(27)`, `Broker(69)` and `Broker(110)` mean
-/// that this consumer lost its place in the group. It did not save the position, so the next owners of the partitions
-/// get the records since the last `commit` again. `commit` fails until the next `poll`, which joins the group again.
+/// that this consumer lost its place in the group. Then Kafka usually did not save the position, so the next owners of
+/// the partitions get the records since the last `commit` again. `commit` fails until the next `poll`, which joins the
+/// group again.
 pub fn Consumer.commit(mut c: Consumer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
