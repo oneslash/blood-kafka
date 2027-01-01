@@ -313,6 +313,41 @@ test "close_and_leave after the connection of the first join broke" {
     }
 }
 
+test "Kafka refuses the second join, and can still have the first one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // Only if the group moves, this says nothing about the first join.
+        for (codes, is_open) in [
+            ([NOT_COORDINATOR].to_vec(), true), ([COORDINATOR_LOAD_IN_PROGRESS, NOT_COORDINATOR].to_vec(), true),
+            ([GROUP_AUTHORIZATION_FAILED].to_vec(), false), ([NOT_COORDINATOR, FENCED_INSTANCE_ID].to_vec(), false),
+        ] {
+            let c = static_classic(JOIN, "", [])
+            defer c.close()
+            c.limits.max_wait_ms = 0
+            let one = fake_broker(mut c.cluster, 1)?
+            let first = poll_error(mut c)
+            one.close()
+            assert first is .None && poll_error(mut c) is .None && c.member.must_leave(true)
+            let two = fake_broker(mut c.cluster, 1)?
+            defer two.close()
+            for code in codes {
+                two.answer(coordinator_is(1))
+                two.answer(join_refused(code))
+                std.sys.Clock.sleep(std.time.millis(100))
+                let _ = poll_error(mut c)
+            }
+            assert keys_of(two)?.len() == 2 * codes.len() && c.member.must_leave(true) == is_open
+        }
+        // The first join itself: Kafka does not have it.
+        let c = static_classic(JOIN, "", [])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(join_refused(NOT_COORDINATOR))
+        c.limits.max_wait_ms = 0
+        assert poll_error(mut c) is .None && !c.member.must_leave(true)
+    }
+}
+
 test "only a first join with an instance ID leaves without a member ID" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         for (id, has_instance) in [("", true), ("", false), ("member-a", true)] {

@@ -386,7 +386,10 @@ priv fn leader_stops(mut writer: kafka.Connection)
     // Two messages, so that it has a connection to each broker.
     let _ = send_numbers(mut p, "idle", 21, 22)?
 
+    let start = std.sys.Clock.now()
     let _ = docker(["compose", "kill", "kafka2"])?
+    // Kafka finds a new leader after 3 seconds. On a slow computer, this can be before the first `poll`.
+    let is_slow = std.sys.Clock.now() - start > 2 * SECOND
     let end = std.sys.Clock.now() + 20 * SECOND
     let errors: u64 = 0
     while true {
@@ -401,7 +404,7 @@ priv fn leader_stops(mut writer: kafka.Connection)
         errors += 1
         std.sys.Clock.sleep(std.time.millis(100))
     }
-    assert errors > 0
+    assert errors > 0 || is_slow
     c.commit()?
     broker_2_is_down()?
 
