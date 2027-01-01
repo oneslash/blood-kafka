@@ -22,6 +22,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 - **`ShareConsumer.commit` and `release`:** if Kafka can have the results of a first try, you get the error of this try. Before, a later try could replace it with `Broker(121)`, which says that the records were not accepted.
 - `Producer.send` in a transaction and the functions of `Admin` that change topics fail with `Malformed` if an answer of Kafka has a partition two times, or two different results for a topic. Before, they did not see this.
 - The docs of all changes of `Admin` list the codes after which Kafka can have made the change.
+- **Groups that Kafka 4 does not change to the new protocol:** a consumer with `share_partitions` now joins them with the old protocol. Before, `open` and `poll` failed with `Broker(69)`.
 - **Errors of `send`:** the docs of `SendResult.offset` say after which errors Kafka can have the records, for example after `Broker(-1)`. Before, they named only errors like `Closed` and `TimedOut`, so a program could send the same records again after another code.
 - `send` and `SendQueue` refuse an answer that has the same partition two times with `Malformed`. Before, they used the first result.
 - **Controllers as `hosts`:** if the `hosts` of an `Admin` are controllers, a change like `Admin.unregister_broker` now goes to the active controller. Before, it could go to another one, which refuses it each time.

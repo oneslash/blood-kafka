@@ -301,8 +301,10 @@ but the old way has some differences:
 - If a topic gets more partitions, the group finds them after at most 5 minutes.
 - After an update from Kafka 3 to Kafka 4, a consumer that is already in a group stays in the old way until it opens
   again or loses its place in the group. Consumers of both ways can be in the same group, so you can restart them one
-  after the other. Only if somebody set `group.consumer.migration.policy` of the brokers to another value than
-  `bidirectional` or `upgrade`, first stop all of them.
+  after the other.
+- On Kafka 4, somebody can forbid groups with both ways (`group.consumer.migration.policy` of the brokers). Then a
+  consumer also uses the old way while the group has consumers in the old way. If the group already has the new way, a
+  consumer that is still in the old way gets `Broker(23)` one time, and then `poll` joins in the new way.
 
 ## Share groups
 
