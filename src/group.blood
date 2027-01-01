@@ -1,5 +1,5 @@
-/// The members of a group share the partitions of their topics (KIP-848). Kafka chooses the partitions
-/// of each member, and tells them in the answers to its heartbeats (ConsumerGroupHeartbeat v1, from
+/// The new way to share the partitions of a group (KIP-848). For the old one, see `classic_group.blood`. Kafka chooses
+/// the partitions of each member, and tells them in the answers to its heartbeats (ConsumerGroupHeartbeat v1, from
 /// Kafka 4.0).
 namespace kafka
 
@@ -44,6 +44,13 @@ struct Member {
     assigned: Vec<GroupPartition> = [],
     /// When to send the next heartbeat.
     heartbeat_at: u64 = 0,
+    /// Uses the old way. Then `epoch` is the generation of the group, and the ID is from Kafka. It is empty before
+    /// that.
+    is_classic: bool = false,
+    /// Only for the old way: the partitions in `assigned`, with the names of the topics.
+    named: Vec<MemberTopic> = [],
+    /// Only for the old way: the group changes, so the next `poll` must give back all partitions and join again.
+    must_join: bool = false,
 }
 
 /// A new member, with a random ID.
@@ -68,6 +75,7 @@ fn Member.use_heartbeat(mut m: Member, move h: Heartbeat, sent_at: u64) fails { 
 /// Then other members can have its partitions, so it must stop to read all of them. The next heartbeats
 /// join the group again.
 fn Member.lost_place(mut m: Member, e: Error) -> bool {
+    if m.is_classic { return m.lost_generation(e) }
     m.epoch = match e {
         .Broker(UNKNOWN_MEMBER_ID) => JOIN,
         // Somebody deleted the group. A new member gets this too if the name belongs to another type of
@@ -81,6 +89,53 @@ fn Member.lost_place(mut m: Member, e: Error) -> bool {
     m.assigned = []
     m.heartbeat_at = 0
     true
+}
+
+/// The same for the old way.
+priv fn Member.lost_generation(mut m: Member, e: Error) -> bool {
+    match e {
+        .Broker(UNKNOWN_MEMBER_ID) if !m.id.is_empty() => m.id = "",
+        // Kafka still knows the ID.
+        .Broker(ILLEGAL_GENERATION | REBALANCE_IN_PROGRESS) => {}
+        _ => return false,
+    }
+    m.leave_generation()
+    true
+}
+
+/// The member has no partitions, and it must join again.
+fn Member.leave_generation(mut m: Member) {
+    m.epoch = JOIN
+    m.owned = []
+    m.assigned = []
+    m.must_join = false
+    m.heartbeat_at = 0
+}
+
+/// Kafka can know this member, so it must leave the group at the end.
+fn Member.must_leave(m: Member) -> bool { if m.is_classic { !m.id.is_empty() } else { m.epoch != JOIN } }
+
+/// Finds the topic IDs for `named`. In the new way, `named` is empty, and Kafka sends the IDs.
+fn Member.find_ids(mut m: Member, all: Metadata) {
+    if !m.is_classic { return }
+    // A broker with old metadata must not take away what we already read.
+    m.assigned = m.owned.clone()
+    for t in all.topics {
+        for p in t.partitions {
+            let key = GroupPartition { topic_id: t.topic.id, partition: p.partition }
+            if m.assigned.contains(key) { continue }
+            if m.named.find_index({ n => n.topic == t.topic.name && n.partitions.contains(p.partition) }) is .Some(_) {
+                m.assigned.push(key)
+            }
+        }
+    }
+}
+
+/// `find_ids` did not find all partitions, or the topic has another ID now.
+fn Member.misses_ids(m: Member) -> bool {
+    let count: u64 = 0
+    for t in m.named { count += t.partitions.len() }
+    m.assigned.len() < count
 }
 
 /// Gives back the partitions that Kafka wants to move. Returns if there are any. Stop to read them, and

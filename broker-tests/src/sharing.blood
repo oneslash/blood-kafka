@@ -1,48 +1,44 @@
-/// The checks for `share_partitions`. All consumers use the group "shared" and topic "shared", which has 6
-/// partitions on 2 brokers. Kafka removes a silent consumer after 8 seconds.
+/// The checks for `share_partitions`. All consumers use topic "shared", and most of them group "shared". The topic has
+/// 6 partitions on 2 brokers. Kafka removes a silent consumer after 8 seconds, or after 45 seconds in the old way of
+/// Kafka 3.
 namespace broker_tests
 
 priv const UNKNOWN_MEMBER_ID: i16 = 25
 
-priv fn test_sharing(can_share: bool)
+priv fn test_sharing(new_groups: bool)
     needs {
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio,
     }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
-    if !can_share {
-        let error: Option<kafka.Error> = try {
-            open_shared()?.close()
-            .None
-        } catch { e => .Some(e) }
-        assert error == .Some(.UnsupportedVersion)
-        passed("Kafka 3 cannot share partitions, and open fails")
-        return
-    }
     let p = open_producer()?
     defer p.close()
     // How often the consumers got each number.
     let copies: Vec<u64> = []
-    let a = open_shared()?
+    let a = open_shared("shared")?
     defer a.close()
     one_leaves(mut p, mut a, mut copies)?
     passed("two consumers share the partitions, and after one leaves, the other one has all of them")
     one_freezes(mut p, mut a, mut copies)?
     passed("a consumer freezes, and the other one gets its partitions and the records after the last commit")
-    long_work(mut p, mut a, mut copies)?
+    // Longer than the time of a silent consumer.
+    long_work(mut p, mut a, mut copies, if new_groups { 10 } else { 50 })?
     passed("a consumer works for a long time, and keep_alive keeps its partitions")
-    more_partitions(mut a, mut copies)?
+    more_partitions(mut p, mut a, mut copies, new_groups)?
     passed("the topic gets two partitions, and the consumer reads them")
+    start_java("shared", if new_groups { "consumer" } else { "classic" })?
     together_with_java(mut p, mut a, mut copies)?
     passed("a Java consumer and our consumer share the partitions")
+    java_is_first(mut p, mut copies)?
+    passed("our consumer joins the group of a Java consumer with default settings")
 }
 
 /// ConsumerGroupHeartbeat v1 came with Kafka 4.0.
-priv fn can_share_partitions() -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+priv fn has_new_groups() -> bool needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     !std.text.starts_with(in_container("${TOOLS}/kafka-topics.sh --version 2>/dev/null")?, "3.")
 }
 
-priv fn open_shared() -> kafka.Consumer
+priv fn open_shared(group: str) -> kafka.Consumer
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error }
 {
@@ -50,7 +46,7 @@ priv fn open_shared() -> kafka.Consumer
         hosts: ["localhost:19093", "localhost:19092"],
         topics: [kafka.ConsumerTopic { name: "shared" }],
         start: .Earliest,
-        group: .Some("shared"),
+        group: .Some(group.clone()),
         share_partitions: true,
         // One thread uses two consumers, so they must not wait long for each other.
         limits: kafka.FetchLimits { max_wait_ms: 100 },
@@ -87,7 +83,7 @@ priv fn take_all(mut c: kafka.Consumer, mut copies: Vec<u64>) -> u64
 {
     let start = std.sys.Clock.now()
     while copies.contains(0) {
-        assert std.sys.Clock.now() - start < 30 * SECOND
+        assert std.sys.Clock.now() - start < 90 * SECOND
         let _ = take(mut c, mut copies)?
         c.commit()?
     }
@@ -122,7 +118,7 @@ priv fn one_leaves(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Vec
     send_next(mut p, mut copies, 60)?
     let _ = take_all(mut a, mut copies)?
     {
-        let b = open_shared()?
+        let b = open_shared("shared")?
         defer b.close()
         until_both_work(mut p, mut a, mut b, mut copies)?
         send_next(mut p, mut copies, 60)?
@@ -137,7 +133,7 @@ priv fn one_freezes(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Ve
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error, kafka.PollError }
 {
-    let b = open_shared()?
+    let b = open_shared("shared")?
     defer b.close()
     until_both_work(mut p, mut a, mut b, mut copies)?
     let first = copies.len()
@@ -162,16 +158,16 @@ priv fn one_freezes(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Ve
     for n in copies { assert n == 1 }
 }
 
-priv fn long_work(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Vec<u64>)
+priv fn long_work(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Vec<u64>, seconds: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error, kafka.PollError }
 {
-    let b = open_shared()?
+    let b = open_shared("shared")?
     defer b.close()
     until_both_work(mut p, mut a, mut b, mut copies)?
     send_next(mut p, mut copies, 60)?
     while take(mut b, mut copies)? == 0 {}
-    let end = std.sys.Clock.now() + 10 * SECOND
+    let end = std.sys.Clock.now() + seconds * SECOND
     while std.sys.Clock.now() < end {
         b.keep_alive()?
         let _ = take(mut a, mut copies)?
@@ -186,7 +182,7 @@ priv fn long_work(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Vec<
     for n in copies { assert n == 1 }
 }
 
-priv fn more_partitions(mut a: kafka.Consumer, mut copies: Vec<u64>)
+priv fn more_partitions(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Vec<u64>, new_groups: bool)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
@@ -196,6 +192,12 @@ priv fn more_partitions(mut a: kafka.Consumer, mut copies: Vec<u64>)
     let first = copies.len()
     for _ in 0..200 { copies.push(0) }
     java_writes("shared", first, first + 199)?
+    if !new_groups {
+        // The leader looks only every 5 minutes, and when the group changes.
+        let b = open_shared("shared")?
+        defer b.close()
+        until_both_work(mut p, mut a, mut b, mut copies)?
+    }
     let _ = take_all(mut a, mut copies)?
     for n in copies { assert n == 1 }
     let saved = java_describes("shared")?
@@ -203,14 +205,47 @@ priv fn more_partitions(mut a: kafka.Consumer, mut copies: Vec<u64>)
     for (offset, end) in saved { assert offset == end && offset != "0" }
 }
 
-/// The Java consumer saves its position every 5 seconds, so a record can come two times.
+priv fn start_java(group: str, protocol: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let settings = "--topic shared --group ${group} --consumer-property group.protocol=${protocol}"
+    let consumer = "${TOOLS}/kafka-console-consumer.sh ${SERVER} ${settings}"
+    let _ = docker(["compose", "exec", "-d", "kafka", "sh", "-c", "echo $$$$ > /tmp/java.pid; exec ${consumer} > /tmp/java.out 2>/tmp/java.err"])?
+}
+
+/// On Kafka 3, the first member is the leader, so the Java consumer chooses our partitions. Kafka 4 changes the group
+/// to the new way.
+priv fn java_is_first(mut p: kafka.Producer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    {
+        // Saves the offsets, so that nobody starts at another place.
+        let first = open_shared("java-first")?
+        defer first.close()
+        let all = Vec.filled<u64>(copies.len(), 0)
+        let _ = take_all(mut first, mut all)?
+    }
+    start_java("java-first", "classic")?
+    {
+        let admin = open_admin("localhost:19092")?
+        defer admin.close()
+        let end = std.sys.Clock.now() + 60 * SECOND
+        loop {
+            assert std.sys.Clock.now() < end
+            let d = admin.describe_groups(["java-first"])?
+            if d[0].state == "Stable" && d[0].members.len() == 1 { break }
+            std.sys.Clock.sleep(std.time.millis(200))
+        }
+    }
+    let a = open_shared("java-first")?
+    defer a.close()
+    together_with_java(mut p, mut a, mut copies)?
+}
+
+/// The Java consumer already runs. It saves its position every 5 seconds, so a record can come two times.
 priv fn together_with_java(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Vec<u64>)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
-    let settings = "--topic shared --group shared --consumer-property group.protocol=consumer"
-    let consumer = "${TOOLS}/kafka-console-consumer.sh ${SERVER} ${settings}"
-    let _ = docker(["compose", "exec", "-d", "kafka", "sh", "-c", "echo $$$$ > /tmp/java.pid; exec ${consumer} > /tmp/java.out 2>/tmp/java.err"])?
     let end = std.sys.Clock.now() + 60 * SECOND
     // Until both get records of the same 60 numbers.
     let (from_a, from_java): (u64, u64) = (0, 0)

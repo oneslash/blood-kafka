@@ -33,8 +33,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.8.1 uses topic names and an older ApiVersions. 4.0.0 is the first version that shares
-        # partitions. 4.4.0 saves offsets with topic IDs.
+        # 3.8.1 uses topic names, an older ApiVersions, and the old way to share partitions. 4.0.0 is the first version
+        # with the new way. 4.4.0 saves offsets with topic IDs.
         kafka: ["3.8.1", "4.0.0", "4.4.0"]
     steps:
       - uses: actions/checkout@v7

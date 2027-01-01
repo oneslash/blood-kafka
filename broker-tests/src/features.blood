@@ -63,8 +63,33 @@ priv fn test_features(mut a: kafka.Admin)
         assert a.downgrade_feature("transaction.version", now)? is .Some(e) && e.code == WRONG_LEVEL
         assert a.upgrade_feature("transaction.version", now)? is .None
         feature_after(mut a, "transaction.version", now)?
+        without_new_groups(mut a)?
     }
     assert a.features()? == before
+}
+
+/// Somebody turned off the new way to share partitions. Then our consumer uses the old one.
+priv fn without_new_groups(mut a: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    assert a.downgrade_feature("group.version", 0)? is .None
+    feature_after(mut a, "group.version", 0)?
+    for (level, kind) in [(0i16, "classic"), (1, "consumer")] {
+        if level == 1 {
+            assert a.upgrade_feature("group.version", 1)? is .None
+            feature_after(mut a, "group.version", 1)?
+        }
+        let c = open_shared("features-${kind}")?
+        defer c.close()
+        let end = std.sys.Clock.now() + 30 * SECOND
+        while c.partitions().is_empty() {
+            assert std.sys.Clock.now() < end
+            let _ = c.poll() ?? []
+        }
+        let found = a.groups()?
+        assert found.find_index({ g => g.name == "features-${kind}" && g.kind == kind }) is .Some(_)
+    }
 }
 
 priv fn level_of(features: [kafka.Feature], name: str) -> i16 fails { kafka.Error } {

@@ -41,6 +41,8 @@ pub linear struct Connection {
     priv apis: Vec<ApiRange>,
     /// `.None` if the connection does not use TLS.
     priv secure: Option<Secure>,
+    /// The first bytes of an answer that is not complete. With TLS, they are in `secure`.
+    priv early: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// When to stop using the connection, because Kafka ends the login soon after it.
     priv login_until: u64 = std.u64.MAX,
     priv max_idle_ms: u32,
@@ -95,8 +97,8 @@ fn check_config(config: Config) fails { Error } {
 
 pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
     let Connection {
-        fd, poll, client_id: _, timeout_ms: _, next_id: _, usable, apis: _, secure, login_until: _, max_idle_ms: _,
-        idle_until: _, busy_until: _, until: _, requests: _, sent_bytes: _, received_bytes: _,
+        fd, poll, client_id: _, timeout_ms: _, next_id: _, usable, apis: _, secure, early: _, login_until: _,
+        max_idle_ms: _, idle_until: _, busy_until: _, until: _, requests: _, sent_bytes: _, received_bytes: _,
     } = move c
     if move secure is .Some(s) {
         let bye = s.close()
@@ -407,6 +409,31 @@ fn Connection.heartbeat(mut c: Connection, group: str, member: Member, topics: [
     let w = c.request(CONSUMER_GROUP_HEARTBEAT, version)
     write_heartbeat(mut w, group, member.id, member.epoch, topics, member.owned)
     decode_heartbeat(c.round_trip(move w, 0)?)?
+}
+
+/// This broker can have the new way to share the partitions of a group.
+fn Connection.has_new_groups(c: Connection) -> bool {
+    c.apis.find_index { a => a.api_key == CONSUMER_GROUP_HEARTBEAT && a.max_version >= 1 } is .Some(_)
+}
+
+/// Same as `heartbeat`, in the old way. `Broker(27)` means that the group changes.
+fn Connection.classic_heartbeat(mut c: Connection, group: str, member: Member)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let w = c.request(CLASSIC_HEARTBEAT, common_version(c.apis, CLASSIC_HEARTBEAT, 4, 4)?)
+    write_classic_heartbeat(mut w, group, member)
+    decode_classic_heartbeat(c.round_trip(move w, 0)?)?
+}
+
+/// Same as `leave_group`, in the old way.
+fn Connection.leave_classic_group(mut c: Connection, group: str, member: Member)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let w = c.request(LEAVE_GROUP, common_version(c.apis, LEAVE_GROUP, 5, 5)?)
+    write_leave_group(mut w, group, member.id)
+    decode_leave_group(c.round_trip(move w, 0)?)?
 }
 
 /// Leaves the group, so that Kafka gives the partitions to the other members at once.
@@ -765,9 +792,34 @@ fn Connection.receive_response(mut c: Connection, sent: Sent) -> Vec<u8>
     fails { Error }
 {
     let prefix = c.receive(4, sent.deadline)?
+    c.receive_rest(prefix, sent, sent.deadline)?
+}
+
+/// Same as `receive_response`, but it waits only until `until`. `.None` if there is no answer yet. Then call it again.
+fn Connection.receive_until(mut c: Connection, sent: Sent, until: u64) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let prefix = c.receive(4, until) catch { e => {
+        if e == .TimedOut && std.sys.Clock.now() < sent.deadline { return .None }
+        fail e
+    } }
+    .Some(c.receive_rest(prefix, sent, deadline_after(c.timeout_ms.to_u64()))?)
+}
+
+/// Waits until `receive_until` can have something new, or until `until`. It can return too early.
+fn Connection.wait_for_answer(mut c: Connection, until: u64) needs { std.sys.Poll, std.sys.Clock } {
+    c.wait(.Readable, until) ?? ()
+}
+
+/// The part of an answer after its length.
+priv fn Connection.receive_rest(mut c: Connection, prefix: [u8], sent: Sent, deadline: u64) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
     let length = std.bytes.load_u32_be(prefix, 0).to_i32()
     if length < 4 || length > MAX_RESPONSE { fail .Malformed }
-    let frame = c.receive(length.to_u64(), sent.deadline)?
+    let frame = c.receive(length.to_u64(), deadline)?
     if std.bytes.load_u32_be(frame, 0) != sent.id.to_u32() { fail .Malformed }
     c.usable = true
     c.be_quiet(throttle_time_in(sent.api_key, frame))
@@ -814,14 +866,21 @@ fn Connection.check(mut c: Connection) needs { std.sys.Poll, std.sys.Clock } {
     for e in events { if e.hangup || e.error { c.usable = false } }
 }
 
-/// Reads exactly `size` bytes.
+/// Reads exactly `size` bytes. After `TimedOut`, the next call with the same size continues.
 priv fn Connection.receive(mut c: Connection, size: u64, deadline: u64) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
     let .Some(s) = c.secure.take() else {
-        let buf = std.bytes.Bytes.new()
-        while buf.len() < size { c.receive_some(mut buf, size - buf.len(), deadline)? }
+        let buf = std.mem.replace<std.bytes.Bytes>(mut c.early, std.bytes.Bytes.new())
+        let done: Result<(), Error> = try {
+            while buf.len() < size { c.receive_some(mut buf, size - buf.len(), deadline)? }
+            .Ok(())
+        } catch { e => .Err(e) }
+        if done is .Err(e) {
+            c.early = move buf
+            fail e
+        }
         return buf.into_vec()
     }
     let filled: Result<(), Error> = try {
