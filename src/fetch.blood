@@ -166,6 +166,7 @@ priv fn read_diverging(mut r: std.bytes.Reader) -> Option<EpochEnd> fails { Erro
             let _ = read_span(mut r, size)?
             continue
         }
+        if found is .Some(_) { fail .Malformed }
         let start = r.pos()
         found = .Some(EpochEnd { epoch: read_i32(mut r)?, offset: read_i64(mut r)? })
         skip_tags(mut r)?

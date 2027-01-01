@@ -20,13 +20,15 @@ priv fn records_are_lost()
     let c = open("lost", "lost", .Earliest, kafka.FetchLimits {})?
     defer c.close()
     let _ = send_numbers(mut p, "lost", 1, 10)?
-    let _ = in_broker_2("cp -r ${folder} /tmp/lost")?
+    // Kafka writes this file some time after it creates the partition.
+    let is_ready = "until [ -f ${folder}/partition.metadata ]; do sleep 0.1; done"
+    let _ = in_broker_2("${is_ready}; cp -r ${folder} /tmp/lost")?
     let _ = send_numbers(mut p, "lost", 11, 20)?
     assert read(mut c, 20)? == numbers(1, 20)
     c.commit()?
 
     // The broker comes back with the first 10 records, as after a problem with its disk.
-    let _ = in_broker_2("rm -r ${folder} && cp -r /tmp/lost ${folder}")?
+    let _ = in_broker_2("rm -r ${folder} && mv /tmp/lost ${folder}")?
     let _ = docker(["compose", "kill", "kafka2"])?
     let _ = docker(["compose", "up", "--detach", "--wait"])?
     let again = open_producer()?

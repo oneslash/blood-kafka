@@ -42,6 +42,17 @@ priv fn metadata_epochs(partitions: [(i32, i32)], topic_id: [u8; 16] = TOPIC_ID)
     w.into_vec()
 }
 
+/// The saved offset of one partition, with its epoch.
+priv fn saved_in(partition: i32, offset: i64, epoch: u8) -> Vec<u8> {
+    let saved = offsets_answer(OFFSET_FETCH, [(partition, 0, offset)])
+    // The epoch is before the metadata, the error code and the tags.
+    let at = saved.len() - 9 - 4
+    for b in saved[at..at + 4] { assert b == 255 }
+    for i in at..at + 3 { saved[i] = 0 }
+    saved[at + 3] = epoch
+    saved
+}
+
 /// Partition, offset, epoch of the last record, and epoch of the leader.
 priv fn fetch_after(partitions: [(i32, i64, i32, i32)]) -> Vec<u8> {
     let t = FetchTopicRequest { topic: Topic { name: "t", id: TOPIC_ID }, partitions: [] }
@@ -103,6 +114,10 @@ test "an answer can say where the records of an epoch end" {
         tags[2] = size
         assert epochs_error(tags) is .Some(_)
     }
+    // Two times the same tag.
+    let twice = b"\x02\x00\x0d".to_vec()
+    for part in [end.to_vec(), b"\x00\x00\x0d".to_vec(), end.to_vec(), b"\x00".to_vec()] { for b in part { twice.push(b) } }
+    assert epochs_error(twice) == .Some(.Malformed)
     let frame = with_id(ends_at(0, 3, 258))
     for n in 0..frame.len() { assert fetch_error(18, frame[0..n]) is .Some(_) }
 }
@@ -118,6 +133,15 @@ test "the epoch of the last batch" {
     let old = RecordSet.decode(set[0..size], 12)?
     assert old.next_offset == 12 && old.last_epoch == -1
     assert RecordSet.decode([], 10)?.last_epoch == -1
+
+    // Batches without records for the caller: the end of a transaction, and an aborted transaction.
+    for attributes in [CONTROL_FLAG, TRANSACTION_FLAG] {
+        let hidden = in_epoch(4, build(TestBatch { base_offset: 12, attributes, producer_id: 7 }, RECORD_A))
+        let all = in_epoch(3, records_from(10, 2)?)
+        for b in hidden { all.push(b) }
+        let rs = RecordSet.decode_committed(all, 10, DEFAULT_MAX_BYTES, [Aborted { producer_id: 7, first_offset: 12 }])?
+        assert rs.len() == 2 && rs.next_offset == 13 && rs.last_epoch == 4
+    }
 }
 
 test "poll says one time that Kafka lost records, and then reads the new ones" {
@@ -179,8 +203,10 @@ test "poll tells about each partition with lost records" {
             one.answer(ends_at(0, 1, 4))
             two.answer(fetched([(1, NOT_LEADER, [])]))
             one.answer(metadata_epochs([(1, 6), (1, 6)]))
-            one.answer(fetched([(0, 0, []), (1, 0, records_from(15, 1)?)]))
+            // The second request does not have the partition with lost records.
+            one.answer(fetched([(1, 0, records_from(15, 1)?)]))
             assert poll_summary(mut c) == .Ok([(1, 15, 1)])
+            assert one.requests()?[2] == (FETCH, fetch_after([(1, 15, 2, 6)]))
             assert poll_error(mut c) == in_partition(.LostRecords, 0, 4)
         }
     }
@@ -287,13 +313,7 @@ test "commit saves the epoch, and the next consumer uses it" {
         let other = fake_broker(mut next.cluster, 1)?
         defer other.close()
         other.answer(metadata_epochs([(1, 6)]))
-        let saved = offsets_answer(OFFSET_FETCH, [(0, 0, 12)])
-        // The epoch is before the metadata, the error code and the tags.
-        let at = saved.len() - 9 - 4
-        for b in saved[at..at + 4] { assert b == 255 }
-        for i in at..at + 3 { saved[i] = 0 }
-        saved[at + 3] = 3
-        other.answer(saved)
+        other.answer(saved_in(0, 12, 3))
         next.prepare()?
         assert places(next) == [12, 3, 12, 3]
         other.answer(ends_at(0, 3, 11))
@@ -386,5 +406,251 @@ test "records of a deleted topic are not lost records" {
         one.answer(offsets_answer(LIST_OFFSETS, [(0, NOT_LEADER, -1), (1, NOT_LEADER, -1)]))
         assert poll_summary(mut c) == .Err(.Broker(NOT_LEADER))
         assert next_offsets(c) == (-1, -1) && c.positions[0].lost is .None
+    }
+}
+
+test "poll reads a partition with lost records only after the report" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // Broker 2 is the leader of partition 1 again, or broker 1 is the new one and sends too much.
+        for is_same in [true, false] {
+            let c = consumer(.Earliest, .None)
+            defer c.close()
+            c.limits.max_wait_ms = 0
+            for p in mut c.positions { p.epoch = 3 }
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut c.cluster, 2)?
+            defer two.close()
+            one.answer(ends_at(0, 2, 5))
+            two.answer(fetched([(1, NOT_LEADER, [])]))
+            one.answer(metadata_epochs([(1, 6), (if is_same { 2 } else { 1 }, 7)]))
+            if is_same {
+                two.answer(fetched([(1, 0, [])]))
+            } else {
+                one.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, [])]))
+            }
+            assert poll_error(mut c) == in_partition(.LostRecords, 0, 5)
+            assert places(c) == [5, 2, 5, 2]
+            if is_same {
+                assert one.requests()?.len() == 2 && two.requests()?.len() == 2 && c.problem is .None
+            } else {
+                assert poll_summary(mut c) == .Err(.Malformed)
+            }
+        }
+    }
+}
+
+test "lost records do not hide a lasting problem" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Earliest, .None)
+        defer c.close()
+        c.limits.max_wait_ms = 0
+        c.positions[0].epoch = 3
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        one.answer(ends_at(0, 2, 5))
+        two.answer(fetched([(1, 29, [])]))
+        one.answer(metadata_epochs([(1, 6), (2, 6)]))
+        two.answer(fetched([(1, 29, [])]))
+        assert poll_error(mut c) == in_partition(.LostRecords, 0, 5)
+        assert poll_error(mut c) == in_partition(.Broker(29), 1, 20)
+        assert one.requests()?.len() == 2 && two.requests()?.len() == 2
+    }
+}
+
+test "commit before the report of lost records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Earliest, .Some("g"))
+        defer c.close()
+        c.coordinator = .Some(address_of(1))
+        c.limits.max_wait_ms = 0
+        for p in mut c.positions { p.epoch = 3 }
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        one.answer(fetched([(0, 0, in_epoch(3, records_from(10, 1)?))]))
+        two.answer(ends_at(1, 2, 15))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+        one.answer(metadata_epochs([(1, 6), (2, 6)]))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0), (1, 0, 0)]))
+        assert commit_error(mut c) is .None
+        assert c.positions[1].saved == 20 && c.positions[1].back_epoch == 3
+        assert poll_error(mut c) == in_partition(.LostRecords, 1, 15)
+        let p = c.positions[1]
+        assert (p.offset, p.epoch, p.back, p.back_epoch) == (15, 2, 15, 2)
+
+        // The next commit corrects the offset in Kafka.
+        let _ = one.requests()?
+        one.answer(metadata_epochs([(1, 6), (2, 6)]))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(1, 0, 0)]))
+        assert commit_error(mut c) is .None
+        let wanted = offsets_of([(1, 15)])
+        wanted[0].epoch = 2
+        let w = std.bytes.Bytes.new()
+        write_offset_commit(mut w, 10, "g", .None, wanted)
+        assert one.requests()?[1] == (OFFSET_COMMIT, w.into_vec())
+    }
+}
+
+test "the epoch of the last commit is not newer than its records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = one_partition(.None)
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // Offset and epoch of the last commit, the end of the records, and the epoch of the commit after it.
+        for (back, end_epoch, end, wanted) in [
+            (30i64, 2i32, 30i64, 2i64), (20, 2, 30, 2), (20, 3, 20, 3), (20, 3, 25, 3), (31, 2, 30, 4),
+        ] {
+            read_to_30(mut c)
+            c.positions[0].lost = .None
+            c.positions[0].back = back
+            one.answer(ends_at(0, end_epoch, end))
+            let error = poll_error(mut c)
+            assert (error is .None) == (end == 30)
+            assert places(c) == [end, end_epoch.to_i64(), back, wanted]
+        }
+        // An older epoch of the commit stays.
+        for end in [30i64, 25] {
+            read_to_30(mut c)
+            c.positions[0].lost = .None
+            c.positions[0].back_epoch = 1
+            one.answer(ends_at(0, 2, end))
+            let _ = poll_error(mut c)
+            assert places(c) == [end, 2, 20, 1]
+        }
+    }
+}
+
+test "an old leader does not have the saved offset yet" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for start in [Start.Latest, Start.Earliest, Start.Fail] {
+            let c = one_partition(.None)
+            defer c.close()
+            c.start = start
+            c.positions[0].leader_epoch = 5
+            c.positions[0].epoch = 6
+            c.positions[0].back_epoch = 6
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut c.cluster, 2)?
+            defer two.close()
+            // Other codes stay the same.
+            one.answer(fetched([(0, 29, [])]))
+            one.answer(metadata_epochs([(1, 5)]))
+            one.answer(fetched([(0, 29, [])]))
+            assert poll_error(mut c) == in_partition(.Broker(29), 0, 10)
+            // No broker that we ask knows the new leader.
+            one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+            one.answer(metadata_epochs([(1, 5)]))
+            one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+            assert poll_error(mut c) == in_partition(.Broker(UNKNOWN_LEADER_EPOCH), 0, 10)
+            assert places(c) == [10, 6, 10, 6] && c.positions[0].refused
+            one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+            one.answer(metadata_epochs([(2, 6)]))
+            two.answer(fetched([(0, 0, in_epoch(6, records_from(10, 1)?))]))
+            assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+            assert places(c) == [11, 6, 10, 6]
+
+            // The new leader knows all epochs, so this answer counts.
+            two.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+            one.answer(metadata_epochs([(2, 6)]))
+            if start == .Fail {
+                assert poll_summary(mut c) == .Err(.NoOffset)
+                // There are records without a commit.
+                assert places(c)[2..] == [10, 6]
+            } else {
+                two.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 40)]))
+                two.answer(fetched([(0, 0, [])]))
+                assert poll_summary(mut c) == .Ok([])
+                assert places(c) == [40, -1, 10, 6]
+            }
+        }
+    }
+}
+
+test "an epoch that no leader has is not used forever" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The topic was created again, so its epochs are lower.
+        let c = one_partition(.None)
+        defer c.close()
+        c.positions[0].leader_epoch = 0
+        c.positions[0].epoch = 6
+        c.positions[0].back_epoch = 6
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // Another epoch starts a new time limit of 1 second.
+        for (wait, epoch) in [(0i64, 0i32), (999, 1), (999, 1)] {
+            std.sim.Env.advance(std.time.millis(wait))
+            one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+            one.answer(metadata_epochs([(1, epoch)]))
+            one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+            assert poll_error(mut c) == in_partition(.Broker(UNKNOWN_LEADER_EPOCH), 0, 10)
+        }
+        // After a good answer, the time limit starts again.
+        one.answer(fetched([(0, 0, [])]))
+        assert poll_summary(mut c) == .Ok([])
+        for wait in [1i64, 999] {
+            std.sim.Env.advance(std.time.millis(wait))
+            one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+            one.answer(metadata_epochs([(1, 1)]))
+            one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+            assert poll_error(mut c) == in_partition(.Broker(UNKNOWN_LEADER_EPOCH), 0, 10)
+        }
+        std.sim.Env.advance(std.time.millis(1))
+        one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+        one.answer(metadata_epochs([(1, 1)]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 3)]))
+        one.answer(fetched([(0, 0, [])]))
+        assert poll_summary(mut c) == .Ok([])
+        assert places(c) == [3, -1, 3, -1] && c.positions[0].old_leader_until == 0
+    }
+}
+
+test "a transaction saves the epoch" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = sink()
+        defer p.close()
+        let to = fake_broker(mut p.cluster, 1)?
+        defer to.close()
+        let c = source()
+        defer c.close()
+        let from = fake_broker(mut c.cluster, 1)?
+        defer from.close()
+        c.positions[0].offset = 15
+        c.positions[0].epoch = 4
+        to.answer(ended_with(0))
+        to.answer(ended_with(0))
+        from.answer(metadata_with(TOPIC_ID, [1, 1]))
+        from.answer(added([(0, 0)]))
+        assert commit_both(mut p, mut c) is .None
+        let wanted = offsets_of([(0, 15)])
+        wanted[0].epoch = 4
+        let w = std.bytes.Bytes.new()
+        write_transaction_offset_commit(mut w, "tx", FIRST, "g", .None, wanted)
+        assert from.requests()?[1] == (TXN_OFFSET_COMMIT, w.into_vec())
+        assert places(c) == [15, 4, 15, 4]
+    }
+}
+
+test "a partition that comes later also has the saved epoch" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // Another member of the group had partition 2.
+        let c = sharing(.Fail, [0])
+        defer c.close()
+        c.limits.max_wait_ms = 0
+        c.member.heartbeat_at = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(assigned(3, [0, 2]))
+        one.answer(metadata_epochs([(1, 6), (1, 6), (1, 6)]))
+        one.answer(saved_in(2, 12, 3))
+        one.answer(fetched([(0, 0, []), (2, 0, [])]))
+        assert poll_summary(mut c) == .Ok([])
+        assert one.requests()?[3] == (FETCH, fetch_after([(0, 10, -1, 6), (2, 12, 3, 6)]))
+        assert c.positions[1].back_epoch == 3
     }
 }

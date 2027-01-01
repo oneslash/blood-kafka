@@ -691,8 +691,8 @@ for name in admin.metrics_subscriptions()? {
   takes the metrics. Without it, you can save a subscription, but no client sends anything.
 - `metrics` has the starts of the names, with commas between them. `*` means all. Without `metrics`, the clients send
   nothing for this subscription.
-- `interval.ms` is from 100 to 3600000. The default is 300000 (5 minutes). Kafka saves a longer time, but the clients
-  still send every 5 minutes.
+- `interval.ms` is from 100 to 3600000. The default is 300000 (5 minutes). Kafka also saves a time over 5 minutes,
+  but then the clients still send every 5 minutes.
 - `match` has regular expressions for the clients, with commas between them. Each one must fit the whole value, for
   example the whole `client_id`, and a client must fit all of them. Use each name only one time: if not, Kafka refuses
   the change or only uses the last one. Without `match`, all clients send the metrics.
