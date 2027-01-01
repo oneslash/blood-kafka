@@ -45,7 +45,7 @@ grants: [
 Then add the package:
 
 ```sh
-blood pkg add https://github.com/oneslash/blood-kafka --name=kafka --tag=v0.4.0 --caps=Clock,Fs,Net,Random
+blood pkg add https://github.com/oneslash/blood-kafka --name=kafka --tag=v0.5.0 --caps=Clock,Fs,Net,Random
 ```
 
 `Fs` is for the certificates of the operating system, and `Random` is for TLS and SCRAM. Blood needs
