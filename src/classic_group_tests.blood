@@ -983,7 +983,8 @@ test "a slow member is not a problem of Kafka" {
         one.answer(coordinator_is(1))
         assert poll_summary(mut c) == .Ok([])
         assert keys_of(one)? == [JOIN_GROUP, FIND_COORDINATOR, JOIN_GROUP, SYNC_GROUP, FIND_COORDINATOR, JOIN_GROUP]
-        assert c.stats.problems == 2
+        // The wait for a good answer does not count as the slow error.
+        assert c.stats.problems == 2 && !c.has_slow_error
         c.member.id = ""
     }
 }
@@ -1096,10 +1097,13 @@ test "the coordinator closes the connection after a long wait, and poll tries ag
         defer c.close()
         let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
-        one.answer(join_refused(NOT_COORDINATOR))
-        one.answer(coordinator_is(1))
+        for code in [NOT_COORDINATOR, COORDINATOR_LOAD_IN_PROGRESS] {
+            one.answer(join_refused(code))
+            one.answer(coordinator_is(1))
+        }
         for _ in 0..10 { assert poll_summary(mut c) == .Ok([]) }
-        assert c.joining is .Some(_) && std.sys.Clock.now() == 5_000_000_000
+        // The fast errors do not count as the slow one.
+        assert c.joining is .Some(_) && std.sys.Clock.now() == 5_000_000_000 && !c.has_slow_error
         std.sys.Net.shutdown_write(one.fd)?
         let two = fake_broker(mut c.cluster, 1)?
         defer two.close()
@@ -1134,7 +1138,7 @@ test "poll reports a coordinator that is slow and always has a problem" {
             one.answer(coordinator_is(1))
             std.sys.Clock.sleep(std.time.millis(100))
         }
-        // The second wait is not a part of `timeout_ms`, but the others are.
+        // One wait is not a part of `timeout_ms`, but the others are.
         assert tries == 4 && std.sys.Clock.now() == 2_300_000_000
         c.member.id = ""
     }
@@ -1164,8 +1168,12 @@ test "only the first wait with an error is forgiven" {
         std.sys.Clock.sleep(std.time.millis(1))
         c.forgive_wait(joining, false)
         assert c.group_fails_at == NO_LIMIT && !c.has_slow_error
+        // There is still time.
+        c.group_fails_at = 1_000_001
+        c.forgive_wait(joining, false)
+        assert c.group_fails_at == 1_000_001 && !c.has_slow_error
         c.group_fails_at = 200
-        for (is_done, fails_at) in [(true, 1_000_100u64), (false, 2_000_000), (false, 2_000_000), (true, 2_999_900u64)] {
+        for (is_done, fails_at) in [(false, 1_000_100u64), (false, 1_000_100), (true, 2_000_000)] {
             c.forgive_wait(joining, is_done)
             assert c.group_fails_at == fails_at
         }
@@ -1183,7 +1191,7 @@ test "only the first wait with an error is forgiven" {
 
 test "the leader is slow, and then the coordinator has a problem" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        for has_answer in [true, false] {
+        for problem in 0..4u64 {
             let c = classic(JOIN, [])
             defer c.close()
             c.limits.max_wait_ms = 0
@@ -1192,15 +1200,18 @@ test "the leader is slow, and then the coordinator has a problem" {
             defer one.close()
             one.answer(follows(3))
             assert poll_summary(mut c) == .Ok([]) && c.joining is .Some(j) && j.generation == 3
-            if has_answer {
-                std.sys.Clock.sleep(std.time.millis(5_000))
-                one.answer(sync_answer(NOT_COORDINATOR, []))
-                assert poll_summary(mut c) == .Ok([])
-            } else {
-                // No answer at all is a problem with Kafka.
-                std.sys.Clock.sleep(std.time.millis(305_000))
-                assert poll_summary(mut c) == .Err(.TimedOut)
+            // No answer at all until the end is a problem with Kafka.
+            std.sys.Clock.sleep(std.time.millis(if problem == 3 { 305_000 } else { 5_000 }))
+            if problem == 0 { one.answer(sync_answer(NOT_COORDINATOR, [])) }
+            if problem == 1 {
+                // The next request, a heartbeat, has the problem.
+                one.answer(sync_answer(0, [0]))
+                one.answer(classic_code(NOT_COORDINATOR))
             }
+            // Only the start of the answer comes.
+            if problem == 2 { answer_with(one.fd, [0, 0, 1, 0]) }
+            assert poll_summary(mut c) == (if problem == 3 { .Err(.TimedOut) } else { .Ok([]) })
+            assert c.stats.problems == 1
             c.member.id = ""
         }
     }

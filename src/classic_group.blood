@@ -313,8 +313,8 @@ fn Consumer.join(mut c: Consumer, until: u64) -> bool
     let frame = match move answer {
         .Ok(f) => f ?? [],
         .Err(e) => {
-            // No answer for a very long time is a problem with Kafka.
-            if e != .TimedOut { c.forgive_wait(joining, false) }
+            // No answer until the end is a problem with Kafka.
+            if e != .TimedOut || std.sys.Clock.now() < joining.sent.deadline { c.forgive_wait(joining, false) }
             fail e
         }
     }
@@ -325,15 +325,20 @@ fn Consumer.join(mut c: Consumer, until: u64) -> bool
             c.forgive_wait(joining, false)
             fail e
         } }
+        c.forgive_wait(joining, true)
     }
     false
 }
 
 /// The wait for other members is not a part of a problem with Kafka, so `poll` can report the problem later. If the
-/// wait ended with an error, this is so only one time, because Kafka can also be slow.
+/// wait ended with an error, this is so only one time, because Kafka can also be slow, and only if `poll` would fail
+/// now. So a fast error before the long wait does not count as this one time.
 fn Consumer.forgive_wait(mut c: Consumer, joining: Joining, is_done: bool) needs { std.sys.Clock } {
-    if c.group_fails_at == NO_LIMIT || (!is_done && c.has_slow_error) { return }
-    if !is_done { c.has_slow_error = true }
+    if c.group_fails_at == NO_LIMIT { return }
+    if !is_done {
+        if c.has_slow_error || std.sys.Clock.now() < c.group_fails_at { return }
+        c.has_slow_error = true
+    }
     c.group_fails_at += std.sys.Clock.now() - joining.sent_at
 }
 
