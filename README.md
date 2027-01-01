@@ -490,7 +490,7 @@ for r in admin.delete_groups(["old-billing"]) {
   has no members, also while a consumer without `share_partitions` uses it.
 - `delete_groups` also deletes the saved offsets, and this cannot be undone. The error is `Broker(68)` if the group has
   members, and `Broker(69)` if it does not exist. Each group has its own result, also if a broker does not answer. After
-  an error like `TimedOut` or `Closed`, Kafka can have deleted the group.
+  an error like `TimedOut`, `Closed` or `Broker(16)`, Kafka can have deleted the group.
 
 You can also see how far a group is, and change it. This makes the group read the records of the last hour again:
 
