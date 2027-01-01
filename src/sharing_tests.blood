@@ -729,7 +729,7 @@ test "close asks the new coordinator, but only one time" {
         one.answer(coordinator_is(2))
         two.answer(refused(NOT_COORDINATOR))
         let e: Option<Error> = try {
-            c.leave(deadline_after(1_000))?
+            c.leave(deadline_after(1_000), false)?
             .None
         } catch { e => .Some(e) }
         assert e == .Some(.Broker(NOT_COORDINATOR))
@@ -750,7 +750,7 @@ test "close leaves time for the new coordinator" {
         defer two.close()
         two.answer(coordinator_is(2))
         two.answer(assigned(LEAVE, []))
-        c.leave(deadline_after(1_000))?
+        c.leave(deadline_after(1_000), false)?
         assert two.requests()?.len() == 2
         c.member.epoch = JOIN
     }

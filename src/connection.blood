@@ -366,12 +366,8 @@ fn Connection.describe_groups(mut c: Connection, names: [str]) -> Vec<GroupDescr
 
     // A new try logs in again.
     c.check_before_send()?
-    let version = common_version(c.apis, DESCRIBE_GROUPS, 5, 5)?
-    let w = c.request(DESCRIBE_GROUPS, version)
-    write_describe_groups(mut w, classic)
     let missing: Vec<str> = []
-    let old = decode_classic_groups(c.round_trip(move w, 0)?)?
-    check_names(classic, old.map { d => d.group.clone() })?
+    let old = c.describe_classic_groups(classic)?
     for d in move old {
         if d.error is .Some(e) && e.code == GROUP_ID_NOT_FOUND { missing.push(d.group.clone()) }
         done.push(move d)
@@ -392,6 +388,19 @@ fn Connection.describe_groups(mut c: Connection, names: [str]) -> Vec<GroupDescr
     done.retain { d => shared.find_index({ s => s.group == d.group }) is .None }
     for d in move shared { done.push(move d) }
     done
+}
+
+/// Same as `describe_groups`, only for groups that share the partitions in the old way.
+fn Connection.describe_classic_groups(mut c: Connection, names: [str]) -> Vec<GroupDescription>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, DESCRIBE_GROUPS, 5, 5)?
+    let w = c.request(DESCRIBE_GROUPS, version)
+    write_describe_groups(mut w, names)
+    let groups = decode_classic_groups(c.round_trip(move w, 0)?)?
+    check_names(names, groups.map { d => d.group.clone() })?
+    groups
 }
 
 /// Deletes groups. This broker must be their coordinator. Call `receive_delete_groups` before any other request.
@@ -420,7 +429,7 @@ fn Connection.heartbeat(mut c: Connection, group: str, member: Member, topics: [
 {
     let version = common_version(c.apis, CONSUMER_GROUP_HEARTBEAT, 1, 1)?
     let w = c.request(CONSUMER_GROUP_HEARTBEAT, version)
-    write_heartbeat(mut w, group, member.id, member.epoch, topics, member.owned)
+    write_heartbeat(mut w, group, member.id, member.epoch, topics, member.owned, member.instance_id)
     decode_heartbeat(c.round_trip(move w, 0)?)?
 }
 
@@ -445,18 +454,20 @@ fn Connection.leave_classic_group(mut c: Connection, group: str, member: Member)
     fails { Error }
 {
     let w = c.request(LEAVE_GROUP, common_version(c.apis, LEAVE_GROUP, 5, 5)?)
-    write_leave_group(mut w, group, member.id)
+    write_leave_group(mut w, group, member.id, member.instance_id)
     decode_leave_group(c.round_trip(move w, 0)?)?
 }
 
-/// Leaves the group, so that Kafka gives the partitions to the other members at once.
-fn Connection.leave_group(mut c: Connection, group: str, member: Member)
+/// Leaves the group, so that Kafka gives the partitions to the other members at once. With an instance ID and without
+/// `for_good`, Kafka keeps them for some time.
+fn Connection.leave_group(mut c: Connection, group: str, member: Member, for_good: bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
     let version = common_version(c.apis, CONSUMER_GROUP_HEARTBEAT, 1, 1)?
     let w = c.request(CONSUMER_GROUP_HEARTBEAT, version)
-    write_heartbeat(mut w, group, member.id, LEAVE, [], [])
+    let epoch = if for_good || member.instance_id is .None { LEAVE } else { COME_BACK }
+    write_heartbeat(mut w, group, member.id, epoch, [], [], member.instance_id)
     let _ = decode_heartbeat(c.round_trip(move w, 0)?)?
 }
 

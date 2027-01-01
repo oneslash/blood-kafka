@@ -288,6 +288,7 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
   functions fail until you call `poll`, which joins the group again.
 - `close` leaves the group, and the other consumers get the partitions soon. After a crash, this takes
   as long as Kafka waits for a silent consumer.
+- With `instance_id`, a consumer keeps its partitions during a restart, see below.
 - Consumers with and without `share_partitions` cannot use the same group at the same time. Java consumers can be in
   the group, also with their default settings. But if somebody changed their `partition.assignment.strategy` and it does
   not have the `RangeAssignor`, `open` or `poll` can fail with `Broker(23)`.
@@ -308,6 +309,35 @@ but the old way has some differences:
 - On Kafka 4, somebody can forbid groups with both ways (`group.consumer.migration.policy` of the brokers). Then a
   consumer also uses the old way while the group has consumers in the old way. If the group already has the new way, a
   consumer that is still in the old way gets `Broker(23)` one time, and then `poll` joins in the new way.
+
+### Restart a consumer without a change of the group
+
+Without more settings, a restart moves partitions two times: when the consumer leaves, and when it comes back. If each
+consumer has its own `instance_id` (`group.instance.id` in Java), Kafka keeps the partitions for it:
+
+```blood
+let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
+    hosts: ["localhost:9092"],
+    topics: [kafka.ConsumerTopic { name: "events" }],
+    start: .Earliest,
+    group: .Some("my-group"),
+    share_partitions: true,
+    instance_id: .Some("worker-1"),
+})?
+```
+
+- `close` does not give the partitions to other consumers. If the consumer opens again in time, it gets the same
+  partitions, and the others do not notice it. Until then, nobody reads these partitions.
+- The time is 45 seconds by default. In the new way of Kafka 4, it is the setting `consumer.session.timeout.ms` of the
+  group, see "Settings of a group". In the old way, it is `session_timeout_ms` in the config of the consumer.
+- If the consumer does not come back soon, use `close_and_leave`. Then the others get the partitions at once. Use it
+  also before you open the consumer again with other `topics`: in the old way, Kafka does not see this change.
+- After a crash, the new way of Kafka 4 needs the same time until the ID is free. Until then, `open` tries again, and
+  after `connection.timeout_ms` it fails with `Broker(111)`. Then call it again. In the old way, the consumer gets its
+  partitions back at once.
+- Two consumers must not have the same ID at the same time. In the old way, the newer one takes the place, and the older
+  one sees this after at most 3 seconds. Then it always fails with `Broker(82)`: close it. In the new way, the newer one
+  gets `Broker(111)`.
 
 ## Share groups
 

@@ -43,7 +43,7 @@ pub struct GroupDescription {
 pub struct GroupMember {
     /// Kafka or the consumer makes a new one for each member.
     pub id: str,
-    /// The name that a member keeps after a restart (`group.instance.id`). Our consumers have none.
+    /// The name that a member keeps after a restart (`group.instance.id`), see `ConsumerConfig.instance_id`.
     pub instance_id: Option<str>,
     /// `Config.client_id` of the consumer.
     pub client_id: str,

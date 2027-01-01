@@ -6,6 +6,9 @@
 /// open on its own connection, and each `poll` looks for the answer.
 ///
 /// If anything breaks during these steps, the member joins again with the same ID. Kafka expects this.
+///
+/// A member with an instance ID can come back after a restart. Then Kafka gives it the partitions from before, and the
+/// other members do not join again.
 namespace kafka
 
 priv const JOIN_GROUP: i16 = 11
@@ -53,6 +56,8 @@ struct Joined {
     error_code: i16,
     generation: i32,
     id: str,
+    /// The leader came back after a restart, and the members keep their partitions.
+    keeps_partitions: bool,
     /// All members if this one is the leader. If not, it is empty.
     members: Vec<Subscription>,
 }
@@ -68,12 +73,19 @@ struct Joining {
 
 /// Request body of JoinGroup, v9. It must be the same each time. Then Kafka gives the same answer if the first one was
 /// lost.
-priv fn write_join_group(mut w: std.bytes.Bytes, group: str, member_id: str, topics: [str]) {
+priv fn write_join_group(
+    mut w: std.bytes.Bytes,
+    group: str,
+    member_id: str,
+    topics: [str],
+    instance_id: Option<str> = .None,
+    session_ms: i32 = SESSION_MS,
+) {
     write_bytes(mut w, group)
-    write_i32(mut w, SESSION_MS)
+    write_i32(mut w, session_ms)
     write_i32(mut w, GIVE_BACK_MS)
     write_bytes(mut w, member_id)
-    write_null(mut w) // group instance ID
+    write_nullable(mut w, instance_id)
     write_bytes(mut w, GROUP_TYPE)
     write_len(mut w, 1)
     write_bytes(mut w, RANGE)
@@ -101,7 +113,7 @@ priv fn decode_join_group(frame: [u8]) -> Joined fails { Error } {
     let _type = read_nullable_string(frame, mut r)?
     let protocol = read_nullable_string(frame, mut r)?
     let leader = read_string(frame, mut r)?
-    let _skip_assignment = read_u8(mut r)? // only for members with an instance ID
+    let keeps_partitions = read_u8(mut r)? != 0
     let id = read_string(frame, mut r)?
     let members: Vec<Subscription> = []
     for _ in 0..read_len(mut r)? {
@@ -120,7 +132,7 @@ priv fn decode_join_group(frame: [u8]) -> Joined fails { Error } {
         let has_me = members.find_index({ m => m.id == id }) is .Some(_)
         if has_me != (leader == id) || (leader != id && !members.is_empty()) { fail .Malformed }
     }
-    Joined { error_code, generation, id: move id, members: move members }
+    Joined { error_code, generation, id: move id, keeps_partitions, members: move members }
 }
 
 /// The topics in a ConsumerProtocolSubscription. All versions start with them, and the leader does not need the rest.
@@ -134,12 +146,17 @@ priv fn decode_subscription(data: [u8]) -> Vec<str> fails { Error } {
 
 /// Request body of SyncGroup, v5. Only the leader sends assignments.
 priv fn write_sync_group(
-    mut w: std.bytes.Bytes, group: str, generation: i32, member_id: str, all: [(str, Vec<MemberTopic>)],
+    mut w: std.bytes.Bytes,
+    group: str,
+    generation: i32,
+    member_id: str,
+    all: [(str, Vec<MemberTopic>)],
+    instance_id: Option<str> = .None,
 ) {
     write_bytes(mut w, group)
     write_i32(mut w, generation)
     write_bytes(mut w, member_id)
-    write_null(mut w) // group instance ID
+    write_nullable(mut w, instance_id)
     write_bytes(mut w, GROUP_TYPE)
     write_bytes(mut w, RANGE)
     write_len(mut w, all.len())
@@ -198,7 +215,7 @@ priv fn write_classic_heartbeat(mut w: std.bytes.Bytes, group: str, member: Memb
     write_bytes(mut w, group)
     write_i32(mut w, member.epoch)
     write_bytes(mut w, member.id)
-    write_null(mut w) // group instance ID
+    write_nullable(mut w, member.instance_id)
     write_no_tags(mut w)
 }
 
@@ -212,11 +229,11 @@ priv fn decode_classic_heartbeat(frame: [u8]) fails { Error } {
 }
 
 /// Request body of LeaveGroup, v5.
-priv fn write_leave_group(mut w: std.bytes.Bytes, group: str, member_id: str) {
+priv fn write_leave_group(mut w: std.bytes.Bytes, group: str, member_id: str, instance_id: Option<str> = .None) {
     write_bytes(mut w, group)
     write_len(mut w, 1)
     write_bytes(mut w, member_id)
-    write_null(mut w) // group instance ID
+    write_nullable(mut w, instance_id)
     write_null(mut w) // reason
     write_no_tags(mut w)
     write_no_tags(mut w)
@@ -289,7 +306,8 @@ fn Consumer.choose_way(mut c: Consumer, until: u64)
     let i = c.member_peer(until)?
     let is_classic = !c.cluster.peers[i].conn.has_new_groups()
     if is_classic == c.member.is_classic { return }
-    c.member = if is_classic { Member { id: "", is_classic } } else { Member.new()? }
+    let instance_id = c.member.instance_id.clone()
+    c.member = if is_classic { Member.new_classic(instance_id) } else { Member.new(instance_id)? }
 }
 
 /// The next step to join the group in the old way. Returns if it must wait for the other members. Call it again later.
@@ -304,8 +322,7 @@ fn Consumer.join(mut c: Consumer, until: u64) -> bool
     }
     let .Some(joining) = c.joining else { fail .Closed }
     let .Some(i) = c.cluster.waiting() else { fail .Closed }
-    // Kafka gives a new member its ID at once.
-    let is_new = c.member.id.is_empty()
+    let is_new = c.member.waits_for_id()
     let wait_until = if is_new { joining.sent.deadline } else { std.sys.Clock.now() }
     let end = if is_new { joining.sent.deadline } else { until }
     let answer: Result<Option<Vec<u8>>, Error> = try {
@@ -356,12 +373,13 @@ priv fn Consumer.send_join(mut c: Consumer, until: u64)
     fails { Error }
 {
     let w = std.bytes.Bytes.new()
-    write_join_group(mut w, c.group.clone() ?? "", c.member.id, c.topic_names())
+    write_join_group(mut w, c.group.clone() ?? "", c.member.id, c.topic_names(), c.member.instance_id, c.session_ms)
     c.send_and_wait(JOIN_GROUP, 9, w, JOIN, until)?
+    c.member.is_joining = c.member.id.is_empty() && c.member.instance_id is .Some(_)
 }
 
-/// Sends a request that Kafka answers only after the other members did something. But a member without an ID gets its
-/// answer at once.
+/// Sends a request that Kafka answers only after the other members did something. But a member that waits for its ID
+/// gets its answer at once.
 priv fn Consumer.send_and_wait(
     mut c: Consumer, api_key: i16, version: i16, body: std.bytes.Bytes, generation: i32, until: u64,
 )
@@ -370,7 +388,7 @@ priv fn Consumer.send_and_wait(
 {
     let i = c.member_peer(until)?
     let sent = c.cluster.peers[i].conn.send_question(api_key, version, body.view_of())?
-    if !c.member.id.is_empty() { sent.deadline = deadline_after(JOIN_MS) }
+    if !c.member.waits_for_id() { sent.deadline = deadline_after(JOIN_MS) }
     c.cluster.peers[i].is_waiting = true
     c.joining = .Some(Joining { sent, sent_at: std.sys.Clock.now(), generation })
 }
@@ -380,6 +398,7 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until:
     fails { Error }
 {
     let joined = decode_join_group(frame)?
+    c.member.is_joining = false
     if joined.error_code == MEMBER_ID_REQUIRED && c.member.id.is_empty() {
         if joined.id.is_empty() { fail .Malformed }
         // The next step joins with this ID.
@@ -389,7 +408,7 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until:
     if joined.error_code == INCONSISTENT_GROUP_PROTOCOL {
         // The group can have the new way now, so the next try looks for it again, with another ID. Kafka can still have
         // the old member with its partitions.
-        if !c.member.id.is_empty() { c.leave_once(end_of_try(until)) ?? () }
+        if !c.member.id.is_empty() { c.leave_once(end_of_try(until), true) ?? () }
         c.only_classic = false
         c.member.id = ""
     }
@@ -402,11 +421,40 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until:
         // This member is the leader.
         c.sizes = c.topic_sizes(topics_of(joined.members), until)?
         c.look_at_sizes_later()
-        all = assign_ranges(joined.members, c.sizes)
+        if !joined.keeps_partitions {
+            all = assign_ranges(joined.members, c.sizes)
+        } else if c.has_old_assignment(joined.members, until)? {
+            // A join of the leader with its ID starts the change for all members.
+            c.send_join(until)?
+            return
+        }
     }
     let w = std.bytes.Bytes.new()
-    write_sync_group(mut w, c.group.clone() ?? "", joined.generation, joined.id, all)
+    write_sync_group(mut w, c.group.clone() ?? "", joined.generation, joined.id, all, c.member.instance_id)
     c.send_and_wait(SYNC_GROUP, 5, w, joined.generation, until)?
+}
+
+/// The leader came back after a restart. Returns if the members do not read all partitions in `sizes`, because in this
+/// time a topic got more partitions, or the leader reads other topics now. Kafka does not say this.
+priv fn Consumer.has_old_assignment(mut c: Consumer, members: [Subscription], until: u64) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let i = c.member_peer(until)?
+    let groups = c.cluster.peers[i].conn.describe_classic_groups([c.group.clone() ?? ""])?
+    for g in groups { if g.error is .Some(e) && is_group_moving(.Broker(e.code)) { fail .Broker(e.code) } }
+    for s in c.sizes {
+        let count: u64 = 0
+        for g in groups {
+            for m in g.members {
+                let is_reader = members.find_index({ r => r.id == m.id && r.topics.contains(s.topic) }) is .Some(_)
+                if !is_reader { continue }
+                for t in m.topics { if t.topic == s.topic { count += t.partitions.len() } }
+            }
+        }
+        if count != s.size { return true }
+    }
+    false
 }
 
 fn Consumer.use_sync(mut c: Consumer, frame: [u8], joining: Joining) fails { Error } {
@@ -417,7 +465,12 @@ fn Consumer.use_sync(mut c: Consumer, frame: [u8], joining: Joining) fails { Err
     c.member.find_ids_at = 0
     c.member.epoch = joining.generation
     // Kafka counts from its answer, and that can be long ago.
-    c.member.heartbeat_at = joining.sent_at + HEARTBEAT_MS * 1_000_000
+    c.member.heartbeat_at = joining.sent_at + c.classic_heartbeat_ns()
+}
+
+/// The time between two heartbeats in the old way. Kafka must get some of them before the session ends.
+fn Consumer.classic_heartbeat_ns(c: Consumer) -> u64 {
+    std.num.min(HEARTBEAT_MS * 1_000_000, c.session_ms.to_u64() * 1_000_000 / 3)
 }
 
 /// How many partitions these topics have now.
