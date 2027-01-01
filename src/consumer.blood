@@ -7,6 +7,9 @@ priv const COORDINATOR_NOT_AVAILABLE: i16 = 15
 priv const NOT_COORDINATOR: i16 = 16
 /// A new leader does not know yet which records all copies have.
 priv const OFFSET_NOT_AVAILABLE: i16 = 78
+/// A partition got another leader after our metadata, or the broker does not know yet about it.
+priv const FENCED_LEADER_EPOCH: i16 = 74
+priv const UNKNOWN_LEADER_EPOCH: i16 = 75
 /// Kafka increased the epoch of the member. A heartbeat gets the new one.
 priv const STALE_MEMBER_EPOCH: i16 = 113
 
@@ -123,13 +126,26 @@ priv struct Position {
     leader: i32,
     /// Why there is no leader.
     no_leader: Error = .Broker(LEADER_NOT_AVAILABLE),
+    /// The newest leader epoch that we know from metadata, or -1.
+    leader_epoch: i32 = -1,
     /// The next offset to read, or `NO_OFFSET`.
     offset: i64,
+    /// The leader epoch of the last record before `offset`, or -1 if we do not know it.
+    epoch: i32 = -1,
+    /// Kafka lost the records after this. `poll` must report it, and then continue from here. Until then, it does not
+    /// read this partition.
+    lost: Option<EpochEnd> = .None,
+    /// The last answer was `OFFSET_OUT_OF_RANGE`, but this can be an old leader: see `can_be_old_leader`. If new metadata
+    /// after this time still has the same leader and epoch, the answer is true. 0 if there is no such answer. It counts
+    /// only while `can_be_old_leader` is true, so not after a `seek`.
+    old_leader_until: u64 = 0,
     /// The offset that Kafka has for the group. `NO_OFFSET` if there is none, or if `commit` must
     /// save it again.
     saved: i64,
     /// `seek_to_last_commit` goes back to this offset. It is from the last commit, or from a later `seek`.
     back: i64 = NO_OFFSET,
+    /// Same as `epoch`, for `back`.
+    back_epoch: i32 = -1,
     /// `poll` returned records of this partition after the last commit. The offsets cannot tell this: after a
     /// `seek`, the position can come to the saved offset again.
     used: bool = false,
@@ -138,6 +154,15 @@ priv struct Position {
     /// The last answer of this leader says that it is not the leader, or that it cannot answer now.
     refused: bool = false,
 }
+
+priv fn Position.place(p: Position) -> PartitionPosition {
+    PartitionPosition { topic: p.topic.name.clone(), partition: p.partition, offset: p.offset }
+}
+
+/// Another consumer saved the offset with a newer epoch than the one in our metadata. So our leader can be an old one that
+/// does not have the offset yet, for example right after an election. But if the topic was created again, its epochs are
+/// lower too, so this must have a time limit.
+priv fn Position.can_be_old_leader(p: Position) -> bool { p.leader_epoch >= 0 && p.epoch > p.leader_epoch }
 
 priv fn key_of(p: Position) -> GroupPartition { GroupPartition { topic_id: p.topic.id, partition: p.partition } }
 
@@ -296,10 +321,15 @@ fn Consumer.close_until(move c: Consumer, until: u64)
 ///
 /// If a batch is damaged or too large, the error has the offset of this batch. Use `seek` to go past
 /// its end. Kafka always sends full batches, so a small step can give the same batch again.
+///
+/// If Kafka lost records that the consumer already read, it fails one time with `LostRecords` for each of these
+/// partitions. The error has the offset of the first lost record. The next `poll` continues there, so it returns all
+/// records that now have these offsets.
 pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { PollError }
 {
+    if c.next_lost() is .Some(e) { fail e }
     if c.problem.take() is .Some(e) { fail e }
     let wait_until = deadline_after(c.limits.max_wait_ms.to_u64())
     let until = wait_until + c.timeout_ns()
@@ -368,14 +398,43 @@ priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> V
         // The second try does not ask a leader that does not read requests now, so it says nothing about this problem.
         // Look before it: its answer can have a new time, or the old time can end.
         let is_open = if old is .Some(e) { c.is_lasting(e) } else { false }
-        if done is .Err(e) { c.report(e, .None) } else { c.poll_once(mut records, wait_until, until) }
+        if done is .Err(e) {
+            c.report(e, .None)
+        } else {
+            c.poll_once(mut records, wait_until, until)
+            // The leader can stop reading only now, so `refresh` did not see this.
+            if c.has_old_leader() { c.valid_until = std.num.min(c.valid_until, deadline_after(TRY_AGAIN_MS)) }
+        }
         if is_open && old is .Some(e) {
             let is_worse = if c.problem is .Some(new) { importance(e.error) > importance(new.error) } else { true }
             if is_worse { c.problem = .Some(move e) }
         }
     }
-    if records.is_empty() && c.problem.take() is .Some(e) { fail e }
+    if records.is_empty() {
+        if c.next_lost() is .Some(e) { fail e }
+        if c.problem.take() is .Some(e) { fail e }
+    }
     records
+}
+
+/// The error for the next partition with lost records. Moves its position to the first offset that can have other
+/// records now.
+priv fn Consumer.next_lost(mut c: Consumer) -> Option<PollError> {
+    for i in 0..c.positions.len() {
+        let .Some(end) = c.positions[i].lost else { continue }
+        c.stats.problems += 1
+        c.positions[i].lost = .None
+        c.positions[i].offset = end.offset
+        c.positions[i].epoch = end.epoch
+        if c.positions[i].back > end.offset {
+            c.positions[i].back = end.offset
+            c.positions[i].back_epoch = end.epoch
+        } else if c.positions[i].back_epoch > end.epoch {
+            c.positions[i].back_epoch = end.epoch
+        }
+        return .Some(PollError { error: .LostRecords, partition: .Some(c.positions[i].place()) })
+    }
+    .None
 }
 
 /// New metadata cannot solve this problem, and its leader does not read requests now.
@@ -505,6 +564,7 @@ fn Consumer.use_committed(mut c: Consumer, offsets: [PartitionOffset]) {
         let .Some(i) = c.positions.find_index { p => p.partition == o.partition && p.topic == o.topic } else { continue }
         c.positions[i].saved = o.offset
         c.positions[i].back = o.offset
+        c.positions[i].back_epoch = o.epoch
         // After an unknown result, the position can be newer than the one in the transaction.
         if c.positions[i].offset == o.offset { c.positions[i].used = false }
     }
@@ -518,6 +578,9 @@ fn Consumer.use_committed(mut c: Consumer, offsets: [PartitionOffset]) {
 pub fn Consumer.seek_to_last_commit(mut c: Consumer) {
     for p in mut c.positions {
         p.offset = p.back
+        p.epoch = p.back_epoch
+        // If Kafka lost records before this offset, the next answer shows it again.
+        p.lost = .None
         p.used = false
     }
     c.lost_progress = false
@@ -556,7 +619,10 @@ pub fn Consumer.seek(mut c: Consumer, topic: str, partition: i32, offset: i64) f
     if offset < 0 { fail .InvalidInput }
     let .Some(i) = position_of(c.positions, topic, partition) else { fail .InvalidInput }
     c.positions[i].offset = offset
+    c.positions[i].epoch = -1
+    c.positions[i].lost = .None
     c.positions[i].back = offset
+    c.positions[i].back_epoch = -1
     // It can be about the old position. If not, `poll` finds it again.
     c.problem = .None
 }
@@ -575,11 +641,17 @@ pub fn Consumer.seek_all(mut c: Consumer, start: Start)
     fails { Error }
 {
     if start == .Fail || (start is .Time(ms) && ms < 0) { fail .InvalidInput }
-    let old: Vec<(GroupPartition, i64, i64)> = []
-    for p in c.positions { old.push((key_of(p), p.offset, p.back)) }
+    let old: Vec<(GroupPartition, EpochEnd, EpochEnd)> = []
+    for p in c.positions {
+        let (now, back) = (EpochEnd { epoch: p.epoch, offset: p.offset }, EpochEnd { epoch: p.back_epoch, offset: p.back })
+        old.push((key_of(p), now, back))
+    }
     for p in mut c.positions {
         p.offset = NO_OFFSET
+        p.epoch = -1
+        p.lost = .None
         p.back = NO_OFFSET
+        p.back_epoch = -1
     }
     // It can be about an old position. If not, `poll` finds it again.
     c.problem = .None
@@ -590,12 +662,15 @@ pub fn Consumer.seek_all(mut c: Consumer, start: Start)
         for p in mut c.positions {
             let key = GroupPartition { topic_id: p.topic.id, partition: p.partition }
             // If the topic was created again, the old offset is wrong, and the new one is not from `c.start`.
-            let (offset, back) = match old.find_index({ o => o.0 == key }) {
+            let none = EpochEnd { epoch: -1, offset: NO_OFFSET }
+            let (now, back) = match old.find_index({ o => o.0 == key }) {
                 .Some(i) => (old[i].1, old[i].2),
-                .None => (NO_OFFSET, NO_OFFSET),
+                .None => (none, none),
             }
-            p.offset = offset
-            p.back = back
+            p.offset = now.offset
+            p.epoch = now.epoch
+            p.back = back.offset
+            p.back_epoch = back.epoch
         }
         fail e
     } }
@@ -725,8 +800,7 @@ fn Consumer.report(mut c: Consumer, error: Error, position: Option<u64>) {
     if c.problem is .Some(old) && importance(error) <= importance(old.error) { return }
     let partition: Option<PartitionPosition> = .None
     if position is .Some(i) {
-        let p = c.positions[i]
-        partition = .Some(PartitionPosition { topic: p.topic.name.clone(), partition: p.partition, offset: p.offset })
+        partition = .Some(c.positions[i].place())
     }
     c.problem = .Some(PollError { error, partition: move partition })
 }
@@ -739,6 +813,7 @@ priv fn Consumer.add(mut c: Consumer, move positions: Vec<Position>) {
     for i in 0..positions.len() {
         c.order.push(c.positions.len() + i)
         positions[i].back = positions[i].offset
+        positions[i].back_epoch = positions[i].epoch
     }
     c.positions.append_move(move positions)
 }
@@ -796,6 +871,7 @@ priv fn Consumer.new_positions(c: Consumer, m: Metadata) -> Vec<Position> {
                 topic: t.topic.clone(),
                 partition: p.partition,
                 leader: p.leader,
+                leader_epoch: p.leader_epoch,
                 offset,
                 saved: NO_OFFSET,
             })
@@ -819,7 +895,7 @@ priv fn Consumer.topic_names(c: Consumer) -> Vec<str> {
 }
 
 /// Updates the leaders and the topic IDs.
-priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) {
+priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) needs { std.sys.Clock } {
     if c.share { c.drop_old_topics(m) }
     for i in 0..c.positions.len() {
         try {
@@ -827,21 +903,48 @@ priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) {
             if c.positions[i].topic.id != t.topic.id {
                 // The topic was deleted and created again, so the old offsets are wrong.
                 c.positions[i].topic.id = t.topic.id
+                c.positions[i].leader_epoch = -1
                 c.positions[i].offset = NO_OFFSET
+                c.positions[i].epoch = -1
+                c.positions[i].lost = .None
                 c.positions[i].saved = NO_OFFSET
                 c.positions[i].back = NO_OFFSET
+                c.positions[i].back_epoch = -1
                 c.positions[i].used = false
                 c.positions[i].end = NO_OFFSET
             }
+            let epoch = epoch_of(t, c.positions[i].partition)
+            // This broker has old metadata. An old leader can have fewer records.
+            if epoch >= 0 && epoch < c.positions[i].leader_epoch { continue }
+            let is_new = epoch > c.positions[i].leader_epoch
+            if is_new { c.positions[i].leader_epoch = epoch }
             let leader = leader_of(t, c.positions[i].partition)?
-            if leader != c.positions[i].leader { c.positions[i].refused = false }
+            if is_new || leader != c.positions[i].leader {
+                c.positions[i].refused = false
+                c.positions[i].old_leader_until = 0
+            }
+            let old_until = c.positions[i].old_leader_until
+            if old_until != 0 && c.positions[i].can_be_old_leader() && std.sys.Clock.now() >= old_until {
+                // The leader does not have the offset. The next try uses `start`.
+                c.positions[i].offset = NO_OFFSET
+                c.positions[i].refused = false
+                c.positions[i].old_leader_until = 0
+            }
             c.positions[i].leader = leader
             c.positions[i].no_leader = .Broker(LEADER_NOT_AVAILABLE)
         } catch { e => {
             c.positions[i].leader = -1
             c.positions[i].no_leader = e
+            c.positions[i].refused = false
+            c.positions[i].old_leader_until = 0
         } }
     }
+}
+
+/// The leader epoch of a partition, or -1 if it is not known.
+priv fn epoch_of(t: TopicMetadata, partition: i32) -> i32 {
+    for p in t.partitions { if p.partition == partition { return p.leader_epoch } }
+    -1
 }
 
 /// The leaders of the positions that have an offset, or of the others. Reports the positions
@@ -850,7 +953,7 @@ priv fn Consumer.leaders(mut c: Consumer, has_offset: bool) -> Vec<i32> {
     let ids: Vec<i32> = []
     for i in 0..c.positions.len() {
         let (id, no_leader) = (c.positions[i].leader, c.positions[i].no_leader)
-        if (c.positions[i].offset != NO_OFFSET) != has_offset { continue }
+        if (c.positions[i].offset != NO_OFFSET) != has_offset || c.positions[i].lost is .Some(_) { continue }
         if c.cluster.nodes.find_index({ n => n.id == id }) is .None {
             c.report(no_leader, .Some(i))
         } else if !ids.contains(id) {
@@ -906,9 +1009,11 @@ priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64, until:
             c.report(.Malformed, .Some(r.position))
         } else {
             c.positions[r.position].offset = r.offset
+            c.positions[r.position].epoch = -1
             // If the old offset was out of range, there can be records before it that have no commit yet.
             if !c.positions[r.position].used || c.positions[r.position].back == NO_OFFSET {
                 c.positions[r.position].back = r.offset
+                c.positions[r.position].back_epoch = -1
             }
         }
     }
@@ -935,6 +1040,7 @@ priv struct Checked {
     position: u64,
     error_code: i16,
     offset: i64,
+    epoch: i32,
 }
 
 /// Fails if the broker did not answer for exactly the partitions in `wanted`.
@@ -951,7 +1057,7 @@ priv fn checked(
             fail .Malformed
         }
         if all.find_index({ a => a.position == position }) is .Some(_) { fail .Malformed }
-        all.push(Checked { position, error_code: r.error_code, offset: r.offset })
+        all.push(Checked { position, error_code: r.error_code, offset: r.offset, epoch: r.epoch })
     }
     all
 }
@@ -993,8 +1099,10 @@ priv fn Consumer.fetch_topics(c: Consumer, leader: i32) -> Vec<FetchTopicRequest
     let topics: Vec<FetchTopicRequest> = []
     for i in c.order {
         let p = c.positions[i]
-        if p.leader != leader || p.offset == NO_OFFSET { continue }
-        let wanted = FetchPartitionRequest { partition: p.partition, offset: p.offset }
+        if p.leader != leader || p.offset == NO_OFFSET || p.lost is .Some(_) { continue }
+        let wanted = FetchPartitionRequest {
+            partition: p.partition, offset: p.offset, last_epoch: p.epoch, leader_epoch: p.leader_epoch,
+        }
         match topics.find_index({ t => t.topic.name == p.topic.name }) {
             .Some(t) => topics[t].partitions.push(wanted),
             .None => topics.push(FetchTopicRequest { topic: p.topic.clone(), partitions: [wanted] }),
@@ -1015,6 +1123,7 @@ priv fn answered_positions(positions: [Position], leader: i32, f: FetchResponse)
                 fail .Malformed
             }
             if seen[i] || positions[i].leader != leader || positions[i].offset == NO_OFFSET { fail .Malformed }
+            if positions[i].lost is .Some(_) { fail .Malformed }
             seen[i] = true
             all.push(i)
         }
@@ -1024,6 +1133,7 @@ priv fn answered_positions(positions: [Position], leader: i32, f: FetchResponse)
 
 /// Adds the new records to `records` and moves the positions. After an error, nothing has changed.
 priv fn Consumer.use_response(mut c: Consumer, leader: i32, f: FetchResponse, mut records: Vec<PartitionRecords>)
+    needs { std.sys.Clock }
     fails { Error }
 {
     let answered = answered_positions(c.positions, leader, f)?
@@ -1033,14 +1143,27 @@ priv fn Consumer.use_response(mut c: Consumer, leader: i32, f: FetchResponse, mu
             let p = f.topics[t].partitions[n]
             let i = answered[next]
             next += 1
-            c.positions[i].refused = p.error_code != 0 && is_partition_moving(.Broker(p.error_code))
-            if p.error_code != 0 {
+            let code = p.error_code
+            if code == OFFSET_OUT_OF_RANGE && c.positions[i].can_be_old_leader() {
+                code = UNKNOWN_LEADER_EPOCH
+                if c.positions[i].old_leader_until == 0 {
+                    c.positions[i].old_leader_until = std.sys.Clock.now() + c.timeout_ns()
+                }
+            } else {
+                c.positions[i].old_leader_until = 0
+            }
+            c.positions[i].refused = code != 0 && is_partition_moving(.Broker(code))
+            if code != 0 {
+                c.report(.Broker(code), .Some(i))
                 // The next try uses `start`.
-                if p.error_code == OFFSET_OUT_OF_RANGE { c.positions[i].offset = NO_OFFSET }
-                c.report(.Broker(p.error_code), .Some(i))
+                if code == OFFSET_OUT_OF_RANGE { c.positions[i].offset = NO_OFFSET }
                 continue
             }
             c.positions[i].end = if c.isolation == .ReadCommitted { p.last_stable_offset } else { p.high_watermark }
+            if p.diverging is .Some(end) {
+                c.use_diverging(i, end)
+                continue
+            }
             let set = f.record_set(t, n)
             if set.len() == 0 { continue }
             c.busy = true
@@ -1054,6 +1177,7 @@ priv fn Consumer.use_response(mut c: Consumer, leader: i32, f: FetchResponse, mu
                 c.report(e, .Some(i))
                 continue
             } }
+            if rs.next_offset > offset { c.positions[i].epoch = rs.last_epoch }
             c.positions[i].offset = rs.next_offset
             if rs.len() > 0 {
                 c.positions[i].used = true
@@ -1063,6 +1187,24 @@ priv fn Consumer.use_response(mut c: Consumer, leader: i32, f: FetchResponse, mu
                 records.push(PartitionRecords { topic, partition: p.partition, records: move rs })
             }
         }
+    }
+}
+
+/// The leader does not have the record with our epoch before the position.
+priv fn Consumer.use_diverging(mut c: Consumer, i: u64, end: EpochEnd) {
+    let (offset, epoch) = (c.positions[i].offset, c.positions[i].epoch)
+    if end.offset < 0 || end.epoch < 0 || end.epoch > epoch {
+        c.report(.Malformed, .Some(i))
+    } else if end.offset < offset {
+        c.positions[i].lost = .Some(end)
+    } else if end.epoch < epoch {
+        // It has all records before the position. Another client can save an epoch that has no records.
+        c.positions[i].epoch = end.epoch
+        if c.positions[i].back <= end.offset && c.positions[i].back_epoch > end.epoch {
+            c.positions[i].back_epoch = end.epoch
+        }
+    } else {
+        c.report(.Malformed, .Some(i))
     }
 }
 
@@ -1086,6 +1228,7 @@ priv fn Consumer.load_saved_offsets(mut c: Consumer, mut positions: Vec<Position
         if r.offset < 0 { continue }
         positions[r.position].offset = r.offset
         positions[r.position].saved = r.offset
+        positions[r.position].epoch = r.epoch
     }
 }
 
@@ -1107,6 +1250,7 @@ priv fn Consumer.commit_once(mut c: Consumer, group: str, until: u64)
         if r.error_code == 0 {
             c.positions[r.position].saved = c.positions[r.position].offset
             c.positions[r.position].back = c.positions[r.position].offset
+            c.positions[r.position].back_epoch = c.positions[r.position].epoch
             c.positions[r.position].used = false
         } else {
             error = .Some(.Broker(r.error_code))
@@ -1122,7 +1266,7 @@ priv fn Consumer.not_saved(c: Consumer) -> Vec<PartitionOffset> {
     for p in c.positions {
         // After a `seek`, the position can come to the saved offset again. Then `back` must move too.
         if p.offset != NO_OFFSET && (p.offset != p.saved || p.offset != p.back || p.used) {
-            all.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: p.offset })
+            all.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: p.offset, epoch: p.epoch })
         }
     }
     all
@@ -1178,6 +1322,8 @@ priv fn is_partition_moving(e: Error) -> bool {
     match e {
         .Broker(UNKNOWN_TOPIC_OR_PARTITION | LEADER_NOT_AVAILABLE | NOT_LEADER | UNKNOWN_TOPIC_ID) => true,
         .Broker(REQUEST_TIMED_OUT | KAFKA_STORAGE_ERROR | OFFSET_NOT_AVAILABLE) => true,
+        // The broker knows a newer leader, or does not know the newest one yet.
+        .Broker(FENCED_LEADER_EPOCH | UNKNOWN_LEADER_EPOCH) => true,
         .Broker(_) => false,
         _ => can_retry(e),
     }
@@ -1303,6 +1449,7 @@ priv fn Consumer.move_partitions(mut c: Consumer, until: u64)
                 topic: t.topic.clone(),
                 partition: p.partition,
                 leader: p.leader,
+                leader_epoch: p.leader_epoch,
                 offset,
                 saved: NO_OFFSET,
             })

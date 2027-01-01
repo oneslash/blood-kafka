@@ -1,11 +1,27 @@
 namespace kafka
 
 priv const FETCH: i16 = 1
+/// The tag for `FetchPartition.diverging`.
+priv const DIVERGING_TAG: u64 = 0
 
 @derive(Copy)
 pub struct FetchPartitionRequest {
     pub partition: i32,
     /// The first offset to read.
+    pub offset: i64,
+    /// The leader epoch of the last record before `offset`, or -1 if you do not know it. With it, Kafka checks if it still
+    /// has this record. See `FetchPartition.diverging`.
+    pub last_epoch: i32 = -1,
+    /// `PartitionMetadata.leader_epoch`, or -1. If the broker knows a newer or only an older one, it answers with the code
+    /// 74 or 75.
+    pub leader_epoch: i32 = -1,
+}
+
+/// Where the records of a leader epoch end.
+@derive(Copy, Eq, Show)
+pub struct EpochEnd {
+    pub epoch: i32,
+    /// The offset after the last record of `epoch`.
     pub offset: i64,
 }
 
@@ -51,7 +67,6 @@ priv struct Aborted {
     first_offset: i64,
 }
 
-@derive(Copy)
 pub struct FetchPartition {
     pub partition: i32,
     pub error_code: i16,
@@ -59,6 +74,9 @@ pub struct FetchPartition {
     /// The first offset of the oldest open transaction, or `high_watermark` if there is none. Can be -1 with
     /// `ReadUncommitted`.
     pub last_stable_offset: i64,
+    /// Kafka does not have the record with `last_epoch` before the offset of the request any more. This is the last epoch
+    /// that can still be the same, and its end. Then there are no records in this answer.
+    pub diverging: Option<EpochEnd>,
     /// Position in the frame. `.None` is null.
     priv records: Option<Span>,
     /// Range in `FetchResponse.aborted`.
@@ -133,9 +151,28 @@ priv fn read_fetch_partition(mut r: std.bytes.Reader, mut aborted: Vec<Aborted>)
     let _preferred_read_replica = read_i32(mut r)?
     let records: Option<Span> = .None
     if read_compact_len(mut r)? is .Some(n) { records = .Some(read_span(mut r, n)?) }
-    skip_tags(mut r)?
+    let diverging = read_diverging(mut r)?
     let range = Span { from: first_aborted, to: aborted.len() }
-    FetchPartition { partition, error_code, high_watermark, last_stable_offset, records, aborted: range }
+    FetchPartition { partition, error_code, high_watermark, last_stable_offset, diverging, records, aborted: range }
+}
+
+/// The tags of a partition. Only the one with the number 0 is important here.
+priv fn read_diverging(mut r: std.bytes.Reader) -> Option<EpochEnd> fails { Error } {
+    let found: Option<EpochEnd> = .None
+    for _ in 0..read_uvarint(mut r)? {
+        let tag = read_uvarint(mut r)?
+        let size = read_uvarint(mut r)?
+        if tag != DIVERGING_TAG {
+            let _ = read_span(mut r, size)?
+            continue
+        }
+        if found is .Some(_) { fail .Malformed }
+        let start = r.pos()
+        found = .Some(EpochEnd { epoch: read_i32(mut r)?, offset: read_i64(mut r)? })
+        skip_tags(mut r)?
+        if r.pos() - start != size { fail .Malformed }
+    }
+    found
 }
 
 /// Request body, v12 to v18.
@@ -159,9 +196,9 @@ priv fn write_fetch(
         write_len(mut w, t.partitions.len())
         for p in t.partitions {
             write_i32(mut w, p.partition)
-            write_i32(mut w, -1) // current leader epoch
+            write_i32(mut w, p.leader_epoch)
             write_i64(mut w, p.offset)
-            write_i32(mut w, -1) // last fetched epoch
+            write_i32(mut w, p.last_epoch)
             write_i64(mut w, -1) // log start offset: only for followers
             write_i32(mut w, limits.partition_max_bytes)
             write_no_tags(mut w)

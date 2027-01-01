@@ -239,6 +239,10 @@ pub fn main()
 - Call `commit` also if there are no new records. Kafka deletes a saved offset after some time, by
   default after 7 days, and `commit` prevents this.
 - An error of `poll` does not lose records. You can wait a short time and call it again.
+- Kafka itself can lose records, for example if a disk breaks, or if a broker without the newest records had to become
+  the leader. Then other records can get the same offsets. `poll` finds this, also after a restart of your program, and
+  fails one time with `LostRecords` for each partition. The error has the first lost offset. The next `poll` continues
+  there, so you get all records that now have these offsets.
 - `open`, `commit` and `seek_all` end after at most `connection.timeout_ms`, by default 30 seconds.
   `poll` can also wait `limits.max_wait_ms` for new records, by default 0.5 seconds. Only a DNS lookup
   can take longer.
@@ -687,17 +691,18 @@ for name in admin.metrics_subscriptions()? {
   takes the metrics. Without it, you can save a subscription, but no client sends anything.
 - `metrics` has the starts of the names, with commas between them. `*` means all. Without `metrics`, the clients send
   nothing for this subscription.
-- `interval.ms` is from 100 to 3600000. The default is 300000 (5 minutes).
+- `interval.ms` is from 100 to 3600000. The default is 300000 (5 minutes). Kafka also saves a time over 5 minutes,
+  but then the clients still send every 5 minutes.
 - `match` has regular expressions for the clients, with commas between them. Each one must fit the whole value, for
-  example the whole `client_id`, and a client must fit all of them. Use each name only one time: if not, Kafka only uses
-  the last one. Without `match`, all clients send the metrics.
+  example the whole `client_id`, and a client must fit all of them. Use each name only one time: if not, Kafka refuses
+  the change or only uses the last one. Without `match`, all clients send the metrics.
 - `metrics_subscription` also returns the defaults with Kafka 4.1 or newer (without `is_own`), but not with an older one.
 - To delete a subscription, use `reset: ["metrics", "interval.ms", "match"]`.
 - The result is an error if Kafka refuses the change, for example with 42 for an unknown setting or an interval that is
   too short or too long, and 40 for a wrong `match`. With `.OnlyCheck` after the change, Kafka changes nothing and only
   says if it would work.
-- The code 31 means that you may not do this, and 42 is also for an empty name. The functions that read fail with them,
-  and `change_metrics_subscription` has them in its result.
+- The code 31 means that you may not do this, and 42 is also for an empty name. `metrics_subscriptions` and
+  `metrics_subscription` fail with them, and `change_metrics_subscription` has them in its result.
 - If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
   it. You can make the same call again.
 

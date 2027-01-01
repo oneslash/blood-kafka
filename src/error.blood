@@ -23,6 +23,9 @@ pub enum Error {
     Broker(i16),
     /// The consumer has no offset to start from, and its `start` is `.Fail`.
     NoOffset,
+    /// Kafka lost records that the consumer already read, and there can be other records at their offsets. This is rare:
+    /// for example, the disk of a broker is broken, or a broker without the newest records had to become the leader.
+    LostRecords,
     /// The host name has no IP address.
     HostNotFound,
     /// The operation did not end before the time limit.

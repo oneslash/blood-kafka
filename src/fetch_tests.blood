@@ -72,7 +72,7 @@ test "a partition with an error does not hide the next one" {
     // Error 1, one aborted transaction (producer 1, offset 2), null records, one tag.
     let aborted = b"\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00"
     let two = b"\x03\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x06\x00"
-    push_partition(mut w, 0, 1, std.u64.MAX, aborted, b"\x00\x01\x00\x01\xbb")
+    push_partition(mut w, 0, 1, std.u64.MAX, aborted, b"\x00\x01\x05\x01\xbb")
     push_partition(mut w, 1, 0, 5, two, b"\x03zz\x00")
     w.push_bytes(b"\x00\x00") // topic tags, response tags
 

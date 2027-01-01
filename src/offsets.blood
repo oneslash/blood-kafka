@@ -26,6 +26,8 @@ priv struct PartitionOffset {
     topic: Topic,
     partition: i32,
     offset: i64,
+    /// The leader epoch of the last record before `offset`, or -1. Only OffsetCommit and TxnOffsetCommit send it.
+    epoch: i32 = -1,
 }
 
 /// The answer for one partition.
@@ -35,6 +37,8 @@ priv struct OffsetResult {
     error_code: i16,
     /// -1 if there is no offset, or if the API does not send one.
     offset: i64,
+    /// Only from OffsetFetch: the `epoch` of the commit, or -1.
+    epoch: i32 = -1,
 }
 
 /// The offsets in `partitions` are times here, or `FIRST_OFFSET` or `NEXT_OFFSET`. Kafka returns the first
@@ -191,7 +195,7 @@ priv fn write_offsets_of(mut w: std.bytes.Bytes, with_id: bool, member: Option<M
     write_topics(mut w, with_id, partitions, { mut w, p =>
         write_i32(mut w, p.partition)
         write_i64(mut w, p.offset)
-        write_i32(mut w, -1) // leader epoch
+        write_i32(mut w, p.epoch)
         write_null(mut w) // metadata
         write_no_tags(mut w)
     })
@@ -294,9 +298,9 @@ priv fn read_topics(api_key: i16, with_id: bool, frame: [u8], mut r: std.bytes.R
         let topic: TopicKey = if with_id { .Id(read_topic_id(mut r)?) } else { .Name(read_string(frame, mut r)?) }
         for _ in 0..read_len(mut r)? {
             let partition = read_i32(mut r)?
-            let (error_code, offset) = read_partition(api_key, mut r)?
+            let (error_code, offset, epoch) = read_partition(api_key, mut r)?
             skip_tags(mut r)?
-            results.push(OffsetResult { topic: copy_key(mut left, topic)?, partition, error_code, offset })
+            results.push(OffsetResult { topic: copy_key(mut left, topic)?, partition, error_code, offset, epoch })
         }
         skip_tags(mut r)?
     }
@@ -307,19 +311,20 @@ priv fn copy_key(mut left: u64, topic: TopicKey) -> TopicKey fails { Error } {
     match topic { .Name(name) => .Name(copy_name(mut left, name)?), .Id(id) => .Id(id) }
 }
 
-/// The fields after the partition number. Returns the error code and the offset.
-priv fn read_partition(api_key: i16, mut r: std.bytes.Reader) -> (i16, i64) fails { Error } {
-    if api_key == OFFSET_COMMIT || api_key == ADD_PARTITIONS_TO_TXN { return (read_i16(mut r)?, -1) }
+/// The fields after the partition number. Returns the error code, the offset, and the epoch of a saved offset.
+priv fn read_partition(api_key: i16, mut r: std.bytes.Reader) -> (i16, i64, i32) fails { Error } {
+    if api_key == OFFSET_COMMIT || api_key == ADD_PARTITIONS_TO_TXN { return (read_i16(mut r)?, -1, -1) }
     if api_key == LIST_OFFSETS {
         let error_code = read_i16(mut r)?
         let _timestamp = read_i64(mut r)?
         let offset = read_i64(mut r)?
+        // This can be an epoch without records, so it does not help to find lost records.
         let _leader_epoch = read_i32(mut r)?
-        return (error_code, offset)
+        return (error_code, offset, -1)
     }
     let offset = read_i64(mut r)?
-    if api_key == DELETE_RECORDS { return (read_i16(mut r)?, offset) }
-    let _leader_epoch = read_i32(mut r)?
+    if api_key == DELETE_RECORDS { return (read_i16(mut r)?, offset, -1) }
+    let epoch = read_i32(mut r)?
     skip_nullable(mut r)? // metadata
-    (read_i16(mut r)?, offset)
+    (read_i16(mut r)?, offset, epoch)
 }

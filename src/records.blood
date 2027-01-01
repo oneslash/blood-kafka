@@ -40,6 +40,8 @@ pub struct RecordSet {
     priv headers: Vec<HeaderPos>,
     /// The offset for the next fetch.
     pub next_offset: i64,
+    /// The leader epoch of the last batch before `next_offset`, or -1 if there is none.
+    last_epoch: i32 = -1,
     /// The size of the batches with these records in `set`, for `ConsumerStats`.
     bytes: u64 = 0,
 }
@@ -168,7 +170,7 @@ priv fn read_batch(
     mut out: RecordSet,
 ) fails { Error } {
     let r = reader_at(set, batch)?
-    let _leader_epoch = read_i32(mut r)?
+    let leader_epoch = read_i32(mut r)?
     if read_u8(mut r)? != MAGIC_V2 { fail .UnsupportedMagic }
     let crc = read_u32(mut r)?
     // Check the CRC first. The fields after it are not reliable before that.
@@ -190,12 +192,12 @@ priv fn read_batch(
     if attributes & CONTROL_FLAG != 0 {
         // This is the end of a transaction.
         aborted.retain { a => a.producer_id != producer_id || a.first_offset >= end }
-        out.next_offset = next_offset
+        out.move_to(next_offset, leader_epoch)
         return
     }
     let is_aborted = aborted.find_index { a => a.producer_id == producer_id && a.first_offset < end } is .Some(_)
     if is_aborted && attributes & TRANSACTION_FLAG != 0 {
-        out.next_offset = next_offset
+        out.move_to(next_offset, leader_epoch)
         return
     }
 
@@ -251,7 +253,13 @@ priv fn read_batch(
         }
     }
     if !r.is_empty() { fail .Malformed }
-    out.next_offset = next_offset
+    out.move_to(next_offset, leader_epoch)
+}
+
+/// After a batch with this epoch. A batch that ends before the requested offset does not move it.
+priv fn RecordSet.move_to(mut rs: RecordSet, next_offset: i64, epoch: i32) {
+    if next_offset > rs.next_offset { rs.last_epoch = epoch }
+    rs.next_offset = next_offset
 }
 
 /// Bytes with a signed varint length. A negative length is null.
