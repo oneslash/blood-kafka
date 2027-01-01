@@ -58,13 +58,13 @@ pub struct TopicChange {
     pub reset: Vec<str> = [],
 }
 
-/// A setting of a topic.
+/// A setting of a topic or of a group.
 @derive(Eq, Show)
 pub struct Setting {
     pub name: str,
     /// `.None` if the setting has no value, or if Kafka does not show it because it is secret.
     pub value: Option<str>,
-    /// The topic has its own value. If not, this is the default of the brokers.
+    /// The topic or the group has its own value. If not, this is the default of the brokers.
     pub is_own: bool,
 }
 

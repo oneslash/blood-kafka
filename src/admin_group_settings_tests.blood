@@ -1,0 +1,69 @@
+/// Uses the simulated brokers of `consumer_tests` and the answers of `admin_brokers_tests`.
+namespace kafka
+
+/// The group has its own value for "a", and "b" has the default.
+priv fn settings_of_group() -> Vec<u8> {
+    broker_answer("g", 0, "", 32, b"\x03\x02a\x021\x00\x08\x00\x01\x03\x00\x00\x02b\x022\x00\x05\x00\x01\x03\x00\x00")
+}
+
+priv fn group_settings_result(mut a: Admin) -> Result<Vec<Setting>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.group_settings("g")?) } catch { e => .Err(e) }
+}
+
+priv fn group_change_result(mut a: Admin, mode: AdminMode = .Apply) -> Result<Option<AdminError>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let change = GroupChange { group: "g", set: [("a", "1")], reset: ["b"] }
+    try { .Ok(a.change_group_settings(change, mode)?) } catch { e => .Err(e) }
+}
+
+test "any broker gets the requests for the settings of a group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(settings_of_group())
+        let want: Vec<Setting> = [
+            Setting { name: "a", value: .Some("1"), is_own: true }, Setting { name: "b", value: .Some("2"), is_own: false },
+        ]
+        assert group_settings_result(mut a) == .Ok(want)
+        one.answer(broker_answer("g", 40, "no", 32, []))
+        assert group_change_result(mut a, .OnlyCheck) == .Ok(.Some(AdminError { code: 40, message: "no" }))
+        one.answer(broker_answer("g", 0, "", 32, []))
+        assert group_change_result(mut a) == .Ok(.None)
+        let sent = one.requests_with_version()?
+        assert sent.len() == 3
+        assert sent[0] == (DESCRIBE_CONFIGS, 4, b"\x02\x20\x02g\x00\x00\x00\x00\x00".to_vec())
+        let body = b"\x02\x20\x02g\x03\x02a\x00\x021\x00\x02b\x01\x00\x00\x00\x01\x00".to_vec()
+        assert sent[1] == (INCREMENTAL_ALTER_CONFIGS, 1, body.clone())
+        body[body.len() - 2] = 0
+        assert sent[2] == (INCREMENTAL_ALTER_CONFIGS, 1, body)
+    }
+}
+
+test "errors for the settings of a group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        one.answer(broker_answer("g", 30, "no", 32, b"\x01"))
+        assert group_settings_result(mut a) == .Err(.Broker(30))
+        // Another group.
+        one.answer(broker_answer("h", 0, "", 32, []))
+        assert group_change_result(mut a) == .Err(.Malformed)
+        assert one.requests()?.len() == 2
+
+        // Broker 1 does not answer. The question goes to broker 2, but the change is not sent again.
+        a.cluster.peers[0].conn.timeout_ms = 200
+        assert group_change_result(mut a) == .Err(.TimedOut)
+        assert one.requests()?.len() == 1 && two.requests()?.is_empty()
+        two.answer(settings_of_group())
+        assert group_settings_result(mut a) is .Ok(all) && all.len() == 2
+    }
+}

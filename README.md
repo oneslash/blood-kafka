@@ -456,6 +456,30 @@ for r in admin.set_group_offsets("billing", start)? {
   This can also happen to consumers without `share_partitions` that have nothing new to commit for so long. For a group
   of Java consumers, the 7 days can also start when the last one stops.
 
+### Settings of a group
+
+With Kafka 4.0 or newer, a group can have its own settings. Here, Kafka waits longer for a consumer that does not answer:
+
+```blood
+let slow = kafka.GroupChange { group: "billing", set: [("consumer.session.timeout.ms", "60000")] }
+if admin.change_group_settings(slow)? is .Some(e) { std.sys.Stdio.eprintln("${e.message} (${e.code})") }
+for s in admin.group_settings("billing")? {
+    if s.is_own { std.sys.Stdio.eprintln("${s.name} = ${s.value ?? "?"}") }
+}
+```
+
+- The settings with `consumer.` are for consumers with `share_partitions`, and for Java consumers with
+  `group.protocol=consumer`. Kafka does not use them for other consumers.
+- `group_settings` returns all settings. Those without `is_own` have the default of the brokers.
+- The group does not need to exist, and its settings stay if you delete the group. To remove them, use `reset`.
+- The result is an error if Kafka refuses the change, for example with 40 for an unknown name or a wrong value. The
+  brokers have limits for the values, for example `group.consumer.max.session.timeout.ms`. With `.OnlyCheck` after the
+  change, Kafka changes nothing and only says if it would work.
+- The code 30 means that you may not do this, and 42 that Kafka is too old. `group_settings` fails with them, and
+  `change_group_settings` has them in its result.
+- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
+  it. You can make the same call again.
+
 ## Brokers and their settings
 
 With an open `kafka.Admin`:
