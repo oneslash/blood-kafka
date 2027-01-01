@@ -365,6 +365,7 @@ fn Cluster.question_peer(mut c: Cluster, a: Address, until: u64) -> u64
     let is_open = c.peer_index(a, false) is .Some(i) && c.peers[i].conn.usable
     let has_second = c.peer_index(a, true) is .Some(_)
     if !is_quiet && (is_open || !has_second) { return c.open_peer(a, false, until)? }
+    c.check_peers()
     // The group can need the open one, and a new one would not wait as long as Kafka wants.
     let .Some(i) = c.peers.find_index { p => p.is_second && p.conn.usable } else { return c.open_peer(a, true, until)? }
     let open = c.peers[i].address.clone()

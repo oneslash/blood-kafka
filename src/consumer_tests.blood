@@ -752,6 +752,39 @@ test "the consumer starts at the saved offsets, and uses `start` for the others"
     }
 }
 
+test "open keeps the code of Kafka if then nobody answers, but commit does not" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Latest, .Some("g"))
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        c.coordinator = .Some(address_of(1))
+        let code = COORDINATOR_LOAD_IN_PROGRESS
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, code, 0), (1, code, 0)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(coordinator_is(1))
+        // Kafka can have saved the offsets in the second try.
+        c.positions[0].offset = 15
+        c.positions[1].offset = 25
+        let error = commit_error(mut c)
+        assert error is .Some(e) && !(e is .Broker(_)) && one.requests()?.len() == 5
+
+        let again = fake_broker(mut c.cluster, 1)?
+        defer again.close()
+        c.coordinator = .Some(address_of(1))
+        c.positions = []
+        c.order = []
+        again.answer(metadata_with(TOPIC_ID, [1, 1]))
+        again.answer(offsets_answer(OFFSET_FETCH, [(0, code, -1), (1, code, -1)]))
+        let error: Option<Error> = try {
+            c.prepare()?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.Broker(code)) && again.requests()?.len() == 3
+    }
+}
+
 test "poll finds new partitions after 5 minutes" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         // With `.Latest`, the records before the first fetch are not lost.

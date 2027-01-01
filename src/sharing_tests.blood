@@ -507,6 +507,29 @@ test "the next try finds the coordinator again, also if there was no time in thi
     }
 }
 
+test "keep_alive keeps the code of Kafka if then nobody answers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [0])
+        defer c.close()
+        c.member.heartbeat_at = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(refused(COORDINATOR_LOAD_IN_PROGRESS))
+        let before = std.sys.Clock.now()
+        assert keep_alive_error(mut c) == .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS))
+        assert ms_since(before) > 500 && one.requests()?.len() == 2
+        // An error that ends the tries is the result.
+        let again = fake_broker(mut c.cluster, 1)?
+        defer again.close()
+        c.coordinator = .Some(address_of(1))
+        again.answer(refused(COORDINATOR_LOAD_IN_PROGRESS))
+        again.answer(coordinator_is(1))
+        again.answer(refused(FENCED_MEMBER_EPOCH))
+        assert keep_alive_error(mut c) == .Some(.Broker(FENCED_MEMBER_EPOCH))
+        assert c.removed == .Some(.Broker(FENCED_MEMBER_EPOCH))
+    }
+}
+
 test "commit gets the new epoch and tries again" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = sharing(.Earliest, [0])

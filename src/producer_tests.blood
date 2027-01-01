@@ -653,6 +653,26 @@ test "without a producer ID, nothing is sent" {
     }
 }
 
+test "the code of Kafka is the result if then no broker answers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([2, 2])
+        defer p.close()
+        p.first_sequence = .None
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        one.answer(new_producer_id(COORDINATOR_LOAD_IN_PROGRESS, -1))
+        let before = std.sys.Clock.now()
+        assert send(mut p, values(["a"])) == .Err(.Broker(COORDINATOR_LOAD_IN_PROGRESS))
+        assert ms_since(before) > 500 && one.requests()?.len() == 2
+        // An error that ends the tries is the result.
+        let again = fake_broker(mut p.cluster, 1)?
+        defer again.close()
+        again.answer(new_producer_id(COORDINATOR_LOAD_IN_PROGRESS, -1))
+        again.answer(new_producer_id(31, -1))
+        assert send(mut p, values(["a"])) == .Err(.Broker(31))
+    }
+}
+
 test "another broker gives the producer ID" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         for silent in [true, false] {
