@@ -22,7 +22,8 @@ pub struct Quorum {
     /// change anything.
     pub voters: Vec<QuorumMember>,
     /// The servers that only read the metadata, sorted by `node_id`: the brokers, and controllers that are not voters.
-    /// One that stops is still in the list for some minutes.
+    /// One that stops is still in the list for some minutes. So a broker that lost its disk can be in it two times,
+    /// with another `directory_id`.
     pub observers: Vec<QuorumMember>,
 }
 
@@ -31,13 +32,14 @@ pub struct Quorum {
 pub struct QuorumMember {
     pub node_id: i32,
     /// The ID of its directory with the metadata, as in the tools of Kafka. A server gets another ID if it loses its
-    /// disk. `.None` if the cluster has a fixed list of controllers (`controller.quorum.voters`), and before Kafka 3.9.
+    /// disk. `.None` before Kafka 3.9, and for voters if the cluster has a fixed list of them
+    /// (`controller.quorum.voters`).
     pub directory_id: Option<str>,
     /// The end of its copy of the metadata. The difference to the one of the leader says how much is missing. `.None`
     /// if the leader does not know it, for example because the member is down since the leader started.
     pub end_offset: Option<i64>,
     /// When it last asked the leader for new metadata, in milliseconds since 1970, by the clock of the leader. For the
-    /// leader, this is now. `.None` if the leader does not know it.
+    /// leader, this is now. `.None` if the leader does not know it, and before Kafka 3.4.
     pub last_fetch_ms: Option<i64>,
     /// When it last had all metadata, in the same way.
     pub last_caught_up_ms: Option<i64>,
@@ -57,6 +59,9 @@ pub struct QuorumListener {
 /// Gets the controllers of the cluster, and how far each server has read the metadata. So you can see if a controller
 /// is down or slow, before too many of them are.
 ///
+/// The `hosts` of the config can also be the controllers. This asks them one after the other, because only the leader
+/// can answer.
+///
 /// It fails with `Broker(31)` if you may not see them. If there is no leader, there are new tries until the end of
 /// `connection.timeout_ms`.
 pub fn Admin.quorum(mut a: Admin) -> Quorum
@@ -66,25 +71,37 @@ pub fn Admin.quorum(mut a: Admin) -> Quorum
     let until = a.until()
     let last: Option<Error> = .None
     loop {
-        try {
-            let i = a.open_peer(until)?
-            return a.cluster.peers[i].conn.quorum()?
-        } catch { e => {
-            if is_leader_moving(e) && can_wait(until) {
-                last = error_after(last, e)
-                sleep_until(deadline_after(TRY_AGAIN_MS))
-            } else {
-                wait_after(mut last, e, until)?
-            }
-        } }
+        let problem: Option<Error> = .None
+        let all = a.cluster.addresses(until)
+        for n in 0..all.len() {
+            let asked = false
+            try {
+                let i = a.cluster.peer(all[n], share(end_of_try(until), all.len() - n))?
+                asked = true
+                return a.cluster.peers[i].conn.quorum()?
+            } catch { e => {
+                // All others say the same.
+                if asked && e is .Broker(_) && !is_leader_moving(e) { fail e }
+                // This server works and only needs a moment, so a new try can help.
+                if problem is .Some(p) && is_leader_moving(p) { continue }
+                problem = .Some(clearer(problem, e))
+            } }
+        }
+        let e = problem ?? .InvalidInput // no hosts
+        last = error_after(last, e)
+        if !(is_leader_moving(e) || can_help(e)) || !can_wait(until) { fail last ?? e }
+        sleep_until(deadline_after(TRY_AGAIN_MS))
     }
 }
 
-/// The voters elect a leader, or the broker did not find it in time. `can_help` has the other codes.
-priv fn is_leader_moving(e: Error) -> bool { e is .Broker(NOT_LEADER | NOT_CONTROLLER | REQUEST_TIMED_OUT) }
+/// The voters elect a leader, the broker did not find it in time, or this is a controller that is not the leader.
+priv fn is_leader_moving(e: Error) -> bool {
+    e is .Broker(NOT_LEADER | LEADER_NOT_AVAILABLE | NOT_CONTROLLER | REQUEST_TIMED_OUT)
+}
 
 /// Removes the broker with this `node_id` from the cluster, for example because you do not need it any more, or because
-/// its computer is broken. Without this, Kafka still knows a broker that stopped, and `cluster_info` lists it.
+/// its computer is broken. Without this, Kafka still knows a broker that stopped, and since Kafka 4.0, `cluster_info`
+/// lists it.
 ///
 /// First move its partitions to other brokers with `move_partitions`, and then stop it. Kafka does not check this:
 /// - Partitions that have copies only on this broker have no leader any more.
@@ -94,7 +111,7 @@ priv fn is_leader_moving(e: Error) -> bool { e is .Broker(NOT_LEADER | NOT_CONTR
 ///
 /// Returns `.None` if Kafka removed the broker. If not, it returns the error of Kafka, for example 102 if it does not
 /// know this broker, and 31 if you may not do this. The text can be empty. After the codes 7 (Kafka needed too much
-/// time) and -1, Kafka can have removed the broker.
+/// time), 41 (the cluster got another controller) and -1, Kafka can have removed the broker.
 ///
 /// If it fails with an error, for example `TimedOut` or `Closed`, Kafka can also have done it, because this function
 /// sends the request only one time. You can call it again if the broker did not start since then.
@@ -172,8 +189,14 @@ priv fn decode_quorum(version: i16, frame: [u8]) -> Quorum fails { Error } {
     if code != 0 { fail .Broker(code) }
     let .Some(q) = found else { fail .Malformed }
     if q.leader < 0 { fail .Broker(LEADER_NOT_AVAILABLE) }
+    // Each voter and each node is there only one time. So nothing here needs more memory than the answer.
+    for n in 1..q.voters.len() { if q.voters[n - 1].node_id == q.voters[n].node_id { fail .Malformed } }
+    nodes.sort_by { x, y => x.0.cmp(y.0) }
+    for n in 1..nodes.len() { if nodes[n - 1].0 == nodes[n].0 { fail .Malformed } }
+    let at: u64 = 0
     for (node_id, listeners) in move nodes {
-        for v in mut q.voters { if v.node_id == node_id { v.listeners = listeners.clone() } }
+        while at < q.voters.len() && q.voters[at].node_id < node_id { at += 1 }
+        if at < q.voters.len() && q.voters[at].node_id == node_id { q.voters[at].listeners = move listeners }
     }
     q
 }
@@ -199,7 +222,7 @@ priv fn read_quorum_members(version: i16, mut r: std.bytes.Reader) -> Vec<Quorum
             node_id, directory_id: move directory_id, end_offset, last_fetch_ms, last_caught_up_ms, listeners: [],
         })
     }
-    all.sort_by { x, y => x.node_id.cmp(y.node_id) }
+    all.sort_by { x, y => x.node_id.cmp(y.node_id).then(x.directory_id.cmp(y.directory_id)) }
     all
 }
 

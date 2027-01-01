@@ -201,23 +201,36 @@ priv fn test_quorum(mut a: kafka.Admin)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
     fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
 {
-    let now = std.sys.Clock.wall().ns / 1_000_000
     let q = a.quorum()?
-    assert q.leader == 1 && q.leader_epoch >= 1 && q.voters.len() == 1 && q.observers.len() == 1
+    assert q.leader == 1 && q.voters.len() == 1 && q.observers.len() == 1
     let (one, two) = (q.voters[0].clone(), q.observers[0].clone())
-    assert one.node_id == 1 && two.node_id == 2 && two.listeners.is_empty()
+    assert one.node_id == 1 && two.node_id == 2
     assert q.committed is .Some(committed) && one.end_offset is .Some(end) && committed > 0 && end >= committed
     assert two.end_offset is .Some(end) && end > 0
-    // The clock of the container can be a bit different.
-    for time in [one.last_fetch_ms, one.last_caught_up_ms, two.last_fetch_ms, two.last_caught_up_ms] {
-        assert time is .Some(ms) && ms > now - 60_000 && ms < now + 60_000
+    // All times are from the clock of broker 1. This one is always now.
+    let .Some(now) = one.last_caught_up_ms else { fail kafka.Error.Malformed }
+    assert one.last_fetch_ms == .Some(now) && now > TIMESTAMP
+    for time in [two.last_fetch_ms, two.last_caught_up_ms] {
+        assert time is .Some(ms) && ms <= now && now - ms < 30_000
     }
-    // Kafka 3.9 and newer say the address of the controller.
-    for l in one.listeners { assert l.name == "CONTROLLER" && l.host == "kafka" && l.port == 9093 }
     let status = in_container("${TOOLS}/kafka-metadata-quorum.sh ${SERVER} describe --status")?
-    assert status.contains("LeaderId:") && status.contains("${q.leader_epoch}")
-    // The IDs are the same as in the tool.
-    if two.directory_id is .Some(id) { assert status.contains(id) }
-    assert one.listeners.is_empty() || two.directory_id is .Some(_)
+    assert value_in(status, "LeaderId:") == "1" && value_in(status, "LeaderEpoch:") == "${q.leader_epoch}"
+    // The list of controllers is fixed, so a voter has no ID.
+    assert one.directory_id is .None && two.listeners.is_empty()
+    // Kafka 3.9 and newer send more. These versions can share partitions.
+    if can_share_partitions()? {
+        assert one.listeners == [kafka.QuorumListener { name: "CONTROLLER", host: "kafka", port: 9093 }]
+        assert two.directory_id is .Some(id) && id.len() == 22 && status.contains(id)
+    } else {
+        assert one.listeners.is_empty() && two.directory_id is .None
+    }
     assert a.unregister_broker(77)? is .Some(e) && e.code == NOT_REGISTERED
+}
+
+/// The word after this name, at the start of a line.
+priv fn value_in(text: str, name: str) -> str {
+    for line in std.text.split(text, "\n") {
+        if std.text.starts_with(line, name) { return std.text.trim(line[name.len()..]).clone() }
+    }
+    ""
 }

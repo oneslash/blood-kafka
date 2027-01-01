@@ -92,6 +92,28 @@ priv fn quorum_of(version: i16) -> Quorum {
     }
 }
 
+/// An answer, v2, with these servers. Each of `nodes` has one address, with its `node_id` as the port.
+priv fn quorum_with(voters: [i32], observers: [(i32, [u8])], nodes: [u8]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x02")
+    write_bytes(mut w, METADATA_TOPIC)
+    w.push_bytes(b"\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01")
+    write_len(mut w, voters.len())
+    for id in voters { write_member(mut w, 2, id, NO_TOPIC_ID, [1, 1, 1]) }
+    write_len(mut w, observers.len())
+    for (id, directory) in observers { write_member(mut w, 2, id, directory, [1, 1, 1]) }
+    w.push_bytes(b"\x00\x00")
+    write_len(mut w, nodes.len())
+    for id in nodes {
+        write_i32(mut w, id.to_i32())
+        w.push_bytes(b"\x02\x02N\x02h\x00")
+        w.push_bytes([id])
+        w.push_bytes(b"\x00\x00")
+    }
+    write_no_tags(mut w)
+    with_id(w.view_of())
+}
+
 priv fn quorum_in(version: i16, frame: [u8]) -> Result<Quorum, Error> {
     try { .Ok(decode_quorum(version, frame)?) } catch { e => .Err(e) }
 }
@@ -154,6 +176,105 @@ test "wrong answers about the controllers" {
         }
         write_no_tags(mut w)
         assert quorum_in(0, with_id(w.view_of())) is .Ok(_) == (topics * partitions == 1)
+    }
+}
+
+test "the addresses of the controllers" {
+    // Kafka can send them in any order, and some can be missing. 2 and 9 are not voters.
+    let q = decode_quorum(2, quorum_with([5, 1, 7, 3], [], [7, 2, 9, 1, 5]))?
+    let found: Vec<(i32, u64, u16)> = []
+    for v in q.voters {
+        found.push((v.node_id, v.listeners.len(), if v.listeners.is_empty() { 0 } else { v.listeners[0].port }))
+    }
+    assert found == [(1, 1, 1), (3, 0, 0), (5, 1, 5), (7, 1, 7)]
+    // A right answer has each of them one time. If not, the copies of the addresses could need much memory.
+    assert quorum_in(2, quorum_with([1, 3, 1], [], [1])) == .Err(.Malformed)
+    assert quorum_in(2, quorum_with([1, 3], [], [3, 1, 3])) == .Err(.Malformed)
+    assert quorum_in(2, quorum_with([], [], [3])) is .Ok(_)
+}
+
+test "a broker that lost its disk" {
+    let (old, new) = ([2u8; 16], [1u8; 16])
+    // The old and the new one are both there for some minutes.
+    for both in [[(4i32, old[..]), (2, old[..]), (4, new[..])], [(4, new[..]), (4, old[..]), (2, old[..])]] {
+        let q = decode_quorum(2, quorum_with([1], both, []))?
+        let found: Vec<(i32, Option<str>)> = []
+        for o in q.observers { found.push((o.node_id, o.directory_id.clone())) }
+        let (first, second) = (std.enc.base64_str(new, .UrlNoPad), std.enc.base64_str(old, .UrlNoPad))
+        assert found == [(2, .Some(second.clone())), (4, .Some(first)), (4, .Some(second))]
+    }
+}
+
+test "ask the next controller" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // Only the leader can answer. This needs no wait.
+        for code in [NOT_LEADER, LEADER_NOT_AVAILABLE, NOT_CONTROLLER, REQUEST_TIMED_OUT] {
+            one.answer(quorum_answer(2, 0, code))
+            two.answer(quorum_answer(2, 0, 0))
+            let before = std.sys.Clock.now()
+            assert a.quorum()? == quorum_of(2) && std.sys.Clock.now() - before < 100_000_000
+            assert one.requests()?.len() == 1 && two.requests()?.len() == 1
+        }
+        // The election takes a moment, so it asks both again.
+        one.answer(quorum_answer(2, 0, NOT_LEADER))
+        two.answer(quorum_answer(2, 0, NOT_LEADER))
+        one.answer(quorum_answer(2, 0, NOT_LEADER))
+        two.answer(quorum_answer(2, 0, 0))
+        assert a.quorum()? == quorum_of(2)
+        assert one.requests()?.len() == 2 && two.requests()?.len() == 2
+        // The other one would say the same.
+        one.answer(quorum_answer(2, 31, 0))
+        assert quorum_result(mut a) == .Err(.Broker(31))
+        assert one.requests()?.len() == 1 && two.requests()?.is_empty()
+        // The first one is silent. Each one gets half of a try, and a try gets half of `timeout_ms`.
+        two.answer(quorum_answer(2, 0, 0))
+        let before = std.sys.Clock.now()
+        assert a.quorum()? == quorum_of(2) && std.sys.Clock.now() - before == 250_000_000
+        assert one.requests()?.len() == 1 && two.requests()?.len() == 1
+    }
+}
+
+test "a controller that works says more than a broken one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // The second one does not know this request. The first one is the leader after the election.
+        for api in mut a.cluster.peers[1].conn.apis { if api.api_key == DESCRIBE_QUORUM { api.min_version = 9 } }
+        one.answer(quorum_answer(2, 0, NOT_LEADER))
+        one.answer(quorum_answer(2, 0, 0))
+        assert a.quorum()? == quorum_of(2)
+        assert one.requests()?.len() == 2 && two.requests()?.is_empty()
+        // Nobody knows it, so a new try does not help.
+        for api in mut a.cluster.peers[0].conn.apis { if api.api_key == DESCRIBE_QUORUM { api.min_version = 9 } }
+        let before = std.sys.Clock.now()
+        assert quorum_result(mut a) is .Err(_) && std.sys.Clock.now() - before < 100_000_000
+    }
+}
+
+test "no controller answers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        // All are down for a moment, so there are new tries until the end.
+        let start = std.sys.Clock.now()
+        assert quorum_result(mut a) is .Err(.HostNotFound | .Io(_) | .TimedOut)
+        assert std.sys.Clock.now() - start == 900_000_000
+        // One does not know this request, and the other one is down. The first error says more.
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        for api in mut a.cluster.peers[0].conn.apis { if api.api_key == DESCRIBE_QUORUM { api.min_version = 9 } }
+        start = std.sys.Clock.now()
+        assert quorum_result(mut a) == .Err(.UnsupportedVersion) && std.sys.Clock.now() == start
     }
 }
 

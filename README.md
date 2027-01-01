@@ -627,7 +627,10 @@ must work, or the cluster cannot change anything. With an open `kafka.Admin`:
 ```blood
 let quorum = admin.quorum()?
 std.sys.Stdio.eprintln("controller ${quorum.leader} is the leader")
-let now = std.sys.Clock.wall().ns / 1_000_000
+let now: i64 = 0
+for v in quorum.voters {
+    if v.node_id == quorum.leader { now = v.last_caught_up_ms ?? 0 }
+}
 for v in quorum.voters {
     if v.last_caught_up_ms is .Some(ms) && now - ms < 10_000 { continue }
     std.sys.Stdio.eprintln("controller ${v.node_id} is down or slow")
@@ -636,7 +639,9 @@ for v in quorum.voters {
 
 - `voters` are the controllers, and `observers` are the servers that only read the metadata, for example the brokers.
 - `last_fetch_ms` says when a server last asked for new metadata, and `last_caught_up_ms` when it last had all of it. If
-  these times are old, the server is down or slow. They come from the clock of the leader.
+  these times are old, the server is down or slow. They come from the clock of the leader, and for the leader itself,
+  they are always now.
+- The `hosts` of the config can also be the controllers, for example if all brokers are down.
 - `Broker(31)` means that you may not see this. If there is no leader, the call waits for one until the end of
   `connection.timeout_ms`.
 
@@ -653,7 +658,7 @@ if admin.unregister_broker(3)? is .Some(e) { std.sys.Stdio.eprintln("${e.message
 - A broker that still runs gets no more work, and comes back after a restart.
 - The result is an error if Kafka refuses this, for example with 102 if it does not know the broker, or with 31 if you
   may not do it.
-- If the call fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have
+- If the call fails with an error like `TimedOut` or `Closed`, or its result has the code 7, 41 or -1, Kafka can have
   removed the broker. You can call it again if the broker did not start since then.
 
 ### Log levels
