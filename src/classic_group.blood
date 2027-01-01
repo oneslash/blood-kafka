@@ -375,6 +375,7 @@ priv fn Consumer.send_join(mut c: Consumer, until: u64)
     let w = std.bytes.Bytes.new()
     write_join_group(mut w, c.group.clone() ?? "", c.member.id, c.topic_names(), c.member.instance_id, c.session_ms)
     c.send_and_wait(JOIN_GROUP, 9, w, JOIN, until)?
+    c.member.is_joining = c.member.id.is_empty() && c.member.instance_id is .Some(_)
 }
 
 /// Sends a request that Kafka answers only after the other members did something. But a member that waits for its ID
@@ -397,6 +398,7 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until:
     fails { Error }
 {
     let joined = decode_join_group(frame)?
+    c.member.is_joining = false
     if joined.error_code == MEMBER_ID_REQUIRED && c.member.id.is_empty() {
         if joined.id.is_empty() { fail .Malformed }
         // The next step joins with this ID.
@@ -439,7 +441,8 @@ priv fn Consumer.has_old_assignment(mut c: Consumer, members: [Subscription], un
     fails { Error }
 {
     let i = c.member_peer(until)?
-    let groups = c.cluster.peers[i].conn.describe_groups([c.group.clone() ?? ""])?
+    let groups = c.cluster.peers[i].conn.describe_classic_groups([c.group.clone() ?? ""])?
+    for g in groups { if g.error is .Some(e) && is_group_moving(.Broker(e.code)) { fail .Broker(e.code) } }
     for s in c.sizes {
         let count: u64 = 0
         for g in groups {
@@ -462,7 +465,12 @@ fn Consumer.use_sync(mut c: Consumer, frame: [u8], joining: Joining) fails { Err
     c.member.find_ids_at = 0
     c.member.epoch = joining.generation
     // Kafka counts from its answer, and that can be long ago.
-    c.member.heartbeat_at = joining.sent_at + HEARTBEAT_MS * 1_000_000
+    c.member.heartbeat_at = joining.sent_at + c.classic_heartbeat_ns()
+}
+
+/// The time between two heartbeats in the old way. Kafka must get some of them before the session ends.
+fn Consumer.classic_heartbeat_ns(c: Consumer) -> u64 {
+    std.num.min(HEARTBEAT_MS * 1_000_000, c.session_ms.to_u64() * 1_000_000 / 3)
 }
 
 /// How many partitions these topics have now.

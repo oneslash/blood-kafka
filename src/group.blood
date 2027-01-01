@@ -58,6 +58,9 @@ struct Member {
     /// Uses the old way. Then `epoch` is the generation of the group, and the ID is from Kafka. It is empty before
     /// that.
     is_classic: bool = false,
+    /// Only for the old way, with an instance ID: no answer to the first join yet. So Kafka can have this member, but
+    /// we do not know its ID.
+    is_joining: bool = false,
     /// Only for the old way: the partitions in `assigned`, with the names of the topics.
     named: Vec<MemberTopic> = [],
     /// Only for the old way: when to look again for partitions in `named` that no broker knows.
@@ -111,8 +114,8 @@ fn Member.lost_place(mut m: Member, e: Error) -> bool {
         .Broker(GROUP_ID_NOT_FOUND) if m.epoch != JOIN => JOIN,
         // Kafka still has the member, and Kafka 4.0 does not let it join before it leaves.
         .Broker(FENCED_MEMBER_EPOCH) => LEAVE,
-        // It wanted to leave, so this is not a problem.
-        .Broker(FENCED_INSTANCE_ID) if m.epoch < JOIN => JOIN,
+        // The join did not work, so this member never had the instance ID.
+        .Broker(FENCED_INSTANCE_ID) if m.epoch == COME_BACK => JOIN,
         .Broker(FENCED_INSTANCE_ID) => {
             m.is_fenced = true
             JOIN
@@ -154,7 +157,9 @@ fn Member.leave_generation(mut m: Member) {
 /// Kafka can know this member, so it must leave the group at the end. In the old way, a member that comes back tells
 /// Kafka nothing.
 fn Member.must_leave(m: Member, for_good: bool) -> bool {
-    if m.is_classic { !m.id.is_empty() && (for_good || m.instance_id is .None) } else { m.epoch != JOIN }
+    if !m.is_classic { return m.epoch != JOIN }
+    // Without the member ID, Kafka removes the member that has the instance ID now.
+    (!m.id.is_empty() || m.is_joining) && (for_good || m.instance_id is .None)
 }
 
 /// In the old way, Kafka gives a new member its ID at once, and the member joins again with it. But with an instance

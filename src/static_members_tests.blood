@@ -43,9 +43,9 @@ priv fn static_sync(generation: i32, all: [(str, Vec<MemberTopic>)]) -> (i16, Ve
     (SYNC_GROUP, w.into_vec())
 }
 
-priv fn static_leave() -> (i16, Vec<u8>) {
+priv fn static_leave(id: str = "member-a") -> (i16, Vec<u8>) {
     let w = std.bytes.Bytes.new()
-    write_leave_group(mut w, "g", "member-a", instance())
+    write_leave_group(mut w, "g", id, instance())
     (LEAVE_GROUP, w.into_vec())
 }
 
@@ -69,9 +69,10 @@ priv fn leader_is_back(keeps_partitions: bool, generation: i32, other: str = "t"
 }
 
 /// DescribeGroups v5: the partitions of topic `topic` that each member has.
-priv fn described_members(topic: str, members: [(str, Vec<i32>)]) -> Vec<u8> {
+priv fn described_members(topic: str, members: [(str, Vec<i32>)], code: i16 = 0) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
-    w.push_bytes(b"\x00\x00\x00\x00\x00\x02\x00\x00") // tags, throttle, one group, no error
+    w.push_bytes(b"\x00\x00\x00\x00\x00\x02") // tags, throttle, one group
+    write_i16(mut w, code)
     for s in ["g", "Stable", "consumer", "range"] { write_bytes(mut w, s) }
     write_len(mut w, members.len())
     for (id, partitions) in members {
@@ -267,6 +268,96 @@ test "a consumer without a place has nothing to leave" {
     }
 }
 
+test "close_and_leave during the first join" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // Kafka did not answer yet, or it refused the join. Without the member ID, the instance ID says who leaves.
+        for (is_refused, for_good) in [(false, true), (false, false), (true, true)] {
+            let c = static_classic(JOIN, "", [])
+            c.limits.max_wait_ms = 0
+            let one = fake_broker(mut c.cluster, 1) catch { e => { c.close(); fail e } }
+            defer one.close()
+            let first = poll_error(mut c)
+            if is_refused { one.answer(join_refused(GROUP_AUTHORIZATION_FAILED)) }
+            let second = poll_error(mut c)
+            let two = fake_broker(mut c.cluster, 1) catch { e => { c.close(); fail e } }
+            defer two.close()
+            two.answer(classic_code(0, LEAVE_GROUP))
+            if for_good { c.close_and_leave() } else { c.close() }
+            assert first is .None && (second is .Some(_)) == is_refused && one.requests()?[0] == static_join("")
+            let left = one.requests()?
+            left.append_move(two.requests()?)
+            assert if for_good && !is_refused { left == [static_leave("")] } else { left.is_empty() }
+        }
+    }
+}
+
+test "close_and_leave after the connection of the first join broke" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for for_good in [true, false] {
+            let c = static_classic(JOIN, "", [])
+            c.limits.max_wait_ms = 0
+            let one = fake_broker(mut c.cluster, 1) catch { e => { c.close(); fail e } }
+            let first = poll_error(mut c)
+            one.close()
+            let second = poll_error(mut c)
+            let is_open = c.joining is .Some(_)
+            let two = fake_broker(mut c.cluster, 1) catch { e => { c.close(); fail e } }
+            defer two.close()
+            two.answer(coordinator_is(1))
+            two.answer(classic_code(0, LEAVE_GROUP))
+            if for_good { c.close_and_leave() } else { c.close() }
+            assert first is .None && second is .None && !is_open
+            let sent = two.requests()?
+            assert if for_good { sent.len() == 2 && sent[1] == static_leave("") } else { sent.is_empty() }
+        }
+    }
+}
+
+test "only a first join with an instance ID leaves without a member ID" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (id, has_instance) in [("", true), ("", false), ("member-a", true)] {
+            let c = static_classic(JOIN, id, [])
+            defer c.close()
+            if !has_instance { c.member.instance_id = .None }
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let _ = c.join(deadline_after(1_000)) ?? true
+            assert c.member.is_joining == (id.is_empty() && has_instance)
+            c.member.id = ""
+            assert c.member.must_leave(true) == (id.is_empty() && has_instance) && !c.member.must_leave(false)
+        }
+    }
+}
+
+test "the heartbeats of the old way fit the session" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (session_ms, want_ms) in [(45_000i32, 3_000u64), (9_000, 3_000), (6_000, 2_000), (1_500, 500)] {
+            let c = static_classic(JOIN, "", [])
+            defer c.close()
+            c.session_ms = session_ms
+            c.limits.max_wait_ms = 0
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let start = std.sys.Clock.now()
+            one.answer(follows(4))
+            one.answer(sync_answer(0, []))
+            assert poll_summary(mut c) == .Ok([])
+            assert c.member.epoch == 4 && c.member.heartbeat_at == start + want_ms * 1_000_000
+
+            std.sys.Clock.sleep(std.time.millis(want_ms.to_i64()))
+            one.answer(classic_code(0))
+            assert poll_summary(mut c) == .Ok([])
+            assert keys_of(one)? == [JOIN_GROUP, SYNC_GROUP, CLASSIC_HEARTBEAT]
+            assert c.member.heartbeat_at == start + 2 * want_ms * 1_000_000
+        }
+        // It is never 0, or `poll` would only send heartbeats.
+        let c = static_classic(2, "member-a", [])
+        defer c.close()
+        c.session_ms = 1
+        assert c.classic_heartbeat_ns() > 0
+    }
+}
+
 test "the heartbeats and commits have the instance ID" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = static_member(2, [0])
@@ -359,6 +450,20 @@ test "after an old epoch, a member with an instance ID leaves before it joins" {
     }
 }
 
+test "another consumer takes the instance ID before this one leaves" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = static_member(2, [0])
+        defer c.close()
+        c.member.heartbeat_at = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(refused(FENCED_MEMBER_EPOCH))
+        one.answer(refused(FENCED_INSTANCE_ID))
+        for _ in 0..2 { assert poll_summary(mut c) == .Err(.Broker(FENCED_INSTANCE_ID)) }
+        assert c.member.is_fenced && one.requests()?.len() == 2
+    }
+}
+
 test "the instance ID is not free yet" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         // `open` tries again. The coordinator is right, so it does not ask for it again.
@@ -418,6 +523,8 @@ test "another consumer takes the instance ID" {
             for first in ["poll", "commit", "keep_alive"] {
                 let c = if is_classic { static_classic(2, "member-a", [0]) } else { static_member(2, [0]) }
                 c.member.heartbeat_at = 0
+                // It does not look for new leaders any more.
+                c.valid_until = 0
                 let one = fake_broker(mut c.cluster, 1) catch { e => { c.close(); fail e } }
                 defer one.close()
                 one.answer(if is_classic { classic_code(FENCED_INSTANCE_ID) } else { refused(FENCED_INSTANCE_ID) })
@@ -489,7 +596,6 @@ test "the leader comes back, and all members keep their partitions" {
             defer c.close()
             let one = fake_broker(mut c.cluster, 1)?
             defer one.close()
-            c.cluster.peers[0].conn.apis.retain { api => api.api_key != CONSUMER_GROUP_DESCRIBE }
             one.answer(leader_is_back(true, 4))
             one.answer(metadata_with(TOPIC_ID, [1, 1, 1]))
             one.answer(described_members(topic, [("member-a", a.clone()), ("member-b", b.clone())]))
@@ -517,6 +623,28 @@ test "the leader comes back, and all members keep their partitions" {
     }
 }
 
+test "the leader comes back, and Kafka does not tell which partitions the members have" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (code, is_moving) in [
+            (NOT_COORDINATOR, true), (COORDINATOR_LOAD_IN_PROGRESS, true), (GROUP_AUTHORIZATION_FAILED, false),
+        ] {
+            let c = static_classic(JOIN, "", [])
+            defer c.close()
+            c.limits.max_wait_ms = 0
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(leader_is_back(true, 4))
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(described_members("t", [], code))
+            assert poll_summary(mut c) == .Ok([])
+            // If the group moves, the next `poll` finds its new broker first.
+            let want = [JOIN_GROUP, METADATA, DESCRIBE_GROUPS].to_vec()
+            if !is_moving { want.push(JOIN_GROUP) }
+            assert keys_of(one)? == want && (c.coordinator is .None) == is_moving && (c.joining is .None) == is_moving
+        }
+    }
+}
+
 test "a partition of a member that does not read the topic any more" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         for (mine, other, is_right) in [([0i32].to_vec(), [1i32].to_vec(), false), ([0i32, 1].to_vec(), Vec.new<i32>(), true)] {
@@ -525,13 +653,42 @@ test "a partition of a member that does not read the topic any more" {
             c.limits.max_wait_ms = 0
             let one = fake_broker(mut c.cluster, 1)?
             defer one.close()
-            c.cluster.peers[0].conn.apis.retain { api => api.api_key != CONSUMER_GROUP_DESCRIBE }
             one.answer(leader_is_back(true, 4, "u"))
             // Topic "u" has no partitions.
             one.answer(metadata_of([("t", [0, 1]), ("u", [])])[4..])
             one.answer(described_members("t", [("member-a", mine.clone()), ("member-b", other.clone())]))
             assert poll_summary(mut c) == .Ok([])
             assert keys_of(one)? == [JOIN_GROUP, METADATA, DESCRIBE_GROUPS, if is_right { SYNC_GROUP } else { JOIN_GROUP }]
+        }
+    }
+}
+
+test "commit_with_offsets has the instance ID, and another consumer takes it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (is_classic, is_taken) in [(true, false), (true, true), (false, true)] {
+            let p = sink()
+            defer p.close()
+            let to = fake_broker(mut p.cluster, 1)?
+            defer to.close()
+            let c = if is_classic { static_classic(2, "member-a", [0]) } else { static_member(2, [0]) }
+            defer c.close()
+            let from = fake_broker(mut c.cluster, 1)?
+            defer from.close()
+            c.isolation = .ReadCommitted
+            c.save_all_at = std.u64.MAX
+            c.positions[0].offset = 15
+            let sender = c.member.clone()
+            from.answer(metadata_with(TOPIC_ID, [1, 1]))
+            to.answer(ended_with(0))
+            from.answer(added([(0, if is_taken { FENCED_INSTANCE_ID } else { 0 })]))
+            if !is_taken { to.answer(ended_with(0)) }
+            assert commit_both(mut p, mut c) == (if is_taken { .Some(.Broker(FENCED_INSTANCE_ID)) } else { .None })
+            assert sender.instance_id == instance() && from.requests()?[1] == saves(0, .Some(sender), [(0, 15)])
+            assert c.member.is_fenced == is_taken && positions_of(c).is_empty() == is_taken
+            if is_taken {
+                assert poll_summary(mut c) == .Err(.Broker(FENCED_INSTANCE_ID)) && from.requests()?.is_empty()
+            }
+            c.member.epoch = JOIN
         }
     }
 }

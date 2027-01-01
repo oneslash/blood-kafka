@@ -140,6 +140,10 @@ priv fn test_static_members(mut admin: kafka.Admin, name: str, new_groups: bool)
     }
     c.close_and_leave()
     assert admin.describe_groups([name.clone()])?[0].members.is_empty()
+
+    // In the old way, Kafka did not answer the join yet.
+    open_soon(name, "one").close_and_leave()
+    assert admin.describe_groups([name.clone()])?[0].members.is_empty()
 }
 
 /// Waits until both brokers know the partitions. A client can ask any of them.

@@ -397,6 +397,8 @@ pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
         // A cancelled task does not wait, so it must not call `poll` again and again.
         if std.tasks.scope_cancelled() { fail PollError { error: .Closed, partition: .None } }
         let group_error = c.update_group(share(until, 3))
+        // There is nothing to read, and no other problem must hide this one.
+        if c.member.is_fenced && group_error is .Some(error) { fail PollError { error, partition: .None } }
         // Stop for the next request to the group.
         let step = if c.share { std.num.min(wait_until, c.group_at()) } else { wait_until }
         // A slow broker must not stop the requests to the group for long.
@@ -1504,7 +1506,7 @@ priv fn Consumer.heartbeat(mut c: Consumer, until: u64)
             // Until the next `poll`, this consumer still has its partitions, and it can save their offsets.
             c.member.must_join = true
         } }
-        c.member.heartbeat_at = sent_at + HEARTBEAT_MS * 1_000_000
+        c.member.heartbeat_at = sent_at + c.classic_heartbeat_ns()
         return
     }
     let comes_back = c.member.epoch == COME_BACK
