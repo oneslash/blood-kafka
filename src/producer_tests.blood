@@ -673,6 +673,23 @@ test "the code of Kafka is the result if then no broker answers" {
     }
 }
 
+test "the code of the metadata is not the result if only the producer ID is missing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        p.first_sequence = .None
+        p.topics = []
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with_error(LEADER_NOT_AVAILABLE))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        let result = send(mut p, values(["a"]))
+        assert result is .Err(e) && !(e is .Broker(_))
+        let asked = one.requests()?
+        assert asked.len() == 3 && asked[2].0 == INIT_PRODUCER_ID
+    }
+}
+
 test "another broker gives the producer ID" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         for silent in [true, false] {

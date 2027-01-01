@@ -455,6 +455,37 @@ test "poll tries again soon after a problem with the group, but not at once" {
     }
 }
 
+test "open returns the code of the last step only" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The group has a moment without a coordinator before the consumer joins, or after it.
+        for is_after in [false, true] {
+            let c = sharing(.Latest, [])
+            defer c.close()
+            c.member = member(JOIN, [], [])
+            c.first_partitions = []
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let code = COORDINATOR_LOAD_IN_PROGRESS
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            if !is_after {
+                one.answer(refused(code))
+                one.answer(coordinator_is(1))
+            }
+            one.answer(assigned(2, [0]))
+            if is_after {
+                one.answer(metadata_with(TOPIC_ID, [1, 1]))
+                one.answer(offsets_answer(OFFSET_FETCH, [(0, code, -1)]))
+            }
+            let error: Option<Error> = try {
+                c.prepare()?
+                .None
+            } catch { e => .Some(e) }
+            assert error is .Some(e) && (e == .Broker(code)) == is_after
+            assert one.requests()?.len() == 5
+        }
+    }
+}
+
 test "open keeps the newer metadata" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = sharing(.Latest, [])

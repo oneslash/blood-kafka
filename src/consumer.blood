@@ -364,12 +364,12 @@ priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> V
     c.poll_once(mut records, wait_until, until - c.timeout_ns() / 2)
     if c.retry {
         let old = c.problem.take()
-        try {
-            c.refresh(until)?
-            c.poll_once(mut records, wait_until, until)
-        } catch { e => c.report(e, .None) }
-        // The second try did not ask a leader that does not read requests now, so it says nothing about this problem.
-        if old is .Some(e) && c.is_lasting(e) {
+        let done: Result<(), Error> = try { .Ok(c.refresh(until)?) } catch { e => .Err(e) }
+        // The second try does not ask a leader that does not read requests now, so it says nothing about this problem.
+        // Look before it: its answer can have a new time, or the old time can end.
+        let is_open = if old is .Some(e) { c.is_lasting(e) } else { false }
+        if done is .Err(e) { c.report(e, .None) } else { c.poll_once(mut records, wait_until, until) }
+        if is_open && old is .Some(e) {
             let is_worse = if c.problem is .Some(new) { importance(e.error) > importance(new.error) } else { true }
             if is_worse { c.problem = .Some(move e) }
         }
@@ -385,6 +385,8 @@ priv fn Consumer.is_lasting(mut c: Consumer, e: PollError) -> bool needs { std.s
     let quiet = match e.partition {
         .Some(p) => match position_of(c.positions, p.topic, p.partition) {
             .Some(i) => {
+                // The topic was deleted and created again.
+                if c.positions[i].offset != p.offset { return false }
                 let id = c.positions[i].leader
                 c.cluster.leader_quiet_until(id)
             }
@@ -641,10 +643,13 @@ fn Consumer.prepare(mut c: Consumer)
     while true {
         // A coordinator that does not answer leaves time to find the new one.
         let try_until = end_of_try(until)
+        let heartbeat_at = c.member.heartbeat_at
         let done: Result<(), Error> = try {
             .Ok(if c.share { c.follow_group(try_until)? } else { c.load_saved_offsets(mut positions, try_until)? })
         } catch { e => .Err(e) }
         let .Err(e) = done else { break }
+        // The group works now, so its older code is not the reason.
+        if c.member.heartbeat_at != heartbeat_at { last = .None }
         c.prepare_read_again(mut last, e, until)?
     }
     // `follow_group` has newer metadata.
@@ -1149,7 +1154,7 @@ priv fn Consumer.prepare_next_try(mut c: Consumer, e: Error, until: u64)
     std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
 }
 
-/// Same as `prepare_next_try`, for requests that change nothing. If Kafka gave a code and then the time ends without an
+/// Same as `prepare_next_try`, for requests that do not save offsets. If Kafka gave a code and then the time ends without an
 /// answer, the code is the result. After a commit, this would be wrong: Kafka can have saved the offsets.
 priv fn Consumer.prepare_read_again(mut c: Consumer, mut last: Option<Error>, e: Error, until: u64)
     needs { std.sys.Clock }
