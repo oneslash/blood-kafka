@@ -136,7 +136,8 @@ priv struct Position {
     /// read this partition.
     lost: Option<EpochEnd> = .None,
     /// The last answer was `OFFSET_OUT_OF_RANGE`, but this can be an old leader: see `can_be_old_leader`. If new metadata
-    /// after this time still has the same leader, the answer is true. 0 if there is no such answer.
+    /// after this time still has the same leader and epoch, the answer is true. 0 if there is no such answer. It counts
+    /// only while `can_be_old_leader` is true, so not after a `seek`.
     old_leader_until: u64 = 0,
     /// The offset that Kafka has for the group. `NO_OFFSET` if there is none, or if `commit` must
     /// save it again.
@@ -397,7 +398,13 @@ priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> V
         // The second try does not ask a leader that does not read requests now, so it says nothing about this problem.
         // Look before it: its answer can have a new time, or the old time can end.
         let is_open = if old is .Some(e) { c.is_lasting(e) } else { false }
-        if done is .Err(e) { c.report(e, .None) } else { c.poll_once(mut records, wait_until, until) }
+        if done is .Err(e) {
+            c.report(e, .None)
+        } else {
+            c.poll_once(mut records, wait_until, until)
+            // The leader can stop reading only now, so `refresh` did not see this.
+            if c.has_old_leader() { c.valid_until = std.num.min(c.valid_until, deadline_after(TRY_AGAIN_MS)) }
+        }
         if is_open && old is .Some(e) {
             let is_worse = if c.problem is .Some(new) { importance(e.error) > importance(new.error) } else { true }
             if is_worse { c.problem = .Some(move e) }
@@ -928,6 +935,8 @@ priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) needs { std.sys.Cloc
         } catch { e => {
             c.positions[i].leader = -1
             c.positions[i].no_leader = e
+            c.positions[i].refused = false
+            c.positions[i].old_leader_until = 0
         } }
     }
 }

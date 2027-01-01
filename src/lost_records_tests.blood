@@ -684,6 +684,66 @@ test "a leader that does not read can also be an old one" {
     }
 }
 
+test "a partition without a leader keeps the saved offset" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = one_partition(.None)
+        defer c.close()
+        c.positions[0].leader_epoch = 5
+        c.positions[0].epoch = 6
+        c.positions[0].back_epoch = 6
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        one.answer(throttled(fetched([(0, OFFSET_OUT_OF_RANGE, [])]), 60_000))
+        two.answer(metadata_epochs([(1, 5)]))
+        assert poll_summary(mut c) == .Ok([])
+        // The metadata does not have the partition, and then it has no leader.
+        for (partitions, requests) in [(Vec.new<(i32, i32)>(), 2u64), ([(-1i32, 5i32)].to_vec(), 1)] {
+            std.sim.Env.advance(std.time.millis(2_000))
+            c.valid_until = 0
+            for _ in 0..requests { two.answer(metadata_epochs(partitions)) }
+            let _ = poll_error(mut c)
+            let p = c.positions[0]
+            assert p.leader == -1 && !p.refused && p.old_leader_until == 0 && places(c) == [10, 6, 10, 6]
+            let _ = two.requests()?
+        }
+        c.valid_until = 0
+        two.answer(metadata_epochs([(2, 6)]))
+        two.answer(fetched([(0, 0, in_epoch(6, records_from(10, 1)?))]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+    }
+}
+
+test "poll gets new metadata soon if the old leader stops reading in the second try" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = one_partition(.None)
+        defer c.close()
+        c.positions[0].leader_epoch = 5
+        c.positions[0].epoch = 6
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+        one.answer(metadata_epochs([(1, 5)]))
+        one.answer(throttled(fetched([(0, OFFSET_OUT_OF_RANGE, [])]), 60_000))
+        assert poll_summary(mut c) == .Err(.Broker(UNKNOWN_LEADER_EPOCH))
+        std.sim.Env.advance(std.time.millis(TRY_AGAIN_MS.to_i64()))
+        two.answer(metadata_epochs([(2, 6)]))
+        two.answer(fetched([(0, 0, in_epoch(6, records_from(10, 1)?))]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+
+        // Without an old leader, the metadata stays.
+        c.valid_until = 0
+        two.answer(fetched([(0, 0, [])]))
+        two.answer(metadata_epochs([(2, 6)]))
+        two.answer(throttled(fetched([(0, 0, [])]), 60_000))
+        assert poll_summary(mut c) == .Ok([])
+        assert c.valid_until > std.sys.Clock.now() + 60_000_000_000
+    }
+}
+
 test "the error for an offset out of range has this offset" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = one_partition(.None)
