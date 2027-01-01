@@ -50,6 +50,12 @@ fn BatchBuilder.push_encoded(
     b.count += 1
 }
 
+/// This record can go in the batch too, which then has at most about `max_bytes` before compression. The first one
+/// always can.
+fn BatchBuilder.has_space_for(b: BatchBuilder, r: ProducerRecord, max_bytes: u64) -> bool {
+    b.count == 0 || b.records.len() + size_of(r) <= max_bytes
+}
+
 /// The encoded batch. Fails with `InvalidInput` if there are no records.
 pub fn BatchBuilder.finish(move b: BatchBuilder, compression: Compression) -> Vec<u8> fails { Error } {
     if b.count == 0 { fail .InvalidInput }

@@ -14,6 +14,8 @@ priv fn test_producer(mut c: kafka.Connection)
     passed("our keys and the Java keys select the same partitions")
     batch_too_large()?
     passed("Kafka refuses one batch, and stores the others")
+    many_batches()?
+    passed("one call sends 5 MB for one partition, in order, also in a transaction")
     leader_moves(mut c)?
     passed("a leader moves while the producer sends, and Kafka has each record one time")
 }
@@ -97,6 +99,54 @@ priv fn batch_too_large()
     // The next batch of each partition is good.
     let results = send_numbers(mut p, "sizes", 1, 2)?
     assert results[0].offset == .Ok(0) && results[1].offset == .Ok(1)
+}
+
+/// Each call sends 5000 records of more than 1000 bytes to partition 0, and a few to partition 1. Kafka refuses a batch
+/// of more than about 1 MB.
+priv fn many_batches()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let zeros = std.text.repeat("0", 1000)
+    // The last one has small batches of 100 kB.
+    for (round, transactional_id, max_batch_bytes) in [
+        (0u64, Option<str>.None, 1_000_000u32), (1, .Some("many-batches"), 1_000_000), (2, .None, 100_000),
+    ] {
+        let p = kafka.Producer.open(kafka.ProducerConfig {
+            hosts: ["localhost:19092"], transactional_id: transactional_id.clone(), max_batch_bytes,
+        })?
+        defer p.close()
+        let records: Vec<kafka.ProducerRecord> = []
+        for n in 0u64..5000 {
+            let r = kafka.ProducerRecord.new("many-batches", .None, .Some("${round * 5000 + n} ${zeros}"), [])
+            r.partition = .Some(if n % 1000 == 999 { 1 } else { 0 })
+            records.push(r)
+        }
+        let batches = 0u64
+        for r in p.send(records)? {
+            let _ = r.offset?
+            if r.partition == 0 { batches += 1 }
+        }
+        assert if max_batch_bytes == 100_000 { batches > 50 } else { batches == 6 }
+        if transactional_id is .Some(_) { p.commit()? }
+    }
+
+    let c = open_reader("many-batches")?
+    defer c.close()
+    let seen: Vec<Vec<u64>> = [[], []]
+    let end = std.sys.Clock.now() + 20 * SECOND
+    while seen[0].len() + seen[1].len() < 15_000 {
+        assert std.sys.Clock.now() < end
+        for p in c.poll()? {
+            for i in 0..p.records.len() {
+                let value = text(p.records.record(i).value)
+                seen[p.partition.to_u64()].push(std.text.parse_u64(std.text.split_whitespace(value)[0]) ?? 0)
+            }
+        }
+    }
+    // Each record one time, in the order of the calls.
+    assert seen[1].len() == 15
+    for all in seen { for i in 1..all.len() { assert all[i - 1] < all[i] } }
 }
 
 /// Kafka moves a partition between the brokers while the producer sends. The old leader can store the

@@ -78,8 +78,8 @@ pub fn main()
 }
 ```
 
-- The topic must exist. `send` returns one result for each partition, and `r.records` has the
-  positions of its records in your list.
+- The topic must exist. `send` returns one result for each batch, and `r.records` has the positions of its
+  records in your list. Most calls need one batch for each partition.
 - To choose the partition or the time of a record, set its `partition` or `timestamp`:
 
   ```blood
@@ -87,8 +87,11 @@ pub fn main()
   record.partition = .Some(3)
   record.timestamp = .Some(1_797_752_972_000) // milliseconds since 1970
   ```
-- `send` waits for Kafka, so give many records to each call. All records of one partition go in one
-  batch, and Kafka refuses a batch of more than about 1 MB.
+- `send` waits for Kafka, so give many records to each call. If one partition gets more than 1 MB, its records go
+  in more than one batch, one after the other and in order. If one of these batches fails, `send` does not send the
+  next ones of this partition, and their records are in the same result.
+- Kafka refuses a batch of more than about 1 MB with `Broker(10)`. If a topic has a smaller limit
+  (`max.message.bytes`), set `max_batch_bytes` in `ProducerConfig`. For larger records, the topic needs a larger limit.
 - `send` ends after at most `connection.timeout_ms`, by default 30 seconds. Only a DNS lookup can take
   longer.
 - After a temporary problem, for example if a broker stops, `send` tries again until this time ends.
