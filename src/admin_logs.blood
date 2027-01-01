@@ -13,7 +13,7 @@ pub enum LogLevel {
     Warn,
     Error,
     Fatal,
-    /// Another one, for example `OFF`. Only the configuration file of the log can have it: Kafka refuses it in a change.
+    /// Another one, for example `OFF` from the configuration file of the log. Kafka refuses it in a change.
     Other(str),
 }
 
@@ -25,7 +25,8 @@ pub struct Logger {
     pub level: LogLevel,
 }
 
-/// For `Admin.change_log_levels`. The loggers that are not here stay as they are.
+/// For `Admin.change_log_levels`. The other loggers that have their own level keep it. But those without one change too if
+/// the logger above them changes: `kafka` is above `kafka.server.KafkaApis`, and `root` is above all.
 ///
 /// Kafka makes all changes, or none of them if one is wrong. A logger can be here only one time.
 pub struct LogChange {

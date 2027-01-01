@@ -514,6 +514,8 @@ for l in admin.log_levels(1)? {
 - `change_log_levels` works at once, but only for this broker, and only until it restarts. For all brokers, call it for
   each broker of `cluster_info`.
 - `Debug` and `Trace` can write very much and fill the disk. **Set the old level again** when you are ready.
+- A logger without its own level has the one of the next logger above it, so a change of `kafka` also changes many
+  others. `log_levels` does not say which loggers have their own level.
 - A logger in `reset` loses its own level and has the one of the next logger above it. This is not always the level from
   the configuration file.
 - Kafka refuses a logger that the broker does not have, with the code 40. It makes some loggers only when it needs them.

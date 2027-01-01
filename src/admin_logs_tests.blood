@@ -90,7 +90,8 @@ test "wrong answers for log levels" {
         assert level_change_result(mut a, LogChange { broker: 1 }) == .Err(.Malformed) && one.requests()?.len() == 2
         assert levels_result(mut a, -1) == .Err(.InvalidInput)
         assert level_change_result(mut a, LogChange { broker: -1 }) == .Err(.InvalidInput)
-        // Kafka can have made the change, so it is not sent again.
+        // Kafka can have made the change, so it is not sent again, also if there is time.
+        a.cluster.peers[0].conn.timeout_ms = 200
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         assert level_change_result(mut a, LogChange { broker: 1 }) == .Err(.TimedOut) && one.requests()?.len() == 2
     }

@@ -94,7 +94,9 @@ priv fn test_log_levels(mut a: kafka.Admin)
     assert old != .Trace && level_in(before, "root") is .Some(_)
 
     let change = kafka.LogChange { broker: 2, set: [(name.clone(), .Trace)] }
-    assert a.change_log_levels(change, .OnlyCheck)? is .None && a.log_levels(2)? == before
+    assert a.change_log_levels(change, .OnlyCheck)? is .None
+    // Not the whole list, because Kafka can make new loggers at any time.
+    assert level_in(a.log_levels(2)?, name) == .Some(old)
     assert a.change_log_levels(change)? is .None
     assert level_in(a.log_levels(2)?, name) == .Some(.Trace)
     // Only this broker.
@@ -115,11 +117,16 @@ priv fn test_log_levels(mut a: kafka.Admin)
     }
     assert level_in(a.log_levels(2)?, name) == .Some(.Trace)
 
-    // Without its own level, it has the one of a logger above it.
+    // It had no level of its own, so this is the same as before.
     assert a.change_log_levels(kafka.LogChange { broker: 2, reset: [name.clone()] })? is .None
-    assert level_in(a.log_levels(2)?, name) is .Some(level) && level != .Trace
-    assert a.change_log_levels(kafka.LogChange { broker: 2, set: [(name.clone(), old)] })? is .None
     assert level_in(a.log_levels(2)?, name) == level_in(before, name)
+    // This one has a level in the configuration file, and loses it. Then it has the one of `kafka`.
+    let requests = "kafka.request.logger"
+    assert level_in(before, requests) == .Some(.Warn) && level_in(before, "kafka") == .Some(.Info)
+    assert a.change_log_levels(kafka.LogChange { broker: 2, reset: [requests.clone()] })? is .None
+    assert level_in(a.log_levels(2)?, requests) == .Some(.Info)
+    assert a.change_log_levels(kafka.LogChange { broker: 2, set: [(requests.clone(), .Warn)] })? is .None
+    assert level_in(a.log_levels(2)?, requests) == .Some(.Warn)
 }
 
 priv fn level_in(all: [kafka.Logger], name: str) -> Option<kafka.LogLevel> {
