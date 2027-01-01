@@ -372,42 +372,6 @@ test "the last answers about offsets after more than one try" {
     }
 }
 
-test "Kafka can have deleted the group, and a later try does nothing" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        let a = admin()
-        defer a.close()
-        let one = fake_broker(mut a.cluster, 1)?
-        defer one.close()
-        // The next tries do not come to the delete. 30 also ends the tries.
-        for (code, requests) in [(COORDINATOR_NOT_AVAILABLE, 11u64), (30, 3)] {
-            one.answer(coordinators([("a", 1, 0)]))
-            one.answer(deleted([("a", NOT_COORDINATOR)]))
-            for _ in 0..requests - 2 { one.answer(coordinators([("a", 0, code)])) }
-            assert a.delete_groups(["a"]) == [deletion("a", NOT_COORDINATOR)]
-            assert one.requests()?.len() == requests
-        }
-        // The answer of the new coordinator. Only some codes say more than 16.
-        for (code, want) in [
-            (0i16, 0i16), (7, 7), (15, 15), (GROUP_ID_NOT_FOUND, GROUP_ID_NOT_FOUND),
-            (-1, NOT_COORDINATOR), (24, NOT_COORDINATOR), (30, NOT_COORDINATOR), (NON_EMPTY_GROUP, NOT_COORDINATOR),
-        ] {
-            for c in [NOT_COORDINATOR, code] {
-                one.answer(coordinators([("a", 1, 0)]))
-                one.answer(deleted([("a", c)]))
-            }
-            assert a.delete_groups(["a"]) == [deletion("a", want)]
-            assert one.requests()?.len() == 4
-        }
-        // The new coordinator loads its groups, and then it refuses the delete.
-        for c in [NOT_COORDINATOR, COORDINATOR_LOAD_IN_PROGRESS, NON_EMPTY_GROUP] {
-            one.answer(coordinators([("a", 1, 0)]))
-            one.answer(deleted([("a", c)]))
-        }
-        assert a.delete_groups(["a"]) == [deletion("a", NOT_COORDINATOR)]
-        assert one.requests()?.len() == 6
-    }
-}
-
 test "each group has its own result if some of them move" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let a = admin()
@@ -416,15 +380,15 @@ test "each group has its own result if some of them move" {
         defer one.close()
         let two = fake_broker(mut a.cluster, 2)?
         defer two.close()
-        one.answer(coordinators([("a", 1, 0), ("b", 1, 0), ("c", 1, 0), ("d", 2, 0)]))
-        one.answer(deleted([("a", 0), ("b", NOT_COORDINATOR), ("c", NOT_COORDINATOR)]))
+        one.answer(coordinators([("a", 1, 0), ("b", 1, 0), ("c", 0, NOT_COORDINATOR), ("d", 2, 0), ("e", 0, 15)]))
+        one.answer(deleted([("a", 0), ("b", NOT_COORDINATOR)]))
         two.answer(deleted([("d", COORDINATOR_LOAD_IN_PROGRESS)]))
-        // "b" is gone, nobody may ask for "c", and "d" has members.
-        one.answer(coordinators([("b", 2, 0), ("c", 0, 30), ("d", 2, 0)]))
-        two.answer(deleted([("b", GROUP_ID_NOT_FOUND), ("d", NON_EMPTY_GROUP)]))
-        assert a.delete_groups(["a", "b", "c", "d"]) == [
-            deletion("a", 0), deletion("b", GROUP_ID_NOT_FOUND), deletion("c", NOT_COORDINATOR),
-            deletion("d", NON_EMPTY_GROUP),
+        // Only for "c" and "e", there was no request to delete them. Nobody may ask for "c".
+        one.answer(coordinators([("c", 0, 30), ("e", 2, 0)]))
+        two.answer(deleted([("e", NON_EMPTY_GROUP)]))
+        assert a.delete_groups(["a", "b", "c", "d", "e"]) == [
+            deletion("a", 0), deletion("b", NOT_COORDINATOR), deletion("c", 30),
+            deletion("d", COORDINATOR_LOAD_IN_PROGRESS), deletion("e", NON_EMPTY_GROUP),
         ]
         assert one.requests()?.len() == 3 && two.requests()?.len() == 2
     }

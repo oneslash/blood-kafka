@@ -162,7 +162,7 @@ priv fn describe_error(mut a: Admin, names: [str]) -> Option<Error>
 priv fn groups_in(api_key: i16, version: i16, frame: [u8]) -> Result<Vec<GroupDescription>, Error> {
     try {
         .Ok(match api_key {
-            CONSUMER_GROUP_DESCRIBE => decode_consumer_groups(version, frame)?,
+            CONSUMER_GROUP_DESCRIBE => decode_new_groups(CONSUMER_GROUP_DESCRIBE, version, frame)?,
             DESCRIBE_GROUPS => decode_classic_groups(frame)?,
             DELETE_GROUPS => {
                 let _ = decode_delete_groups(frame)?
@@ -205,7 +205,7 @@ test "the answers about groups" {
 
     for version in [0i16, 1] {
         let frame = frame_of(CONSUMER_GROUP_DESCRIBE, version, new_groups(version, [("a", 0), ("b", 30)]))
-        assert decode_consumer_groups(version, frame)? == [new_group("a"), refused_group("b", 30, "why")]
+        assert decode_new_groups(CONSUMER_GROUP_DESCRIBE, version, frame)? == [new_group("a"), refused_group("b", 30, "why")]
     }
 
     let frame = frame_of(DELETE_GROUPS, 2, deleted([("a", 0), ("b", NON_EMPTY_GROUP)]))
@@ -370,16 +370,16 @@ test "a group moves to another broker" {
         let two = fake_broker(mut a.cluster, 2)?
         defer two.close()
 
-        // Only the groups without an answer are in the next try.
-        one.answer(coordinators([("a", 1, 0), ("b", 1, 0), ("c", 0, COORDINATOR_NOT_AVAILABLE)]))
-        one.answer(deleted([("a", NOT_COORDINATOR), ("b", 0)]))
-        one.answer(coordinators([("a", 2, 0), ("c", 2, 0)]))
-        two.answer(deleted([("a", COORDINATOR_LOAD_IN_PROGRESS), ("c", NON_EMPTY_GROUP)]))
+        // Only the groups without a coordinator are in the next try.
+        one.answer(coordinators([("a", 0, NOT_COORDINATOR), ("b", 1, 0), ("c", 0, COORDINATOR_NOT_AVAILABLE)]))
+        one.answer(deleted([("b", 0)]))
+        one.answer(coordinators([("a", 0, COORDINATOR_LOAD_IN_PROGRESS), ("c", 2, 0)]))
+        two.answer(deleted([("c", NON_EMPTY_GROUP)]))
         one.answer(coordinators([("a", 2, 0)]))
         two.answer(deleted([("a", 0)]))
         assert a.delete_groups(["a", "b", "c"]) == [deletion("a", 0), deletion("b", 0), deletion("c", NON_EMPTY_GROUP)]
         let sent = two.requests_with_version()?
-        assert sent == [(DELETE_GROUPS, 2, names_body(["a", "c"], false)), (DELETE_GROUPS, 2, names_body(["a"], false))]
+        assert sent == [(DELETE_GROUPS, 2, names_body(["c"], false)), (DELETE_GROUPS, 2, names_body(["a"], false))]
         assert one.requests()?.len() == 4
 
         // At the end of the time limit, the error code says why.
@@ -522,20 +522,18 @@ test "the last error says why a group is not deleted" {
         one.answer(coordinators([("a", 0, COORDINATOR_NOT_AVAILABLE)]))
         one.answer(coordinators([("a", 0, 30)]))
         assert a.delete_groups(["a"]) == [deletion("a", 30)] && one.requests()?.len() == 2
-        // The group moves, and the next answer is lost.
+        // A temporary error, and then the answer to the delete is lost.
+        one.answer(coordinators([("a", 0, COORDINATOR_NOT_AVAILABLE)]))
         one.answer(coordinators([("a", 1, 0)]))
-        one.answer(deleted([("a", NOT_COORDINATOR)]))
-        one.answer(coordinators([("a", 1, 0)]))
-        assert a.delete_groups(["a"]) == [no_deletion("a", .TimedOut)] && one.requests()?.len() == 4
+        assert a.delete_groups(["a"]) == [no_deletion("a", .TimedOut)] && one.requests()?.len() == 3
         // Now no broker answers.
         assert a.delete_groups(["a", "b"]) == [no_deletion("a", .HostNotFound), no_deletion("b", .HostNotFound)]
 
-        // The group moves, and later no broker answers. The error code says why.
+        // There is no coordinator, and later no broker answers. The error code says why.
         let again = fake_broker(mut a.cluster, 1)?
         defer again.close()
-        again.answer(coordinators([("a", 1, 0)]))
-        again.answer(deleted([("a", NOT_COORDINATOR)]))
-        assert a.delete_groups(["a"]) == [deletion("a", NOT_COORDINATOR)]
+        again.answer(coordinators([("a", 0, COORDINATOR_NOT_AVAILABLE)]))
+        assert a.delete_groups(["a"]) == [deletion("a", COORDINATOR_NOT_AVAILABLE)]
     }
 }
 
@@ -585,26 +583,20 @@ test "error codes for deleted groups" {
         defer a.close()
         let one = fake_broker(mut a.cluster, 1)?
         defer one.close()
-        // After these codes, there is a new try.
-        for code in [COORDINATOR_LOAD_IN_PROGRESS, NOT_COORDINATOR] {
+        // All codes in the answer are final, because Kafka can have deleted the group or its offsets.
+        for code in [
+            -1i16, REQUEST_TIMED_OUT, 13, COORDINATOR_LOAD_IN_PROGRESS, COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR,
+            LEADER_NOT_AVAILABLE, GROUP_ID_NOT_FOUND,
+        ] {
             one.answer(coordinators([("a", 1, 0), ("b", 1, 0)]))
             // The answers have another order.
             one.answer(deleted([("b", NON_EMPTY_GROUP), ("a", code)]))
-            one.answer(coordinators([("a", 1, 0)]))
-            one.answer(deleted([("a", 0)]))
-            assert a.delete_groups(["a", "b"]) == [deletion("a", 0), deletion("b", NON_EMPTY_GROUP)]
-            assert one.requests()?.len() == 4
-        }
-        // All other ones are final. After 7 and 15, Kafka can have deleted the group.
-        for code in [REQUEST_TIMED_OUT, COORDINATOR_NOT_AVAILABLE, LEADER_NOT_AVAILABLE, GROUP_ID_NOT_FOUND] {
-            one.answer(coordinators([("a", 1, 0)]))
-            one.answer(deleted([("a", code)]))
-            assert a.delete_groups(["a"]) == [deletion("a", code)]
+            assert a.delete_groups(["a", "b"]) == [deletion("a", code), deletion("b", NON_EMPTY_GROUP)]
             assert one.requests()?.len() == 2
         }
-        // Only the second group gets a new try.
-        one.answer(coordinators([("a", 1, 0), ("b", 1, 0)]))
-        one.answer(deleted([("a", COORDINATOR_NOT_AVAILABLE), ("b", NOT_COORDINATOR)]))
+        // Only the second group gets a new try, because nobody got the request for it.
+        one.answer(coordinators([("a", 1, 0), ("b", 0, COORDINATOR_NOT_AVAILABLE)]))
+        one.answer(deleted([("a", COORDINATOR_NOT_AVAILABLE)]))
         one.answer(coordinators([("b", 1, 0)]))
         one.answer(deleted([("b", 0)]))
         assert a.delete_groups(["a", "b"]) == [deletion("a", COORDINATOR_NOT_AVAILABLE), deletion("b", 0)]
@@ -624,8 +616,7 @@ test "a lost delete is not sent again, and the other groups get a new try" {
             defer one.close()
             let two = fake_broker(mut a.cluster, 2)?
             defer two.close()
-            one.answer(coordinators([("a", 2, 0), ("b", 1, 0)]))
-            one.answer(deleted([("b", NOT_COORDINATOR)]))
+            one.answer(coordinators([("a", 2, 0), ("b", 0, COORDINATOR_LOAD_IN_PROGRESS)]))
             one.answer(coordinators([("b", 1, 0)]))
             one.answer(deleted([("b", 0)]))
             // Broker 2 gets the request, and there is still time for a new try.
@@ -639,7 +630,7 @@ test "a lost delete is not sent again, and the other groups get a new try" {
             let want: Error = if closes { .Closed } else { .TimedOut }
             assert a.delete_groups(["a", "b"]) == [no_deletion("a", want), deletion("b", 0)]
             let sent = one.requests()?
-            assert sent.len() == 4 && sent[1] == (DELETE_GROUPS, names_body(["b"], false)) && sent[3] == sent[1]
+            assert sent.len() == 3 && sent[2] == (DELETE_GROUPS, names_body(["b"], false))
             assert two.requests()? == [(DELETE_GROUPS, names_body(["a"], false))]
             // The connection to broker 1 has no open answer, so it still works.
             one.answer(coordinators([("b", 1, 0)]))

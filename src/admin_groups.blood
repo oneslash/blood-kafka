@@ -5,6 +5,7 @@ priv const DESCRIBE_GROUPS: i16 = 15
 priv const LIST_GROUPS: i16 = 16
 priv const DELETE_GROUPS: i16 = 42
 priv const CONSUMER_GROUP_DESCRIBE: i16 = 69
+priv const SHARE_GROUP_DESCRIBE: i16 = 77
 
 /// The state of a classic group that does not exist.
 priv const DEAD: str = "Dead"
@@ -48,7 +49,7 @@ pub struct GroupMember {
     pub client_id: str,
     /// The address of the consumer, for example "/10.0.0.7".
     pub host: str,
-    /// The partitions that Kafka gave to the member. Empty for groups with another protocol than "consumer".
+    /// The partitions that Kafka gave to the member. Empty for a classic group with another protocol than "consumer".
     pub topics: Vec<MemberTopic>,
 }
 
@@ -63,8 +64,12 @@ pub struct GroupResult {
     pub group: str,
     /// `.None` if it worked. For example `Broker(68)` if the group has members, or `Broker(69)` if it does not exist.
     ///
-    /// After `Broker(-1)`, `Broker(7)`, `Broker(15)` or `Broker(16)`, and after an error that is not `Broker`, for
-    /// example `TimedOut` or `Closed`, Kafka can have deleted the group.
+    /// After `Broker(-1)`, `Broker(7)`, `Broker(13)`, `Broker(14)`, `Broker(15)` or `Broker(16)`, and after an error
+    /// that is not `Broker`, for example `TimedOut` or `Closed`, Kafka can have deleted the group.
+    ///
+    /// Kafka deletes the offsets of a share group first. So after these errors, the group can also be there without some
+    /// or all of its offsets. This is the same after `Broker(68)` if a consumer joins the group during the call, and
+    /// after `Broker(3)`.
     pub error: Option<Error>,
 }
 
@@ -82,7 +87,7 @@ pub fn Admin.groups(mut a: Admin) -> Vec<GroupListing>
 }
 
 /// Gets the state and the members of these groups. The order is the same as in `names`, and each group has its own
-/// error. This is only for groups of consumers and other classic groups, not for the kind "share" or "streams".
+/// error. This is for groups of consumers, other classic groups and share groups, but not for the kind "streams".
 pub fn Admin.describe_groups(mut a: Admin, names: [str]) -> Vec<GroupDescription>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -130,10 +135,8 @@ pub fn Admin.describe_groups(mut a: Admin, names: [str]) -> Vec<GroupDescription
 /// If you do not know if Kafka deleted a group, you can call it again. Then `Broker(69)` means that the group is gone.
 /// But if another program created the group again, this deletes the new one.
 ///
-/// If the group moves to another broker during the call, there is a new try, although in rare cases the first broker
-/// already deleted the group. Then the result is `Broker(69)`, or a group that was created again is deleted too. If the
-/// new try is refused, for example because the group has members now, the result is `Broker(16)`. Call it again to see
-/// why.
+/// This function sends the request for a group only one time. So if the group moves to another broker during the call,
+/// the result can be `Broker(14)` or `Broker(16)`.
 pub fn Admin.delete_groups(mut a: Admin, names: [str]) -> Vec<GroupResult>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
@@ -156,13 +159,14 @@ pub fn Admin.delete_groups(mut a: Admin, names: [str]) -> Vec<GroupResult>
     results
 }
 
-/// Sends one request to each coordinator at the same time. Returns the groups that need a new try. If an answer is
-/// lost, there is none, because Kafka could have deleted the group, and another program could have created it again.
+/// Sends one request to each coordinator at the same time. Returns the groups that need a new try, because Kafka did
+/// not get the request for them. After the request, there is none: Kafka can have deleted the group, or the offsets of
+/// a share group, although it gives an error. And another program can have created them again.
 priv fn Admin.try_delete_groups(mut a: Admin, names: [str], until: u64, mut done: Vec<GroupResult>) -> Vec<str>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let end = end_of_try(until)
-    // The groups that can get a new try, and those that Kafka refused.
+    // The groups without a request.
     let problems: Vec<(str, Error)> = []
     let addresses: Vec<Address> = []
     let groups: Vec<Vec<str>> = []
@@ -195,30 +199,16 @@ priv fn Admin.try_delete_groups(mut a: Admin, names: [str], until: u64, mut done
             let answered: Vec<str> = []
             for r in answers { answered.push(r.group.clone()) }
             check_names(groups[n], answered)?
-            for r in answers {
-                match r.error {
-                    // Kafka also uses this code if it needed too much time, and then the group can be gone.
-                    .Some(.Broker(COORDINATOR_NOT_AVAILABLE)) => set_error(mut done, r.group, r.error),
-                    .Some(e) => problems.push((r.group.clone(), e)),
-                    .None => set_error(mut done, r.group, .None),
-                }
-            }
+            for r in answers { set_error(mut done, r.group, r.error) }
         } catch { e => for name in groups[n] { set_error(mut done, name, .Some(e)) } }
     }
 
     let next: Vec<str> = []
     for (name, e) in problems {
-        for r in mut done { if r.group == name { r.error = delete_error_after(r.error, e) } }
+        for r in mut done { if r.group == name { r.error = error_after(r.error, e) } }
         if is_moving(e) || !(e is .Broker(_)) && can_help(e) { next.push(name.clone()) }
     }
     next
-}
-
-/// Like `error_after`. But after 16, Kafka can have deleted the group. Another code would hide this, but not 7, which
-/// means the same, and 69: the group is gone.
-priv fn delete_error_after(earlier: Option<Error>, e: Error) -> Option<Error> {
-    let says_more = e is .Broker(REQUEST_TIMED_OUT | GROUP_ID_NOT_FOUND)
-    if earlier == .Some(.Broker(NOT_COORDINATOR)) && !says_more { earlier } else { error_after(earlier, e) }
 }
 
 priv fn set_error(mut all: Vec<GroupResult>, group: str, error: Option<Error>) {
@@ -324,7 +314,7 @@ priv fn decode_list_groups(frame: [u8]) -> Vec<GroupListing> fails { Error } {
     all
 }
 
-/// Request body of ConsumerGroupDescribe v0 and v1, and of DescribeGroups v5.
+/// Request body of ConsumerGroupDescribe v0 and v1, of ShareGroupDescribe v1, and of DescribeGroups v5.
 priv fn write_describe_groups(mut w: std.bytes.Bytes, names: [str]) {
     write_len(mut w, names.len())
     for name in names { write_bytes(mut w, name) }
@@ -332,8 +322,9 @@ priv fn write_describe_groups(mut w: std.bytes.Bytes, names: [str]) {
     write_no_tags(mut w)
 }
 
-/// The answer to ConsumerGroupDescribe, v0 and v1.
-priv fn decode_consumer_groups(version: i16, frame: [u8]) -> Vec<GroupDescription> fails { Error } {
+/// The answer to ConsumerGroupDescribe, v0 and v1, and to ShareGroupDescribe, v1.
+priv fn decode_new_groups(api_key: i16, version: i16, frame: [u8]) -> Vec<GroupDescription> fails { Error } {
+    let is_share = api_key == SHARE_GROUP_DESCRIBE
     let r = std.bytes.Reader.new(frame)
     skip_header(mut r)?
     let all: Vec<GroupDescription> = []
@@ -348,17 +339,17 @@ priv fn decode_consumer_groups(version: i16, frame: [u8]) -> Vec<GroupDescriptio
         let members: Vec<GroupMember> = []
         for _ in 0..read_len(mut r)? {
             let id = read_string(frame, mut r)?
-            let instance_id = read_nullable_string(frame, mut r)?
+            let instance_id: Option<str> = if is_share { .None } else { read_nullable_string(frame, mut r)? }
             skip_nullable(mut r)? // rack
             let _epoch = read_i32(mut r)?
             let client_id = read_string(frame, mut r)?
             let host = read_string(frame, mut r)?
             for _ in 0..read_len(mut r)? { skip_nullable(mut r)? } // the topics that it wants
-            skip_nullable(mut r)? // pattern for topic names
+            if !is_share { skip_nullable(mut r)? } // pattern for topic names
             let topics = read_assignment(frame, mut r)?
             // What it gets after the other members gave partitions back.
-            let _ = read_assignment(frame, mut r)?
-            if version >= 1 { let _kind = read_u8(mut r)? }
+            if !is_share { let _ = read_assignment(frame, mut r)? }
+            if !is_share && version >= 1 { let _kind = read_u8(mut r)? }
             skip_tags(mut r)?
             members.push(GroupMember {
                 id: move id,

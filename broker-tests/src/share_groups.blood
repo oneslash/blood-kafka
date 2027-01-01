@@ -39,6 +39,8 @@ priv fn test_share_groups()
     passed("a share group skips the ends of transactions and aborted records")
     with_java(mut p, mut a, mut copies)?
     passed("a Java consumer and our consumer are in the same share group")
+    admin_functions(mut p, mut a, mut copies)?
+    passed("our admin client reads, changes and deletes the offsets of a share group")
     broker_restarts(mut p, mut a, mut copies)?
     passed("a broker restarts, and the share group gets all records")
 }
@@ -368,6 +370,92 @@ priv fn with_java(mut p: kafka.Producer, mut a: kafka.ShareConsumer, mut copies:
     for n in java { copies[std.text.parse_u64(n) ?? 0] += 1 }
     finish_work(mut a, mut copies)?
     for n in copies[first..] { assert n >= 1 }
+}
+
+/// The admin client uses the new group "jobs".
+priv fn admin_functions(mut p: kafka.Producer, mut a: kafka.ShareConsumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let admin = open_admin("localhost:19092")?
+    defer admin.close()
+    assert admin.share_group_offsets("jobs")?.is_empty()
+    let start = admin.find_offsets(["work"], .Latest)?
+    assert start.len() == 2
+    // This creates the group.
+    for r in admin.set_share_group_offsets("jobs", start)? { assert r.error is .None }
+    let found = admin.groups()?
+    assert found.find_index({ g => g.name == "jobs" && g.kind == "share" && g.state == "Empty" }) is .Some(_)
+    let unused = admin.share_group_offsets("jobs")?
+    assert offsets_of(unused) == [(0, .Some(start[0].offset)), (1, .Some(start[1].offset))]
+
+    let first = copies.len()
+    send_work(mut p, mut copies, 6)?
+    finish_work(mut a, mut copies)?
+    read_jobs(mut admin, first, 6)?
+    // Our lag is the same as the one of the tool of Kafka.
+    assert nothing_left("jobs")?
+    let after = admin.share_group_offsets("jobs")?
+    let end = admin.find_offsets(["work"], .Latest)?
+    assert after.len() == 2
+    for i in 0..2u64 {
+        assert after[i].topic == "work" && after[i].partition == i.to_i32() && after[i].lag == .Some(0)
+        // Kafka can move the offset later.
+        assert after[i].offset is .Some(at) && at >= start[i].offset && at <= end[i].offset
+    }
+
+    // The group reads the same records again.
+    for r in admin.set_share_group_offsets("jobs", start)? { assert r.error is .None }
+    read_jobs(mut admin, first, 6)?
+
+    let deleted = admin.delete_share_group_offsets("jobs", ["work", "no-such-topic"])?
+    assert deleted.len() == 2 && deleted[0].error is .None && deleted[1].error == .Some(.Broker(UNKNOWN_TOPIC))
+    assert admin.share_group_offsets("jobs")?.is_empty()
+    assert admin.delete_share_group_offsets("jobs", ["work"])?[0].error == .Some(.Broker(UNKNOWN_TOPIC))
+    assert admin.delete_groups(["jobs"])[0].error is .None
+    assert admin.delete_share_group_offsets("jobs", ["work"])?[0].error == .Some(.Broker(GROUP_ID_NOT_FOUND))
+
+    // A group of another kind.
+    for r in admin.set_group_offsets("not-shared", start)? { assert r.error is .None }
+    for r in admin.set_share_group_offsets("not-shared", start)? { assert r.error == .Some(.Broker(GROUP_ID_NOT_FOUND)) }
+}
+
+/// A member of the group "jobs" reads `count` numbers from `first` on, and the admin client looks at the group.
+priv fn read_jobs(mut admin: kafka.Admin, first: u64, count: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let b = open_share("jobs")?
+    defer b.close()
+    let end = std.sys.Clock.now() + 20 * SECOND
+    let all: Vec<u64> = []
+    while all.len() < count {
+        assert std.sys.Clock.now() < end
+        for (_, _, n, deliveries) in take_work(mut b)? {
+            assert deliveries == 1
+            all.push(n)
+        }
+        assert commit_work(mut b) == []
+    }
+    all.sort()
+    for i in 0..count { assert all[i] == first + i }
+
+    let groups = admin.describe_groups(["jobs", "no-such-group"])?
+    assert groups[0].state == "Stable" && groups[0].members.len() == 1 && groups[0].members[0].topics.len() == 1
+    let partitions = groups[0].members[0].topics[0].partitions.clone()
+    partitions.sort()
+    assert groups[0].members[0].topics[0].topic == "work" && partitions == [0, 1]
+    assert groups[1].error is .Some(e) && e.code == GROUP_ID_NOT_FOUND
+    // Kafka refuses changes while the group has members.
+    let offset = kafka.GroupOffset { topic: "work", partition: 0, offset: 0 }
+    assert admin.set_share_group_offsets("jobs", [move offset])?[0].error == .Some(.Broker(NON_EMPTY_GROUP))
+    assert admin.delete_share_group_offsets("jobs", ["work"])?[0].error == .Some(.Broker(NON_EMPTY_GROUP))
+}
+
+priv fn offsets_of(all: [kafka.ShareGroupOffset]) -> Vec<(i32, Option<i64>)> {
+    let offsets: Vec<(i32, Option<i64>)> = []
+    for s in all { offsets.push((s.partition, s.offset)) }
+    offsets
 }
 
 /// The broker is the leader of one partition.

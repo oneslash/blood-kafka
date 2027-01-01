@@ -214,3 +214,37 @@ test "a string can have at most 32767 bytes" {
         assert read == (if is_right { .Ok(length) } else { .Err(.Malformed) })
     }
 }
+
+test "the copies of a topic name for share groups have a limit" {
+    for (count, is_right) in [(MOST_COPIES, true), (MOST_COPIES + 1, false)] {
+        let w = many_copies(b"\x02\x02g\x02")
+        write_bytes(mut w, std.text.repeat("t", MAX_STRING))
+        w.push_bytes(NO_TOPIC_ID)
+        write_len(mut w, count)
+        for i in 0..count {
+            write_i32(mut w, i.to_i32())
+            write_i64(mut w, 5)
+            write_i32(mut w, 0)
+            w.push_bytes(b"\x00\x00\x00\x00")
+        }
+        w.push_bytes(b"\x00\x00\x00\x00\x00\x00")
+        let read: Result<u64, Error> = try {
+            .Ok(decode_share_offsets(0, "g", w.view_of())?.len())
+        } catch { e => .Err(e) }
+        assert read == (if is_right { .Ok(count) } else { .Err(.Malformed) })
+
+        let w = many_copies(b"\x00\x00\x00\x02")
+        write_bytes(mut w, std.text.repeat("t", MAX_STRING))
+        w.push_bytes(NO_TOPIC_ID)
+        write_len(mut w, count)
+        for i in 0..count {
+            write_i32(mut w, i.to_i32())
+            w.push_bytes(b"\x00\x00\x00\x00")
+        }
+        w.push_bytes(b"\x00\x00")
+        let changed: Result<u64, Error> = try {
+            .Ok(decode_share_change(ALTER_SHARE_OFFSETS, [], w.view_of())?.len())
+        } catch { e => .Err(e) }
+        assert changed == (if is_right { .Ok(count) } else { .Err(.Malformed) })
+    }
+}

@@ -347,6 +347,7 @@ fn do_job(job: [u8]) -> bool needs { std.sys.Stdio } {
 - If producers use transactions, a share group also gets the records of transactions that were aborted or are still
   open. If you do not want this, set `share.isolation.level` to `read_committed` for the group.
 - `close` gives all records without a `commit` back to Kafka at once.
+- The admin client shows [how much work is left](#offsets-of-a-share-group), and can make the group read records again.
 
 ## Read, process and write exactly once
 
@@ -489,7 +490,7 @@ for r in admin.delete_groups(["old-billing"]) {
   has no members, also while a consumer without `share_partitions` uses it.
 - `delete_groups` also deletes the saved offsets, and this cannot be undone. The error is `Broker(68)` if the group has
   members, and `Broker(69)` if it does not exist. Each group has its own result, also if a broker does not answer. After
-  an error like `TimedOut` or `Closed`, Kafka can have deleted the group.
+  an error like `TimedOut`, `Closed` or `Broker(16)`, Kafka can have deleted the group.
 
 You can also see how far a group is, and change it. This makes the group read the records of the last hour again:
 
@@ -521,6 +522,34 @@ for r in admin.set_group_offsets("billing", start)? {
 - By default, Kafka deletes offsets that were saved more than 7 days ago, if no member of the group reads the topic.
   This can also happen to consumers without `share_partitions` that have nothing new to commit for so long. For a group
   of Java consumers, the 7 days can also start when the last one stops.
+
+### Offsets of a share group
+
+[Share groups](#share-groups) have their own functions. This shows how much work is left, and then makes the group read
+the records of the last hour again:
+
+```blood
+for o in admin.share_group_offsets("workers")? {
+    if o.lag is .Some(lag) { std.sys.Stdio.eprintln("${o.topic} ${o.partition}: ${lag} offsets are left") }
+}
+
+let an_hour_ago = std.sys.Clock.wall().ns / 1_000_000 - 3_600_000
+let first = admin.find_offsets(["jobs"], .Time(an_hour_ago))?
+for r in admin.set_share_group_offsets("workers", first)? {
+    if r.error is .Some(e) { std.sys.Stdio.eprintln("${r.topic} ${r.partition}: ${e}") }
+}
+```
+
+- `lag` also counts offsets without a record, for example the end of a transaction. It is `.None` if Kafka does not know
+  it. Use it and not `offset` to see if there is work left, because Kafka moves `offset` later.
+- Stop all consumers of the group before you change something. If not, the error is `Broker(68)`.
+- After `set_share_group_offsets`, the group reads all records from there, also those that it finished or rejected. A
+  group that does not exist is created. This needs Kafka 4.2, the other functions work with 4.1 too.
+- `delete_share_group_offsets("workers", ["old-jobs"])` deletes the offsets of a topic that the group does not read any
+  more. This cannot be undone. Each topic has its own result, and `Broker(3)` means that there is nothing to delete.
+- After an error like `TimedOut`, `Closed` or `Broker(16)`, Kafka can have made the change. Look at
+  `share_group_offsets` to see it.
+- `describe_groups` and `delete_groups` also work for share groups.
 
 ### Settings of a group
 

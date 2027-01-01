@@ -647,9 +647,20 @@ test "poll uses the time for a new leader if the old one does not answer" {
         defer two.close()
         two.answer(metadata_with(TOPIC_ID, [2, 2]))
         two.answer(work(0, 10, 1)?)
-        // The time for the old leader is over, and the connection is closed.
+        // The time for the old leader is over.
         assert taken(mut c) == .Ok([(0, 10, 1)])
         assert one.requests()?.len() == 1 && two.requests()? == [metadata_request(), share_fetch_of(0, [0], [], 0)]
+        // The next poll closes its connection, and then Kafka closes the session. This is so also if another partition
+        // has no leader for a moment.
+        c.partitions.push(SharedPartition {
+            topic: Topic { name: "t", id: TOPIC_ID }, partition: 1, leader: -1, no_leader: .Broker(LEADER_NOT_AVAILABLE),
+        })
+        assert c.cluster.peers.len() == 2
+        two.answer(no_work(0))
+        two.answer(metadata_with(TOPIC_ID, [2, -1]))
+        two.answer(no_work(0))
+        assert taken(mut c) is .Err(e) && e.error == .Broker(LEADER_NOT_AVAILABLE)
+        assert c.cluster.peers.len() == 1 && c.cluster.peers[0].address == address_of(2)
     }
 }
 
