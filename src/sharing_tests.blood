@@ -455,6 +455,55 @@ test "poll tries again soon after a problem with the group, but not at once" {
     }
 }
 
+test "open returns the code of the last step only" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The group has a moment without a coordinator before the consumer joins, or after it.
+        for is_after in [false, true] {
+            let c = sharing(.Latest, [])
+            defer c.close()
+            c.member = member(JOIN, [], [])
+            c.first_partitions = []
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let code = COORDINATOR_LOAD_IN_PROGRESS
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            if !is_after {
+                one.answer(refused(code))
+                one.answer(coordinator_is(1))
+            }
+            one.answer(assigned(2, [0]))
+            if is_after {
+                one.answer(metadata_with(TOPIC_ID, [1, 1]))
+                one.answer(offsets_answer(OFFSET_FETCH, [(0, code, -1)]))
+            }
+            let error: Option<Error> = try {
+                c.prepare()?
+                .None
+            } catch { e => .Some(e) }
+            assert error is .Some(e) && (e == .Broker(code)) == is_after
+            assert one.requests()?.len() == 5
+        }
+
+        // A usual heartbeat while the consumer waits for an open transaction.
+        let c = sharing(.Latest, [])
+        defer c.close()
+        c.member = member(2, [], [0])
+        c.member.heartbeat_at = deadline_after(50)
+        c.first_partitions = []
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        for _ in 0..2 { one.answer(metadata_with(TOPIC_ID, [1, 1])) }
+        one.answer(offsets_answer(OFFSET_FETCH, [(0, UNSTABLE_OFFSET_COMMIT, -1)]))
+        one.answer(assigned(2, [0]))
+        let error: Option<Error> = try {
+            c.prepare()?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.Broker(UNSTABLE_OFFSET_COMMIT))
+        assert c.member.heartbeat_at > deadline_after(3000) && one.requests()?.len() == 5
+    }
+}
+
 test "open keeps the newer metadata" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = sharing(.Latest, [])
@@ -504,6 +553,29 @@ test "the next try finds the coordinator again, also if there was no time in thi
         one.answer(refused(NOT_COORDINATOR))
         assert keep_alive_error(mut c) == .Some(.Broker(NOT_COORDINATOR))
         assert c.coordinator is .None
+    }
+}
+
+test "keep_alive keeps the code of Kafka if then nobody answers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [0])
+        defer c.close()
+        c.member.heartbeat_at = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(refused(COORDINATOR_LOAD_IN_PROGRESS))
+        let before = std.sys.Clock.now()
+        assert keep_alive_error(mut c) == .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS))
+        assert ms_since(before) > 500 && one.requests()?.len() == 2
+        // An error that ends the tries is the result.
+        let again = fake_broker(mut c.cluster, 1)?
+        defer again.close()
+        c.coordinator = .Some(address_of(1))
+        again.answer(refused(COORDINATOR_LOAD_IN_PROGRESS))
+        again.answer(coordinator_is(1))
+        again.answer(refused(FENCED_MEMBER_EPOCH))
+        assert keep_alive_error(mut c) == .Some(.Broker(FENCED_MEMBER_EPOCH))
+        assert c.removed == .Some(.Broker(FENCED_MEMBER_EPOCH))
     }
 }
 

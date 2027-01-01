@@ -483,6 +483,26 @@ test "a question does not close the second connection" {
     }
 }
 
+test "a question does not go back to a second connection that Kafka closed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        std.sys.DnsTable.set("broker-2", ["127.0.1.2"])
+        std.sim.NetCtrl.partition_both(std.sim.Endpoint.any(), std.sim.Endpoint.host(0x7f000102))
+        let c = two_brokers()
+        defer c.close()
+        let two = fake_broker(mut c, 2)?
+        defer two.close()
+        let own = second_connection(mut c, 1)?
+        c.peers[0].conn.be_quiet(60_000)
+        own.close()
+        // Broker 1 has no address here, so its error would be another one.
+        let error: Option<Error> = try {
+            let _ = c.question_peer(address_of(2), deadline_after(500))?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.TimedOut)
+    }
+}
+
 test "a question does not wait for a broker that is down" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         silent_brokers()
@@ -631,8 +651,61 @@ test "poll keeps a lasting problem of a leader that then does not read" {
         c.valid_until = 0
         one.answer(fetched([(0, 29, []), (1, 0, [])]))
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
-        one.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, [])]))
-        assert poll_summary(mut c) == .Ok([(0, 10, 1)]) && c.problem is .None
+        // It answered, so it does not matter that it does not read the next request.
+        one.answer(throttled(fetched([(0, 0, []), (1, 0, records_from(20, 1)?)]), 60_000))
+        assert poll_summary(mut c) == .Ok([(1, 20, 1)]) && c.problem is .None
+    }
+}
+
+test "poll forgets the problem of a topic that was created again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Latest, .None)
+        defer c.close()
+        c.positions[1].leader = 1
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let own = second_connection(mut c.cluster, 1)?
+        defer own.close()
+        c.valid_until = 0
+        one.answer(throttled(fetched([(0, 29, []), (1, 0, [])]), 60_000))
+        own.answer(metadata_with([9; 16], [1, 1]))
+        assert poll_error(mut c) is .None && c.positions[0].offset == NO_OFFSET
+    }
+}
+
+test "poll returns the lasting problem, not the one of a leader that moves" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The second answer of leader 2, and the error that the program gets.
+        for (code, want) in [
+            (NOT_LEADER, in_partition(.Broker(29), 0, 10)), (31i16, in_partition(.Broker(31), 1, 20)),
+        ] {
+            let c = consumer(.Latest, .None)
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut c.cluster, 2)?
+            defer two.close()
+            c.valid_until = 0
+            one.answer(throttled(fetched([(0, 29, [])]), 60_000))
+            two.answer(fetched([(1, 0, [])]))
+            two.answer(metadata_with(TOPIC_ID, [1, 2]))
+            two.answer(fetched([(1, code, [])]))
+            assert poll_error(mut c) == want && two.requests()?.len() == 3
+        }
+        // Leader 1 reads again during the second try, but this try did not ask it.
+        let c = consumer(.Latest, .None)
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        c.valid_until = 0
+        one.answer(throttled(fetched([(0, 29, [])]), 100))
+        two.answer(fetched([(1, 0, [])]))
+        two.answer(metadata_with(TOPIC_ID, [1, 2]))
+        let before = std.sys.Clock.now()
+        assert poll_error(mut c) == in_partition(.Broker(29), 0, 10)
+        assert ms_since(before) > 100 && one.requests()?.len() == 1
     }
 }
 
