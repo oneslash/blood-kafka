@@ -7,6 +7,9 @@ priv const INVALID_RECORD_STATE: i16 = 121
 priv const SHARE_SESSION_NOT_FOUND: i16 = 122
 priv const INVALID_SHARE_SESSION_EPOCH: i16 = 123
 
+/// When to ask again for a topic that we may not read.
+priv const LASTING_PROBLEM_MS: u64 = 5000
+
 pub struct ShareConsumerConfig {
     /// Some brokers of the cluster, for example "localhost:9092" or "[::1]:9092". The consumer finds the others.
     pub hosts: Vec<str>,
@@ -118,6 +121,8 @@ pub linear struct ShareConsumer {
     priv group_try_at: u64 = 0,
     /// The partitions in `member.assigned`.
     priv partitions: Vec<SharedPartition> = [],
+    /// The last ID of each topic.
+    priv known: Vec<Topic> = [],
     /// All locked records that have no answer yet. The oldest are first.
     priv held: Vec<Held> = [],
     /// The number of sessions until now.
@@ -204,7 +209,8 @@ fn ShareConsumer.close_until(move c: ShareConsumer, until: u64)
     }
     let ShareConsumer {
         topics: _, group: _, limits: _, max_records_bytes: _, cluster, member: _, coordinator: _, group_fails_at: _,
-        group_try_at: _, partitions: _, held: _, sessions: _, busy: _, problem: _, retry: _, valid_until: _, stats: _,
+        group_try_at: _, partitions: _, known: _, held: _, sessions: _, busy: _, problem: _, retry: _, valid_until: _,
+        stats: _,
     } = move c
     cluster.close()
 }
@@ -336,7 +342,8 @@ pub fn ShareConsumer.renew(mut c: ShareConsumer)
     for i in 0..held.len() {
         let result = results[i]
         // The heartbeat can use the same connection. If that broke, the new locks are gone.
-        if result is .Ok(_) && !c.is_open(held[i].session) { result = .Err(.Closed) }
+        let has_locks = !held[i].records.is_empty()
+        if result is .Ok(_) && has_locks && !c.is_open(held[i].session) { result = .Err(.Closed) }
         if result is .Err(e) {
             c.stats.problems += 1
             add_failure(mut failed, held[i], e)
@@ -373,6 +380,7 @@ fn ShareConsumer.join(mut c: ShareConsumer, until: u64)
 {
     let m = c.cluster.metadata(c.topics, until)?
     for t in c.topics { let _ = topic_metadata(m, t)? }
+    c.remember(m)
     let last: Option<Error> = .None
     while true {
         // A coordinator that does not answer leaves time to find the new one.
@@ -427,11 +435,12 @@ priv fn ShareConsumer.follow_group(mut c: ShareConsumer, until: u64)
     // Another member can read the same partition, so it is not necessary to tell Kafka that we stopped.
     for a in assigned {
         if c.partitions.find_index({ p => p.key() == a }) is .Some(_) { continue }
+        let topic = Topic { name: "", id: a.topic_id }
+        for t in c.known { if t.id == a.topic_id { topic.name = t.name.clone() } }
         c.partitions.push(SharedPartition {
-            topic: Topic { name: "", id: a.topic_id }, partition: a.partition, leader: -1,
-            no_leader: .Broker(UNKNOWN_TOPIC_ID),
+            topic: move topic, partition: a.partition, leader: -1, no_leader: .Broker(UNKNOWN_TOPIC_ID),
         })
-        // `poll_leaders` finds the name and the leader.
+        // `poll_leaders` finds the leader, and the name of a new topic.
         c.valid_until = 0
     }
 }
@@ -487,7 +496,7 @@ priv fn ShareConsumer.poll_leaders(mut c: ShareConsumer, wait_until: u64, until:
             c.valid_until = deadline_after(TRY_AGAIN_MS)
         }
     }
-    c.close_old_sessions(share(until, 4))
+    c.drop_old_sessions()
     if c.partitions.is_empty() { return [] }
     // If no leader reads a request now, because this client is over a limit, this is not a problem.
     let quiet = c.quiet_until()
@@ -525,13 +534,14 @@ priv fn ShareConsumer.leaders(c: ShareConsumer) -> Vec<i32> {
 }
 
 /// Gets new metadata.
-priv fn ShareConsumer.refresh(mut c: ShareConsumer, until: u64)
+fn ShareConsumer.refresh(mut c: ShareConsumer, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     // After an error, the next `poll` tries again.
     c.valid_until = 0
     let m = c.cluster.metadata(c.topics, until)?
+    c.remember(m)
     for i in 0..c.partitions.len() {
         try {
             // If the topic was deleted and created again, Kafka gives us its new partitions soon.
@@ -553,7 +563,16 @@ priv fn ShareConsumer.refresh(mut c: ShareConsumer, until: u64)
     }
     // After a moving leader, `poll` asks again itself. But nobody tells us when the user gets a permission.
     let is_lasting = c.partitions.find_index({ p => p.leader < 0 && !is_share_moving(p.no_leader) }) is .Some(_)
-    c.valid_until = deadline_after(if is_lasting { TRY_AGAIN_MS } else { METADATA_MAX_AGE_MS })
+    c.valid_until = deadline_after(if is_lasting { LASTING_PROBLEM_MS } else { METADATA_MAX_AGE_MS })
+}
+
+/// The heartbeats have only the IDs, and if we may not read a topic any more, the metadata has only the name.
+priv fn ShareConsumer.remember(mut c: ShareConsumer, m: Metadata) {
+    for t in m.topics {
+        if t.topic.id == NO_TOPIC_ID || !c.topics.contains(t.topic.name) { continue }
+        c.known.retain { k => k.name != t.topic.name }
+        c.known.push(t.topic.clone())
+    }
 }
 
 /// Keeps a problem for `poll`. `partition` has an index in `partitions` and an offset, or -1. It is `.None` if the
@@ -630,7 +649,7 @@ priv fn ShareConsumer.fetch_once(mut c: ShareConsumer, mut records: Vec<SharedRe
             c.use_response(i, wanted, f, mut records)?
         } catch { e => {
             // Nobody knows the next epoch. The next fetch opens a new session.
-            c.cluster.peers[i].session = ShareSession {}
+            c.forget_session(i)
             c.report(e, .None)
         } }
     }
@@ -691,6 +710,12 @@ priv fn ShareConsumer.use_response(
         c.held.push(move h)
     }
     c.keep_connections()
+}
+
+/// The next fetch on this connection opens a new session. The locks of the old one are gone.
+fn ShareConsumer.forget_session(mut c: ShareConsumer, i: u64) {
+    c.cluster.peers[i].session = ShareSession {}
+    c.cluster.peers[i].conn.busy_until = 0
 }
 
 /// The epoch of the next request.
@@ -841,7 +866,7 @@ priv fn ShareConsumer.send_once(mut c: ShareConsumer, all: [Held], rest: Acknowl
             .Ok(c.cluster.peers[i].conn.receive_share_acknowledge(s)?)
         } catch { e => .Err(e) }
         // After an error, nobody knows the next epoch.
-        if done is .Ok(_) { c.cluster.peers[i].session.next() } else { c.cluster.peers[i].session = ShareSession {} }
+        if done is .Ok(_) { c.cluster.peers[i].session.next() } else { c.forget_session(i) }
         for n in 0..all.len() {
             if all[n].session != number || all[n].until <= now { continue }
             results[n] = match done {
@@ -919,21 +944,26 @@ fn ShareConsumer.close_sessions(mut c: ShareConsumer, until: u64) needs { std.sy
     }
 }
 
-/// Closes the sessions on brokers that are not the leader of any of our partitions now. The connection can stay open
-/// for the group, and a broker has only a limited number of sessions.
-priv fn ShareConsumer.close_old_sessions(mut c: ShareConsumer, until: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-{
+/// Closes the connections with a session that we do not need, because the broker is not the leader of any of our
+/// partitions now. Then Kafka closes the session at once, and it has only a limited number of them. A request would do
+/// the same, but `poll` would wait for a broker that does not answer.
+priv fn ShareConsumer.drop_old_sessions(mut c: ShareConsumer) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Maybe the old leader is also the new one.
+    if c.partitions.find_index({ p => p.leader < 0 && is_share_moving(p.no_leader) }) is .Some(_) { return }
     let leaders = c.leaders()
     let used: Vec<Address> = []
     for n in c.cluster.nodes { if leaders.contains(n.id) { used.push(n.address.clone()) } }
-    for i in 0..c.cluster.peers.len() {
+    let count = c.cluster.peers.len()
+    for n in 0..count {
+        // `drop_peer` moves the last one to this place.
+        let i = count - 1 - n
         let number = c.cluster.peers[i].session.number
         if number == 0 || used.contains(c.cluster.peers[i].address) { continue }
-        // `commit` needs the session, and a broker that does not read requests now can wait.
+        // `commit` needs the session.
         if c.held.find_index({ h => h.session == number }) is .Some(_) { continue }
+        // A new connection would not wait as long as Kafka wants.
         if c.cluster.peers[i].conn.quiet_until > std.sys.Clock.now() { continue }
-        c.close_session(i, until) ?? ()
+        c.cluster.drop_peer(i)
     }
 }
 
@@ -941,7 +971,7 @@ priv fn ShareConsumer.close_session(mut c: ShareConsumer, i: u64, until: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    c.cluster.peers[i].session = ShareSession {}
+    c.forget_session(i)
     c.cluster.peers[i].conn.check()
     // Do not wait for a broker that does not read requests now.
     if c.cluster.peers[i].conn.quiet_until > std.sys.Clock.now() { return }

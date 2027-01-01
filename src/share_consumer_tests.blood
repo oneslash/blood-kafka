@@ -517,8 +517,8 @@ test "poll finds the new leader" {
 
         // The partition has no leader now. The other one still works, and the next poll reports the problem.
         two.answer(share_fetched([(0, NOT_LEADER, [], []), (1, 0, records_from(21, 1)?, [lock(21, 21)])]))
-        one.answer(saved([]))
-        one.answer(metadata_with(TOPIC_ID, [-1, 2]))
+        // Broker 1 has none of our partitions, so its connection is closed.
+        two.answer(metadata_with(TOPIC_ID, [-1, 2]))
         two.answer(no_work(1))
         assert taken(mut c) == .Ok([(1, 21, 1)])
         assert taken(mut c) == .Err(PollError {
@@ -527,14 +527,14 @@ test "poll finds the new leader" {
         })
         // Each `poll` asks for a new leader itself.
         assert c.valid_until == deadline_after(METADATA_MAX_AGE_MS)
-        let _ = (one.requests()?, two.requests()?)
+        assert c.cluster.peers.len() == 1 && c.cluster.peers[0].address == address_of(2)
+        let _ = two.requests()?
 
         // A topic that was created again has another ID.
-        one.answer(metadata_with(b"another topic id", [1, 1]))
         c.valid_until = 0
-        one.answer(metadata_with(b"another topic id", [1, 1]))
+        for _ in 0..2 { two.answer(metadata_with(b"another topic id", [1, 1])) }
         assert taken(mut c) is .Err(e) && e.error == .Broker(UNKNOWN_TOPIC_ID)
-        assert two.requests()?.is_empty()
+        assert two.requests()? == [metadata_request(), metadata_request()]
     }
 }
 
@@ -713,20 +713,23 @@ test "poll reports a broker that it cannot ask" {
 
         // Kafka does not allow the topic. The metadata has no leader that is right.
         // Kafka does not send the ID then, but other errors can have it.
+        c.forget_session(0)
         for id in [NO_TOPIC_ID, TOPIC_ID] {
             let denied = metadata_with(id, [1, 2])
             denied[51] = TOPIC_AUTHORIZATION_FAILED.to_u8()
             c.valid_until = 0
             one.answer(denied)
-            if id == NO_TOPIC_ID { one.answer(saved([])) }
             assert taken(mut c) == .Err(PollError {
                 error: .Broker(TOPIC_AUTHORIZATION_FAILED),
                 partition: .Some(PartitionPosition { topic: "t", partition: 0, offset: -1 }),
             })
         }
-        assert one.requests()? == [metadata_request(), results_of(CLOSE_SESSION, []), metadata_request()]
-        // It asks again soon, because the user can get the permission.
-        std.sim.Env.advance(std.time.millis(100))
+        assert one.requests()? == [metadata_request(), metadata_request()]
+        // It asks again after 5 seconds, because the user can get the permission.
+        std.sim.Env.advance(std.time.millis(4999))
+        assert taken(mut c) is .Err(e) && e.error == .Broker(TOPIC_AUTHORIZATION_FAILED)
+        assert one.requests()?.is_empty()
+        std.sim.Env.advance(std.time.millis(1))
         c.partitions.truncate(1)
         one.answer(metadata_with(TOPIC_ID, [1, 2]))
         one.answer(work(0, 10, 1)?)
@@ -944,18 +947,17 @@ test "poll closes the session on a broker that it does not need" {
         assert taken(mut c) is .Ok(_)
         assert one.requests()?.len() == 1 && c.cluster.peers[0].session.number == 1
         std.sim.Env.advance(std.time.millis(100))
-        one.answer(saved([]))
+        // The connection is closed, and with it the session. `poll` does not wait for this.
         two.answer(no_work(0))
         assert taken(mut c) is .Ok(_)
-        assert one.requests()? == [results_of(CLOSE_SESSION, [])] && c.cluster.peers[0].session.number == 0
+        assert c.cluster.peers.len() == 1 && c.cluster.peers[0].address == address_of(2)
 
         // No partitions are left.
         let _ = two.requests()?
         c.member.heartbeat_at = 0
         two.answer(assigned(3, []))
-        two.answer(saved([]))
         assert taken(mut c) == .Ok([])
-        assert two.requests()? == [share_heartbeat_of(2), results_of(CLOSE_SESSION, [])] && one.requests()?.is_empty()
+        assert two.requests()? == [share_heartbeat_of(2)] && c.cluster.peers.is_empty()
     }
 }
 
@@ -1044,6 +1046,106 @@ test "a problem with another topic" {
         for _ in 0..2 { one.answer(other) }
         assert taken(mut c) is .Err(e) && e.error == .Broker(UNKNOWN_TOPIC_ID)
         assert one.requests()? == [metadata_request(), metadata_request()]
+        // It remembers only its own topics, and only the last ID.
+        for (id, name) in [(OTHER_ID, "u"), (OTHER_ID, "t"), (TOPIC_ID, "t"), (NO_TOPIC_ID, "t")] {
+            c.valid_until = 0
+            one.answer(metadata_with(id, [1], name))
+            let _ = c.refresh(deadline_after(1000))?
+        }
+        assert c.known == [Topic { name: "t", id: TOPIC_ID }]
+    }
+}
+
+test "a partition without a leader for a moment does not close the session" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(no_work(0))
+        assert taken(mut c) is .Ok(_)
+        c.valid_until = 0
+        one.answer(metadata_with(TOPIC_ID, [-1]))
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) == .Ok([(0, 10, 1)])
+        assert one.requests()?[3] == share_fetch_of(1, [0], [])
+    }
+}
+
+test "without its session, an old connection is not used again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) is .Ok(_)
+        // The login ends soon, but the connection has a lock. Then Kafka forgets the session.
+        c.cluster.peers[0].conn.login_until = 0
+        one.answer(share_refused(SHARE_SESSION_NOT_FOUND))
+        assert taken(mut c) == .Err(PollError { error: .HostNotFound, partition: .None })
+        assert one.requests()? == [share_fetch_of(0, [0], []), share_fetch_of(1, [0], [])]
+    }
+}
+
+test "the connection breaks after renew without records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let control = build(TestBatch { base_offset: 10, attributes: CONTROL_FLAG }, RECORD_A)
+        one.answer(share_fetched([(0, 0, move control, [lock(10, 10)])]))
+        assert taken(mut c) == .Ok([])
+        c.member.heartbeat_at = 0
+        one.answer(saved([(0, 0)]))
+        std.sys.Net.shutdown_write(one.fd)?
+        // The only problem is the heartbeat.
+        assert not_renewed(mut c) == [] && c.stats.problems == 1
+    }
+}
+
+test "a new partition of a topic that the user may not read" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        c.known = [Topic { name: "t", id: TOPIC_ID }, Topic { name: "u", id: OTHER_ID }]
+        // Broker 1 has the session, but not the new partition.
+        one.answer(no_work(0))
+        assert taken(mut c) is .Ok(_)
+        c.coordinator = .Some(address_of(2))
+        c.member.heartbeat_at = 0
+        two.answer(assigned(3, [1]))
+        let denied = metadata_with(NO_TOPIC_ID, [1, 2])
+        denied[51] = TOPIC_AUTHORIZATION_FAILED.to_u8()
+        one.answer(denied)
+        assert taken(mut c) == .Err(PollError {
+            error: .Broker(TOPIC_AUTHORIZATION_FAILED),
+            partition: .Some(PartitionPosition { topic: "t", partition: 1, offset: -1 }),
+        })
+        // This problem stays, so the session of broker 1 is not necessary.
+        assert c.cluster.peers.len() == 1 && c.cluster.peers[0].address == address_of(2)
+    }
+}
+
+test "close does not use a connection with an old login for the group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let answer = work(0, 10, 1)?
+        let c = share_consumer([0])
+        let one = fake_broker(mut c.cluster, 1) catch { e => { c.close(); fail e } }
+        defer one.close()
+        one.answer(answer)
+        assert taken(mut c) is .Ok(_)
+        c.cluster.peers[0].conn.login_until = 0
+        one.answer(saved([]))
+        c.close()
+        // The connection is only good for its locks. There is no other one to leave the group.
+        assert one.requests()?.len() <= 2
     }
 }
 
@@ -1102,6 +1204,16 @@ test "open joins the share group" {
         let sent = one.requests()?
         assert sent.len() == 5 && sent[0] == metadata_request() && sent[2] == share_heartbeat_of(JOIN)
         assert c.member.epoch == 1
+
+        // The user lost the permission for the topic after this. Kafka sends only its name.
+        let denied = metadata_with(NO_TOPIC_ID, [1, 1])
+        denied[51] = TOPIC_AUTHORIZATION_FAILED.to_u8()
+        one.answer(denied)
+        assert taken(mut c) == .Err(PollError {
+            error: .Broker(TOPIC_AUTHORIZATION_FAILED),
+            partition: .Some(PartitionPosition { topic: "t", partition: 1, offset: -1 }),
+        })
+        c.valid_until = 0
 
         // The first poll finds the leader.
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
