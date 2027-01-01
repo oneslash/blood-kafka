@@ -458,8 +458,8 @@ test "the group changes again during the join" {
 
 test "poll fails if Kafka does not let the member join" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        // No common way, a wrong session timeout, no permission, an unknown version, a full group, or no new ID.
-        for code in [23i16, 26, 30, UNSUPPORTED_VERSION, 81, MEMBER_ID_REQUIRED] {
+        // A wrong session timeout, no permission, an unknown version, a full group, or no new ID.
+        for code in [26i16, 30, UNSUPPORTED_VERSION, 81, MEMBER_ID_REQUIRED] {
             let c = classic(JOIN, [])
             defer c.close()
             let one = fake_broker(mut c.cluster, 1)?
@@ -711,34 +711,68 @@ test "Kafka does not have the new way, or not for this group" {
 
 test "the group does not have the old way any more" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        let c = classic(JOIN, [])
-        defer c.close()
-        let one = fake_broker(mut c.cluster, 1)?
-        defer one.close()
-        one.answer(join_refused(INCONSISTENT_GROUP_PROTOCOL))
-        assert poll_summary(mut c) == .Err(.Broker(INCONSISTENT_GROUP_PROTOCOL))
-        assert !c.only_classic && c.member.id.is_empty()
-        // The next `poll` joins in the new way.
-        one.answer(coordinator_is(1))
-        one.answer(refused(COORDINATOR_LOAD_IN_PROGRESS))
-        let _ = poll_summary(mut c)
-        assert keys_of(one)?[0..3] == [JOIN_GROUP, FIND_COORDINATOR, CONSUMER_GROUP_HEARTBEAT]
-        assert !c.member.is_classic
-        c.member.epoch = JOIN
-        c.member.id = ""
-    }
-}
-
-test "a broker that does not work cannot stop the join for longer than the timeout" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        // No answer with the ID of a new member, and the answer of a member with an ID starts and then stops.
-        for (id, started) in [("", 0u64), ("member-a", 4)] {
+        for id in ["member-a", ""] {
             let c = classic(JOIN, [])
             defer c.close()
             c.member.id = id.clone()
             let one = fake_broker(mut c.cluster, 1)?
             defer one.close()
+            one.answer(join_refused(INCONSISTENT_GROUP_PROTOCOL))
+            // Kafka can still have the old member.
+            if !id.is_empty() { one.answer(classic_code(0, LEAVE_GROUP)) }
+            assert poll_summary(mut c) == .Err(.Broker(INCONSISTENT_GROUP_PROTOCOL))
+            assert !c.only_classic && c.member.id.is_empty()
+            let sent = one.requests()?
+            assert sent[0] == join_request(id)
+            assert if id.is_empty() { sent.len() == 1 } else { sent.len() == 2 && sent[1] == leave_request() }
+
+            // The next `poll` joins in the new way.
+            one.answer(coordinator_is(1))
+            one.answer(assigned(2, [0]))
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(offsets_answer(OFFSET_FETCH, [(0, 0, 7)]))
+            one.answer(fetched([(0, 0, records_from(7, 1)?)]))
+            assert poll_summary(mut c) == .Ok([(0, 7, 1)])
+            assert keys_of(one)? == [FIND_COORDINATOR, CONSUMER_GROUP_HEARTBEAT, METADATA, OFFSET_FETCH, FETCH]
+            assert !c.member.is_classic && c.member.id.len() == 32
+            c.member.epoch = JOIN
+        }
+    }
+}
+
+test "the group has neither of the two ways for this consumer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = sharing(.Earliest, [])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        // For example a share group, or a group whose members have no common way to share the partitions.
+        for n in 0..2u64 {
+            c.member.epoch = JOIN
+            c.member.heartbeat_at = 0
+            if n > 0 { one.answer(coordinator_is(1)) }
+            one.answer(refused(GROUP_ID_NOT_FOUND))
+            one.answer(join_refused(INCONSISTENT_GROUP_PROTOCOL))
+            assert poll_summary(mut c) == .Err(.Broker(INCONSISTENT_GROUP_PROTOCOL))
+            let keys = keys_of(one)?
+            assert keys[n..] == [CONSUMER_GROUP_HEARTBEAT, JOIN_GROUP]
+        }
+    }
+}
+
+test "a broker that does not work cannot stop the join for longer than the timeout" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // No answer with the ID of a new member, or its start comes late. And the answer of a member with an ID starts
+        // and then stops.
+        for (id, started, late_ms) in [("", 0u64, 0u64), ("", 4, 900), ("member-a", 4, 0)] {
+            let c = classic(JOIN, [])
+            defer c.close()
+            c.member.id = id.clone()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: late_ms * 1_000_000 })
             answer_with(one.fd, b"\x00\x00\x01\x00"[0..started])
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
             let before = std.sys.Clock.now()
             let got: Option<Error> = try {
                 c.follow_group(deadline_after(20_000))?
@@ -746,6 +780,26 @@ test "a broker that does not work cannot stop the join for longer than the timeo
             assert got == .Some(.TimedOut) && std.sys.Clock.now() - before == 1_000_000_000
             c.member.id = ""
         }
+    }
+}
+
+test "the time to find the coordinator is not a part of the wait for the ID" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(JOIN, [])
+        defer c.close()
+        c.member.id = ""
+        c.coordinator = .None
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 900_000_000 })
+        one.answer(coordinator_is(1))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 1_800_000_000 })
+        one.answer(join_refused(MEMBER_ID_REQUIRED, "member-a"))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert c.follow_group(deadline_after(20_000))? is .None
+        assert std.sys.Clock.now() == 1_800_000_000 && c.member.id == "member-a"
+        assert keys_of(one)? == [FIND_COORDINATOR, JOIN_GROUP, JOIN_GROUP]
+        c.member.id = ""
     }
 }
 

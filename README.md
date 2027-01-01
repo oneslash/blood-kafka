@@ -303,7 +303,7 @@ but the old way has some differences:
   after the other.
 - On Kafka 4, somebody can forbid groups with both ways (`group.consumer.migration.policy` of the brokers). Then a
   consumer also uses the old way while the group has consumers in the old way. If the group already has the new way, a
-  consumer that is still in the old way gets `Broker(23)` one time, and the next `poll` joins in the new way.
+  consumer that is still in the old way gets `Broker(23)` one time, and then `poll` joins in the new way.
 
 ## Share groups
 

@@ -1475,7 +1475,7 @@ fn Consumer.leave(mut c: Consumer, until: u64)
     } }
 }
 
-priv fn Consumer.leave_once(mut c: Consumer, until: u64)
+fn Consumer.leave_once(mut c: Consumer, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {

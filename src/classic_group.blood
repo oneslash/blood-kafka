@@ -305,9 +305,11 @@ fn Consumer.join(mut c: Consumer, until: u64) -> bool
     let .Some(joining) = c.joining else { fail .Closed }
     let .Some(i) = c.cluster.waiting() else { fail .Closed }
     // Kafka gives a new member its ID at once.
-    let wait_until = if c.member.id.is_empty() { joining.sent.deadline } else { std.sys.Clock.now() }
+    let is_new = c.member.id.is_empty()
+    let wait_until = if is_new { joining.sent.deadline } else { std.sys.Clock.now() }
+    let end = if is_new { joining.sent.deadline } else { until }
     let answer: Result<Option<Vec<u8>>, Error> = try {
-        .Ok(c.cluster.peers[i].conn.receive_until(joining.sent, wait_until, until)?)
+        .Ok(c.cluster.peers[i].conn.receive_until(joining.sent, wait_until, end)?)
     } catch { e => .Err(e) }
     if answer is .Ok(.None) { return true }
     c.stop_joining()
@@ -355,24 +357,20 @@ priv fn Consumer.send_join(mut c: Consumer, until: u64)
 {
     let w = std.bytes.Bytes.new()
     write_join_group(mut w, c.group.clone() ?? "", c.member.id, c.topic_names())
-    let give_up_at = if c.member.id.is_empty() {
-        std.num.min(deadline_after(c.cluster.config.timeout_ms.to_u64()), until)
-    } else {
-        deadline_after(JOIN_MS)
-    }
-    c.send_and_wait(JOIN_GROUP, 9, w, JOIN, give_up_at, until)?
+    c.send_and_wait(JOIN_GROUP, 9, w, JOIN, until)?
 }
 
-/// Sends a request that Kafka answers only after the other members did something.
+/// Sends a request that Kafka answers only after the other members did something. But a member without an ID gets its
+/// answer at once.
 priv fn Consumer.send_and_wait(
-    mut c: Consumer, api_key: i16, version: i16, body: std.bytes.Bytes, generation: i32, give_up_at: u64, until: u64,
+    mut c: Consumer, api_key: i16, version: i16, body: std.bytes.Bytes, generation: i32, until: u64,
 )
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let i = c.member_peer(until)?
     let sent = c.cluster.peers[i].conn.send_question(api_key, version, body.view_of())?
-    sent.deadline = give_up_at
+    if !c.member.id.is_empty() { sent.deadline = deadline_after(JOIN_MS) }
     c.cluster.peers[i].is_waiting = true
     c.joining = .Some(Joining { sent, sent_at: std.sys.Clock.now(), generation })
 }
@@ -389,7 +387,9 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until:
         return
     }
     if joined.error_code == INCONSISTENT_GROUP_PROTOCOL {
-        // The group can have the new way now, so the next try looks for it again.
+        // The group can have the new way now, so the next try looks for it again, with another ID. Kafka can still have
+        // the old member with its partitions.
+        if !c.member.id.is_empty() { c.leave_once(end_of_try(until)) ?? () }
         c.only_classic = false
         c.member.id = ""
     }
@@ -406,7 +406,7 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until:
     }
     let w = std.bytes.Bytes.new()
     write_sync_group(mut w, c.group.clone() ?? "", joined.generation, joined.id, all)
-    c.send_and_wait(SYNC_GROUP, 5, w, joined.generation, deadline_after(JOIN_MS), until)?
+    c.send_and_wait(SYNC_GROUP, 5, w, joined.generation, until)?
 }
 
 fn Consumer.use_sync(mut c: Consumer, frame: [u8], joining: Joining) fails { Error } {
