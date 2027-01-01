@@ -135,6 +135,8 @@ priv struct Position {
     used: bool = false,
     /// The end of the partition in the last answer, or `NO_OFFSET`.
     end: i64 = NO_OFFSET,
+    /// The last answer of this leader says that it is not the leader, or that it cannot answer now.
+    refused: bool = false,
 }
 
 priv fn key_of(p: Position) -> GroupPartition { GroupPartition { topic_id: p.topic.id, partition: p.partition } }
@@ -185,8 +187,6 @@ pub linear struct Consumer {
     priv retry: bool,
     /// When to get new metadata.
     priv valid_until: u64,
-    /// The last `poll` needed new metadata, but no broker did read requests then.
-    priv metadata_is_late: bool = false,
     /// Without `network`.
     priv stats: ConsumerStats = ConsumerStats {},
 }
@@ -276,7 +276,7 @@ fn Consumer.close_until(move c: Consumer, until: u64)
         save_all_at: _, max_records_bytes: _, isolation: _, share: _, member: _, first_partitions: _, group_fails_at: _,
         group_try_at: _, removed: _, lost_progress: _,
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
-        retry: _, valid_until: _, metadata_is_late: _, stats: _,
+        retry: _, valid_until: _, stats: _,
     } = move c
     cluster.close()
 }
@@ -339,26 +339,28 @@ priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> V
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { PollError }
 {
-    // No leader reads a request now, because this client is over a limit. This is not a problem.
-    let quiet = c.quiet_until()
-    sleep_until(std.num.min(quiet, wait_until))
-    if std.tasks.scope_cancelled() { fail PollError { error: .Closed, partition: .None } }
-    if std.sys.Clock.now() < quiet { return [] }
-
-    let was_late = c.metadata_is_late
-    if was_late {
-        c.metadata_is_late = false
-        c.refresh(until) catch { e => c.report(e, .None) }
+    while true {
+        let quiet = c.quiet_until()
+        sleep_until(std.num.min(quiet, std.num.min(c.valid_until, wait_until)))
+        if std.tasks.scope_cancelled() { fail PollError { error: .Closed, partition: .None } }
+        let now = std.sys.Clock.now()
+        if now >= quiet { break }
+        // No leader reads a request now, because this client is over a limit. This is not a problem.
+        if now < c.valid_until { return [] }
+        // But a partition can get another leader in this time. This leaves time for the requests to it.
+        let time = until - c.timeout_ns() / 4 * 3
+        let done: Result<(), Error> = try { .Ok(c.refresh(time)?) } catch { e => .Err(e) }
+        if done is .Err(_) {
+            c.stats.problems += 1
+            c.valid_until = deadline_after(TRY_AGAIN_MS)
+        }
     }
+
     c.retry = std.sys.Clock.now() >= c.valid_until
     let records: Vec<PartitionRecords> = []
     // A leader that does not answer leaves time to find the new one.
     c.poll_once(mut records, wait_until, until - c.timeout_ns() / 2)
-    if c.retry && !c.cluster.can_ask() {
-        // No broker can answer now, so the next `poll` starts with new metadata. If this does not help, it fails.
-        c.metadata_is_late = true
-        if !was_late && c.problem is .Some(p) && can_retry(p.error) { c.problem = .None }
-    } else if c.retry {
+    if c.retry {
         c.problem = .None
         try {
             c.refresh(until)?
@@ -737,7 +739,17 @@ priv fn Consumer.refresh(mut c: Consumer, until: u64)
         } }
         c.add(move positions)
     }
-    c.valid_until = deadline_after(METADATA_MAX_AGE_MS)
+    c.valid_until = deadline_after(if c.has_old_leader() { TRY_AGAIN_MS } else { METADATA_MAX_AGE_MS })
+}
+
+/// A leader refused the last request, and it is still the leader in the new metadata, so this metadata can be old. If
+/// the leader reads requests, its next answer shows this. If not, only newer metadata does.
+priv fn Consumer.has_old_leader(mut c: Consumer) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    for i in 0..c.positions.len() {
+        let id = c.positions[i].leader
+        if c.positions[i].refused && c.cluster.leader_quiet_until(id) > std.sys.Clock.now() { return true }
+    }
+    false
 }
 
 /// The partitions that a topic got after `open`. With `share`, Kafka tells us about them in a heartbeat.
@@ -790,7 +802,9 @@ priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) {
                 c.positions[i].used = false
                 c.positions[i].end = NO_OFFSET
             }
-            c.positions[i].leader = leader_of(t, c.positions[i].partition)?
+            let leader = leader_of(t, c.positions[i].partition)?
+            if leader != c.positions[i].leader { c.positions[i].refused = false }
+            c.positions[i].leader = leader
             c.positions[i].no_leader = .Broker(LEADER_NOT_AVAILABLE)
         } catch { e => {
             c.positions[i].leader = -1
@@ -987,6 +1001,7 @@ priv fn Consumer.use_response(mut c: Consumer, leader: i32, f: FetchResponse, mu
             let p = f.topics[t].partitions[n]
             let i = answered[next]
             next += 1
+            c.positions[i].refused = p.error_code != 0 && is_partition_moving(.Broker(p.error_code))
             if p.error_code != 0 {
                 // The next try uses `start`.
                 if p.error_code == OFFSET_OUT_OF_RANGE { c.positions[i].offset = NO_OFFSET }

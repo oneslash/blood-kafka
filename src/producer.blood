@@ -99,8 +99,10 @@ priv struct Batch {
     done: bool,
     /// The next try is a new try.
     tried: bool = false,
-    /// The last try did not send it, because the leader did not read requests then. New metadata does not help.
+    /// The last try did not send it, because the leader did not read requests then.
     leader_is_quiet: bool = false,
+    /// After a problem, the new metadata can still have the old leader. This is when to ask again if that one is quiet.
+    ask_at: u64 = NO_LIMIT,
 }
 
 /// An open producer. Close it with `close`.
@@ -464,8 +466,9 @@ fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     fails { Error }
 {
     let names: Vec<str> = []
-    for b in batches {
-        if b.done || b.leader_is_quiet { continue }
+    for b in mut batches {
+        if b.done || (b.leader_is_quiet && std.sys.Clock.now() < b.ask_at) { continue }
+        b.ask_at = deadline_after(TRY_AGAIN_MS)
         if !names.contains(b.topic.name) { names.push(b.topic.name.clone()) }
     }
     if names.is_empty() { return }
@@ -474,7 +477,9 @@ fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>, until: u64)
         if batches[i].done || !names.contains(batches[i].topic.name) { continue }
         try {
             let t = topic_metadata(m, batches[i].topic.name)?
-            batches[i].leader = leader_of(t, batches[i].partition)?
+            let leader = leader_of(t, batches[i].partition)?
+            if leader != batches[i].leader { batches[i].ask_at = NO_LIMIT }
+            batches[i].leader = leader
             if batches[i].topic != t.topic {
                 // In a transaction, only `abort` can get the new epoch that this needs.
                 if p.transaction.is_used() { batches[i].done = true } else { batches[i].use_new_topic(t.topic) }
@@ -530,7 +535,8 @@ fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
         }
         b.leader_is_quiet = quiet.contains(b.leader)
         if b.leader_is_quiet {
-            b.failed(.TimedOut, false)
+            // The problem of an earlier try says more.
+            if !b.tried { b.failed(if std.tasks.scope_cancelled() { .Closed } else { .TimedOut }, false) }
             continue
         }
         if b.tried { p.stats.retries += 1 }
