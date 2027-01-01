@@ -21,7 +21,7 @@ pub struct GroupOffsetResult {
     /// if it has members.
     ///
     /// After `Broker(-1)`, `Broker(7)`, `Broker(15)` or `Broker(16)`, Kafka can have made the change. For a share
-    /// group, also after `Broker(14)`.
+    /// group, also after `Broker(13)` or `Broker(14)`.
     pub error: Option<Error>,
 }
 
@@ -152,15 +152,10 @@ fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset], cha
         match found {
             .Ok(i) => {
                 a.cluster.peers[i].conn.until = until
-                let group_code: i16 = 0
                 let answers = match change {
                     .Save => a.cluster.peers[i].conn.offset_commit(group, .None, wanted)?,
                     .Delete => a.cluster.peers[i].conn.offset_delete(group, wanted)?,
-                    .SaveShare => {
-                        let (code, all) = a.cluster.peers[i].conn.set_share_offsets(group, wanted)?
-                        group_code = code
-                        all
-                    }
+                    .SaveShare => a.cluster.peers[i].conn.set_share_offsets(group, wanted)?,
                     .DeleteShare => a.cluster.peers[i].conn.delete_share_offsets(group, wanted)?,
                 }
                 let results = offset_results(wanted, answers)?
@@ -169,11 +164,9 @@ fn Admin.change_offsets(mut a: Admin, group: str, wanted: [PartitionOffset], cha
                     .Save | .Delete => results.find_index({ r =>
                         r.error is .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS | NOT_COORDINATOR))
                     }) is .Some(_),
-                    // Only the code for the group. The same codes for a partition are from another broker, which has
-                    // the offsets, so Kafka already started the change.
-                    .SaveShare => group_code == COORDINATOR_LOAD_IN_PROGRESS || group_code == NOT_COORDINATOR,
-                    // Kafka can use these codes after it deleted the offsets, also for the group.
-                    .DeleteShare => false,
+                    // Another broker has the offsets of share groups, and the coordinator can use these codes after
+                    // this broker made the change.
+                    .SaveShare | .DeleteShare => false,
                 }
                 for n in 0..answered.len() {
                     results[n].error = error_of_change(answered[n].error, results[n].error, change)

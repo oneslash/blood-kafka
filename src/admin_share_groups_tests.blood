@@ -217,6 +217,8 @@ test "errors for the offsets of a share group" {
         // A partition that is there two times, or that cannot exist.
         for wrong in [
             share_progress(1, 0, [("t", 1, 5, 0, 0), ("u", 0, 5, 0, 0), ("t", 1, 6, 0, 0)]),
+            share_progress(1, 0, [("t", 1, 5, 0, NOT_LEADER), ("t", 1, 6, 0, 0)]),
+            share_progress(1, NOT_COORDINATOR, [("t", 1, 5, 0, 0), ("t", 1, 6, 0, 0)]),
             share_progress(1, 0, [("t", -1, 5, 0, 0)]),
         ] {
             one.answer(coordinators([("g", 1, 0)]))
@@ -343,7 +345,7 @@ test "delete the offsets of a share group" {
     }
 }
 
-test "new tries to change a share group" {
+test "a change of a share group is sent one time" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let a = admin()
         defer a.close()
@@ -351,23 +353,15 @@ test "new tries to change a share group" {
         defer one.close()
         let two = fake_broker(mut a.cluster, 2)?
         defer two.close()
-        for code in [COORDINATOR_LOAD_IN_PROGRESS, NOT_COORDINATOR] {
-            // The coordinator did not start the change.
-            one.answer(coordinators([("g", 1, 0)]))
-            one.answer(share_set(code, []))
-            one.answer(coordinators([("g", 2, 0)]))
-            two.answer(share_set(0, [("t", 0, 0)]))
-            assert a.set_share_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, 0)]
-            assert one.requests()?.len() == 3 && two.requests()?.len() == 1
-
-            // The same code for a partition: the change can be done, so there is no new try.
-            one.answer(coordinators([("g", 1, 0)]))
-            one.answer(share_set(0, [("t", 0, code), ("t", 1, 0)]))
-            let results = a.set_share_group_offsets("g", [at("t", 0, 5), at("t", 1, 5)])?
-            assert results == [change("t", 0, code), change("t", 1, 0)]
-            assert one.requests()?.len() == 2
-
-            // A delete can be done with both, so it is never sent again.
+        // Kafka can have made the change with these codes, for the group and also for a partition or a topic.
+        for code in [NETWORK_EXCEPTION, COORDINATOR_LOAD_IN_PROGRESS, NOT_COORDINATOR] {
+            for (answer, other) in [(share_set(code, []), code), (share_set(0, [("t", 0, code), ("t", 1, 0)]), 0)] {
+                one.answer(coordinators([("g", 1, 0)]))
+                one.answer(answer)
+                let results = a.set_share_group_offsets("g", [at("t", 0, 5), at("t", 1, 5)])?
+                assert results == [change("t", 0, code), change("t", 1, other)]
+                assert one.requests()?.len() == 2 && two.requests()?.is_empty()
+            }
             for answer in [share_deleted(code, []), share_deleted(0, [("t", code)])] {
                 one.answer(coordinators([("g", 1, 0)]))
                 one.answer(answer)
@@ -375,23 +369,12 @@ test "new tries to change a share group" {
                 assert one.requests()?.len() == 2 && two.requests()?.is_empty()
             }
         }
-        // After 16, the first broker can have made the change. The new try must not hide this.
-        for (code, result) in [
-            (NON_EMPTY_GROUP, NOT_COORDINATOR),
-            (GROUP_ID_NOT_FOUND, NOT_COORDINATOR),
-            (REQUEST_TIMED_OUT, REQUEST_TIMED_OUT),
-        ] {
-            one.answer(coordinators([("g", 1, 0)]))
-            one.answer(share_set(NOT_COORDINATOR, []))
-            one.answer(coordinators([("g", 1, 0)]))
-            one.answer(share_set(code, []))
-            assert a.set_share_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, result)]
-        }
-        one.answer(coordinators([("g", 1, 0)]))
-        one.answer(share_set(NOT_COORDINATOR, []))
-        one.answer(coordinators([("g", 1, 0)]))
-        one.answer(share_set(0, [("t", 0, UNKNOWN_TOPIC_OR_PARTITION)]))
-        assert a.set_share_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, NOT_COORDINATOR)]
+        // A new try to find the coordinator is safe. It asks the next broker.
+        one.answer(coordinators([("g", 1, COORDINATOR_NOT_AVAILABLE)]))
+        two.answer(coordinators([("g", 2, 0)]))
+        two.answer(share_set(0, [("t", 0, 0)]))
+        assert a.set_share_group_offsets("g", [at("t", 0, 5)])? == [change("t", 0, 0)]
+        assert one.requests()?.len() == 1 && two.requests()?.len() == 2
     }
 }
 
