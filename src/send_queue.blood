@@ -53,6 +53,8 @@ pub struct SendQueue {
     priv stats: std.sync.Mutex<ProducerStats>,
     /// For `run`.
     priv new_login: std.sync.Mutex<Option<Login>>,
+    /// The producer was opened with a login.
+    priv has_login: bool,
 }
 
 /// Fails with `InvalidInput`, and closes the producer, if it has a `transactional_id`: the queue does not know
@@ -74,6 +76,7 @@ pub fn SendQueue.new(move producer: Producer, config: SendQueueConfig) -> SendQu
         first_in_line: std.sync.Semaphore.new(1),
         stats: std.sync.Mutex.new(producer.stats()),
         new_login: std.sync.Mutex.new(.None),
+        has_login: producer.cluster.config.login is .Some(_),
     }
     match q.producer.try_send(move producer) {
         .Ok(_) => {}
@@ -87,7 +90,7 @@ pub fn SendQueue.new(move producer: Producer, config: SendQueueConfig) -> SendQu
 pub fn SendQueue.close(move q: SendQueue)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
-    let SendQueue { producer, items, max_bytes: _, free: _, first_in_line: _, stats, new_login } = move q
+    let SendQueue { producer, items, max_bytes: _, free: _, first_in_line: _, stats, new_login, has_login: _ } = move q
     let _ = std.sync.Mutex.into_inner(move stats)
     let _ = std.sync.Mutex.into_inner(move new_login)
     std.sync.Channel.close_drain(move items) { move item =>
@@ -135,6 +138,7 @@ pub fn SendQueue.stats(q: SendQueue) -> SendQueueStats {
 
 /// Same as `Producer.set_login`. Each task can call it at any time. `run` uses the login for its next requests.
 pub fn SendQueue.set_login(q: SendQueue, login: Login) fails { Error } {
+    if !q.has_login { fail .InvalidInput }
     check_login(login)?
     q.new_login.with { mut next => next = .Some(login.clone()) }
 }

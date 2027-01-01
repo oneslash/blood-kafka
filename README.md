@@ -1067,8 +1067,9 @@ login: .Some(kafka.Login { mechanism: .OAuthBearer, password: std.Redacted.new(t
 - A token is only good for some time. Get a new one before 80% of this time is over, and give it to each client:
   `consumer.set_login(login)`. This sends nothing. The open connections use it for their next login.
 - `Consumer`, `ShareConsumer`, `Producer`, `SendQueue`, `Admin` and `Connection` have `set_login`. It also works for a
-  new password.
-- After the end of the token, requests fail with `Broker(58)` until the client has a new one.
+  new password, but not for a client that was opened without a login.
+- After the end of the token, requests fail with `Broker(58)` until the client has a new one. A `Connection` is not
+  usable after this error, so connect again.
 - Some services need more names and values, for example `logicalCluster`. Put them in `extensions`.
 
 ## More control

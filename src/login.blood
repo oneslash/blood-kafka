@@ -8,8 +8,8 @@ priv const SASL_AUTHENTICATION_FAILED: i16 = 58
 /// 30 days. A larger number from the broker must not cause an overflow.
 priv const MAX_LIFETIME_MS: u64 = 2_592_000_000
 
-/// A wrong user name, password or token fails with `.Broker(58)`. An empty user name, or text that the mechanism cannot
-/// send, is `InvalidInput`.
+/// A wrong user name, password or token fails with `.Broker(58)`. Text that the mechanism cannot send is
+/// `InvalidInput`. So is an empty user name, or a user name for `.OAuthBearer`.
 ///
 /// Kafka can limit the time of a login (`connections.max.reauth.ms`), and a login with a token ends with the token. If
 /// this time is almost over, the client logs in
@@ -143,14 +143,19 @@ priv fn Connection.oauth_bearer(mut c: Connection, token: str, extensions: [(str
 /// keeps its login until this time is almost over.
 ///
 /// Kafka does not allow another user or another mechanism on an open connection. Then the next login fails, and you
-/// must connect again. Fails with `InvalidInput` if Kafka cannot use the login, and then nothing changes.
-pub fn Connection.set_login(mut c: Connection, move login: Login) fails { Error } {
+/// must connect again.
+///
+/// Fails with `InvalidInput` if Kafka cannot use the login, or if the connection was opened without one. Then nothing
+/// changes.
+pub fn Connection.set_login(mut c: Connection, login: Login) fails { Error } {
+    if c.login is .None { fail .InvalidInput }
     check_login(login)?
-    c.login = .Some(move login)
+    c.login = .Some(login.clone())
 }
 
 /// For all connections, also for the new ones.
 fn Cluster.set_login(mut c: Cluster, login: Login) fails { Error } {
+    if c.config.login is .None { fail .InvalidInput }
     check_login(login)?
     c.config.login = .Some(login.clone())
     for i in 0..c.peers.len() { c.peers[i].conn.login = .Some(login.clone()) }
@@ -160,14 +165,18 @@ fn Cluster.set_login(mut c: Cluster, login: Login) fails { Error } {
 /// The open connections use it for their next login, and new connections at once.
 ///
 /// With another user or another mechanism, the open connections keep the old one until their login ends, and then the
-/// client connects again. Fails with `InvalidInput` if Kafka cannot use the login, and then nothing changes.
+/// client connects again.
+///
+/// Fails with `InvalidInput` if Kafka cannot use the login, or if the client was opened without one. Then nothing
+/// changes.
 pub fn Producer.set_login(mut p: Producer, login: Login) fails { Error } { p.cluster.set_login(login)? }
 
 /// Same as `Producer.set_login`.
 pub fn Consumer.set_login(mut c: Consumer, login: Login) fails { Error } { c.cluster.set_login(login)? }
 
-/// Same as `Producer.set_login`. With another user or another mechanism, a new connection loses the locks of the
-/// records, so call `commit` before it.
+/// Same as `Producer.set_login`. But do not use it for another user or another mechanism: when the old login ends, the
+/// consumer loses the locks of its records with the old connection, so `commit` fails, and other consumers get them
+/// again. Close this consumer and open a new one.
 pub fn ShareConsumer.set_login(mut c: ShareConsumer, login: Login) fails { Error } { c.cluster.set_login(login)? }
 
 /// Same as `Producer.set_login`.

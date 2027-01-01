@@ -165,20 +165,72 @@ test "each client can get a new token" {
         let new = token_login("new")
         let p = producer([1, 2])
         defer p.close()
+        p.cluster.config.login = .Some(token_login("old"))
         p.set_login(new)?
         let c = consumer(.Latest, .None)
         defer c.close()
+        c.cluster.config.login = .Some(token_login("old"))
         c.set_login(new)?
         let s = share_consumer([0])
         defer s.close()
+        s.cluster.config.login = .Some(token_login("old"))
         s.set_login(new)?
         let a = admin()
         defer a.close()
+        a.cluster.config.login = .Some(token_login("old"))
         a.set_login(new)?
         assert p.cluster.config.login is .Some(l) && l.password.expose() == "new"
         assert c.cluster.config.login is .Some(l) && l.password.expose() == "new"
         assert s.cluster.config.login is .Some(l) && l.password.expose() == "new"
         assert a.cluster.config.login is .Some(l) && l.password.expose() == "new"
+    }
+}
+
+test "a client without a login cannot get one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let new = token_login("new")
+        let c = two_brokers()
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let q = SendQueue.new(producer([1, 2]), SendQueueConfig {})?
+        defer q.close()
+        for n in 0..3 {
+            let error: Option<Error> = try {
+                match n { 0 => c.set_login(new)?, 1 => c.peers[0].conn.set_login(new)?, _ => q.set_login(new)? }
+                .None
+            } catch { e => .Some(e) }
+            assert error == .Some(.InvalidInput)
+        }
+        assert c.config.login is .None && c.peers[0].conn.login is .None
+    }
+}
+
+test "the queue gets a new token while it runs" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        ends_login(mut p.cluster, 0, 50)
+        // The function for the first record sets the login. The other record needs a second round.
+        one.answer(produced(TOPIC_ID, [(0, 10, -1), (1, NOT_LEADER, -1)]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 60_000_000 })
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.accept_login(.Plain, 0) catch { e => { p.close(); fail e } }
+        one.answer(produced(TOPIC_ID, [(1, 0, 10)]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        let q = SendQueue.new(move p, SendQueueConfig {})?
+        defer q.close()
+        push_all(q, values(["a", "b"]))?
+        q.finish()
+        let errors: Vec<Error> = []
+        q.run { move _, e => {
+            errors.push(e)
+            q.set_login(token_login("new")) catch { e => errors.push(e) }
+        } }
+        assert errors == [.Broker(10)]
+        let sent = one.requests()?
+        assert sent.len() == 5 && contains(sent[3].1, "auth=Bearer new\x01")
     }
 }
 
