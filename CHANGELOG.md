@@ -11,9 +11,16 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 - **Add and remove controllers:** `Admin.add_voter` makes a controller a voter of the cluster, and `Admin.remove_voter` removes one, for example because its computer is broken. This needs Kafka 3.9 or newer. See "Add and remove controllers" in the README.
 - **Consumer groups with Kafka 3:** `ConsumerConfig.share_partitions` also works with Kafka 3.8 and 3.9, and with a Kafka 4 cluster where the new group protocol is turned off. Before, `open` failed there. Your code does not change, but these clusters stop all consumers of a group for a moment if one comes or goes. Java consumers with default settings can be in the same group. See "Share the partitions of a group" in the README.
 
+### Changed
+
+- `Admin.set_group_offsets` and `Admin.delete_group_offsets` do not send a change again after `Broker(16)`. Before, a new try could replace or delete an offset that a consumer saved after the first one. Now you get this error if the group moves to another broker at this moment.
+- `Admin.delete_records` with `offset: .None` does not send the request again after an answer from the leader. Before, a new try could also delete records that came later. Now you can get `Broker(6)` if the leader moves at this moment. With an offset, there is still a new try, but not if somebody deleted the topic and created it again. If the new try fails, you get an error that says that Kafka can have deleted the records. Before, you could get for example `Broker(1)`.
+
 ### Fixed
 
 - **Groups that Kafka 4 does not change to the new protocol:** a consumer with `share_partitions` now joins them with the old protocol. Before, `open` and `poll` failed with `Broker(69)`.
+- **Errors of `send`:** the docs of `SendResult.offset` say after which errors Kafka can have the records, for example after `Broker(-1)`. Before, they named only errors like `Closed` and `TimedOut`, so a program could send the same records again after another code.
+- `send` and `SendQueue` refuse an answer that has the same partition two times with `Malformed`. Before, they used the first result.
 - **Controllers as `hosts`:** if the `hosts` of an `Admin` are controllers, a change like `Admin.unregister_broker` now goes to the active controller. Before, it could go to another one, which refuses it each time.
 
 ## [0.5.0] - 2027-01-01

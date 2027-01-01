@@ -93,8 +93,8 @@ pub fn SendQueue.close(move q: SendQueue)
     std.sync.Channel.close_drain(move producer) { move p => p.close() }
 }
 
-/// Adds a record, and does not wait for Kafka. If Kafka does not store it, `run` calls its `failed`
-/// function, and the next `flush` fails.
+/// Adds a record, and does not wait for Kafka. If the record does not get an offset, `run` calls its `failed` function,
+/// and the next `flush` fails. After some errors, Kafka can have the record, see `SendResult.offset`.
 ///
 /// It waits while the queue is full. Fails with `Closed` after `finish`, or if `run` ended.
 pub fn SendQueue.push(q: SendQueue, move record: ProducerRecord) fails { Error } {
@@ -103,7 +103,8 @@ pub fn SendQueue.push(q: SendQueue, move record: ProducerRecord) fails { Error }
 
 /// Adds a record, and waits until Kafka has it.
 ///
-/// After an error like `Closed` or `TimedOut`, you cannot know if Kafka has the record.
+/// After an error like `Closed`, `TimedOut` or `Broker(-1)`, you cannot know if Kafka has the record. See
+/// `SendResult.offset`.
 pub fn SendQueue.send(q: SendQueue, move record: ProducerRecord) -> Stored fails { Error } {
     q.ask(.Some(move record))?
 }
@@ -260,8 +261,8 @@ priv struct Sending {
 /// Sends the records of the queue until `finish`. Call it in its own task, and only one time. A second
 /// call returns at once.
 ///
-/// It calls `failed` for each record of `push` that Kafka did not store. After an error like `Closed` or
-/// `TimedOut`, Kafka can have the record. Do not call `push`, `send` or `flush` in this function,
+/// It calls `failed` with the error for each record of `push` that did not get an offset. After some errors, Kafka can
+/// have the record, see `SendResult.offset`. Do not call `push`, `send` or `flush` in this function,
 /// because they would wait for `run`.
 ///
 /// After a temporary problem, it tries again for `connection.timeout_ms`, with the same rules as

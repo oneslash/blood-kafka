@@ -9,7 +9,8 @@ priv const MAX_LIFETIME_MS: u64 = 2_592_000_000
 /// A wrong user name or password fails with `.Broker(58)`.
 ///
 /// Kafka can limit the time of a login (`connections.max.reauth.ms`). Then it closes the
-/// connection, and you must connect again. `Consumer`, `Producer` and `Admin` do this for you.
+/// connection, and you must connect again. `Consumer`, `ShareConsumer`, `Producer` and `Admin` do this for you. But a
+/// `ShareConsumer` loses its records then, and other consumers get them again.
 pub struct Login {
     pub mechanism: Mechanism,
     pub username: str,
