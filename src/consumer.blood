@@ -309,7 +309,9 @@ pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
         let group_error = c.update_group(share(until, 3))
         // Stop for the next request to the group.
         let step = if c.share { std.num.min(wait_until, c.group_at()) } else { wait_until }
-        let records = c.poll_leaders(step, until)?
+        // A slow broker must not stop the requests to the group for long.
+        let step_until = std.num.min(until, std.num.max(step, std.sys.Clock.now()) + c.timeout_ns())
+        let records = c.poll_leaders(step, step_until)?
         if group_error is .Some(error) {
             let problem = PollError { error, partition: .None }
             if records.is_empty() { fail problem }
@@ -361,14 +363,33 @@ priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> V
     // A leader that does not answer leaves time to find the new one.
     c.poll_once(mut records, wait_until, until - c.timeout_ns() / 2)
     if c.retry {
-        c.problem = .None
+        let old = c.problem.take()
         try {
             c.refresh(until)?
             c.poll_once(mut records, wait_until, until)
         } catch { e => c.report(e, .None) }
+        // The second try did not ask a leader that does not read requests now, so it says nothing about this problem.
+        if c.problem is .None && old is .Some(e) && c.is_lasting(e) { c.problem = .Some(move e) }
     }
     if records.is_empty() && c.problem.take() is .Some(e) { fail e }
     records
+}
+
+/// New metadata cannot solve this problem, and its leader does not read requests now.
+priv fn Consumer.is_lasting(mut c: Consumer, e: PollError) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    // After `OFFSET_OUT_OF_RANGE`, the next request uses another offset.
+    if is_partition_moving(e.error) || e.error == .Broker(OFFSET_OUT_OF_RANGE) { return false }
+    let quiet = match e.partition {
+        .Some(p) => match position_of(c.positions, p.topic, p.partition) {
+            .Some(i) => {
+                let id = c.positions[i].leader
+                c.cluster.leader_quiet_until(id)
+            }
+            .None => 0,
+        },
+        .None => c.quiet_until(),
+    }
+    quiet > std.sys.Clock.now()
 }
 
 /// When the first of the leaders reads the next request. This can be in the past.
@@ -868,6 +889,7 @@ priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64, until:
 {
     let i = c.cluster.leader(leader, until)?
     for r in c.offsets_at(i, leader, time)? {
+        c.positions[r.position].refused = r.error_code != 0 && is_partition_moving(.Broker(r.error_code))
         if r.error_code != 0 {
             c.report(.Broker(r.error_code), .Some(r.position))
         } else if r.offset < 0 {

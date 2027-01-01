@@ -452,6 +452,66 @@ test "the group gets its own connection if Kafka does not read the first one" {
     }
 }
 
+test "a question does not close the second connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = two_brokers()
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let two = fake_broker(mut c, 2)?
+        defer two.close()
+        let own = second_connection(mut c, 2)?
+        defer own.close()
+        for i in 0..2u64 { c.peers[i].conn.be_quiet(60_000) }
+        let start = std.sys.Clock.now()
+        // Any broker can answer.
+        for id in [1i32, 2] { assert c.question_peer(address_of(id), deadline_after(1000))? == 2 }
+        // Kafka can also let this one wait.
+        c.peers[2].conn.be_quiet(1500)
+        let error: Option<Error> = try {
+            let _ = c.metadata([], deadline_after(1000))?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.TimedOut) && ms_since(start) == 0
+        assert c.peers.len() == 3 && c.peers[2].is_second && c.stats.failed_connections == 0
+        own.answer(metadata_with(TOPIC_ID, [1, 1]))
+        let _ = c.metadata([], deadline_after(2000))?
+        assert ms_since(start) == 1500 && own.requests()?.len() == 1
+        // If it is closed, there is a new one.
+        c.peers[2].conn.usable = false
+        assert peer_error(mut c, address_of(2), true) == .Some(.HostNotFound) && c.peers.len() == 2
+    }
+}
+
+test "a question does not wait for a broker that is down" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        let c = two_brokers()
+        defer c.close()
+        let two = fake_broker(mut c, 2)?
+        defer two.close()
+        let own = second_connection(mut c, 2)?
+        defer own.close()
+        c.peers[0].conn.be_quiet(60_000)
+        let start = std.sys.Clock.now()
+        own.answer(metadata_with(TOPIC_ID, [1, 1]))
+        let _ = c.metadata([], deadline_after(1000))?
+        assert ms_since(start) == 0
+    }
+}
+
+test "Kafka gets less time for a change after a wait" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = two_brokers()
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        assert c.peers[0].conn.work_ms()? == 500
+        c.peers[0].conn.be_quiet(300)
+        assert c.peers[0].conn.work_ms()? == 350
+    }
+}
+
 test "the client opens the second connection" {
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks,
@@ -541,6 +601,90 @@ test "poll finds the new leader if the old one does not read" {
     }
 }
 
+test "poll keeps a lasting problem of a leader that then does not read" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The answer for the first partition, and the error that the program gets.
+        for (partition, code, want) in [
+            (0i32, 29i16, in_partition(.Broker(29), 0, 10)),
+            (9, 0, .Some(PollError { error: .Malformed, partition: .None })),
+            (0, NOT_LEADER, .None),
+            (0, OFFSET_OUT_OF_RANGE, .None),
+        ] {
+            let c = consumer(.Latest, .None)
+            defer c.close()
+            c.positions[1].leader = 1
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let own = second_connection(mut c.cluster, 1)?
+            defer own.close()
+            c.valid_until = 0
+            one.answer(throttled(fetched([(partition, code, []), (1, 0, [])]), 60_000))
+            own.answer(metadata_with(TOPIC_ID, [1, 1]))
+            assert poll_error(mut c) == want && own.requests()?.len() == 1
+        }
+        // If the leader reads again, its new answer counts.
+        let c = consumer(.Latest, .None)
+        defer c.close()
+        c.positions[1].leader = 1
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        c.valid_until = 0
+        one.answer(fetched([(0, 29, []), (1, 0, [])]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, [])]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1)]) && c.problem is .None
+    }
+}
+
+test "a question for an offset can show that the leader is old" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (code, again_ms) in [(NOT_LEADER, TRY_AGAIN_MS), (29i16, METADATA_MAX_AGE_MS)] {
+            let c = consumer(.Latest, .None)
+            defer c.close()
+            for i in 0..2u64 {
+                c.positions[i].leader = 1
+                c.positions[i].offset = NO_OFFSET
+            }
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let own = second_connection(mut c.cluster, 1)?
+            defer own.close()
+            one.answer(throttled(offsets_answer(LIST_OFFSETS, [(0, code, -1), (1, 0, 20)]), 60_000))
+            own.answer(metadata_with(TOPIC_ID, [1, 1]))
+            let _ = poll_error(mut c)
+            assert one.requests()?.len() == 1 && own.requests()?.len() == 1
+            assert c.valid_until == deadline_after(again_ms)
+        }
+    }
+}
+
+test "a slow question does not stop the heartbeats" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        let c = sharing(.Latest, [0])
+        defer c.close()
+        c.limits.max_wait_ms = 20_000
+        c.cluster.config.timeout_ms = 20_000
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let own = second_connection(mut c.cluster, 1)?
+        defer own.close()
+        c.cluster.peers[0].conn.be_quiet(60_000)
+        let start = std.sys.Clock.now()
+        c.member.heartbeat_at = deadline_after(5000)
+        c.valid_until = deadline_after(1000)
+        // Nobody can read this metadata, and broker 2 does not answer at all.
+        own.answer([])
+        own.answer(assigned(2, [0]))
+        own.answer(metadata_with(TOPIC_ID, [1, 1]))
+        for _ in 0..2 { own.answer(assigned(2, [0])) }
+        // The question ends after 10 seconds, and not after 25.
+        assert poll_summary(mut c) == .Ok([]) && ms_since(start) == 20_000
+        let asked = own.requests()?
+        assert asked.len() >= 4 && asked[0].0 == METADATA && asked[1] == heartbeat_of(2, [0]) && asked[2].0 == METADATA
+    }
+}
+
 test "poll asks for metadata again only if the old leader does not read" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         // The leader in the new metadata, and how long it does not read.
@@ -580,15 +724,12 @@ test "new metadata is not late after a slow answer" {
         own.answer(metadata_with(TOPIC_ID, [1, 1]))
         assert poll_summary(mut c) == .Ok([(0, 10, 1)]) && c.stats().problems == 1
         assert c.valid_until == deadline_after(METADATA_MAX_AGE_MS)
+        assert poll_error(mut c) == in_partition(.Broker(29), 1, 20)
         // A partition without a leader is a problem, and not the wait.
         own.answer(metadata_with(TOPIC_ID, [1, -1]))
         own.answer(metadata_with(TOPIC_ID, [1, -1]))
         c.valid_until = 0
-        let error: Option<Error> = try {
-            let _ = c.poll()?
-            .None
-        } catch { e => .Some(e.error) }
-        assert error == .Some(.Broker(LEADER_NOT_AVAILABLE)) && own.requests()?.len() == 3
+        assert poll_error(mut c) == in_partition(.Broker(LEADER_NOT_AVAILABLE), 1, 20) && own.requests()?.len() == 3
     }
 }
 

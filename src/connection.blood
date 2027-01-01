@@ -480,8 +480,9 @@ fn Connection.change_topics(mut c: Connection, api_key: i16, topics: [u8], mode:
 
 /// How long Kafka can work on a change. This leaves time for the answer.
 fn Connection.work_ms(c: Connection) -> u32 needs { std.sys.Clock } fails { Error } {
-    let now = std.sys.Clock.now()
-    let work_ms = ((std.num.max(c.deadline(0), now) - now) / 2_000_000).to_u32()
+    // The request can wait before the client sends it.
+    let start = std.num.max(std.sys.Clock.now(), c.quiet_until)
+    let work_ms = ((std.num.max(c.deadline(0), start) - start) / 2_000_000).to_u32()
     // Better no request than one without a known result.
     if work_ms == 0 { fail .TimedOut }
     work_ms
