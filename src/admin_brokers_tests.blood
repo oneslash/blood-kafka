@@ -300,20 +300,20 @@ test "a slow or an old connection before the settings of a broker" {
         std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
         assert settings_result(mut b, .Some(1)) == .Ok(both_settings())
 
-        // The login of broker 1 is over, so broker 2 gets both requests.
+        // The connection to broker 1 was idle for too long, so broker 2 gets both requests.
         let c = admin()
         defer c.close()
         let old = fake_broker(mut c.cluster, 1)?
         defer old.close()
         let new = fake_broker(mut c.cluster, 2)?
         defer new.close()
-        c.cluster.peers[0].conn.login_until = 1
+        c.cluster.peers[0].conn.idle_until = 1
         new.answer(metadata_with(TOPIC_ID, [1, 1]))
         new.answer(broker_answer("2", 0, "", 4, []))
         assert change_result(mut c, .Some(2)) == .Ok(.None)
         assert old.requests()?.is_empty() && new.requests()?.len() == 2
 
-        // The login of broker 2 ends while broker 1 answers. A change after this would have no known result.
+        // The connection to broker 2 gets too old while broker 1 answers. A change would have no known result.
         let d = admin()
         defer d.close()
         let first = fake_broker(mut d.cluster, 1)?
@@ -323,7 +323,7 @@ test "a slow or an old connection before the settings of a broker" {
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 100_000_000 })
         first.answer(metadata_with(TOPIC_ID, [1, 1]))
         std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
-        d.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 50_000_000
+        d.cluster.peers[1].conn.idle_until = std.sys.Clock.now() + 50_000_000
         second.answer(broker_answer("2", 0, "", 4, []))
         assert change_result(mut d, .Some(2)) is .Err(_) && second.requests()?.is_empty()
     }

@@ -272,16 +272,16 @@ test "delete the records of two topics" {
 
 test "a broker is not there to delete records" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        for login_ends in [true, false] {
+        for is_old in [true, false] {
             let a = admin()
             defer a.close()
             let one = fake_broker(mut a.cluster, 1)?
             defer one.close()
             let two = fake_broker(mut a.cluster, 2)?
             defer two.close()
-            if login_ends {
-                // The login of broker 2 is over before the metadata arrives.
-                a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 50_000_000
+            if is_old {
+                // The connection to broker 2 is too old before the metadata arrives.
+                a.cluster.peers[1].conn.idle_until = std.sys.Clock.now() + 50_000_000
             } else {
                 std.sys.Net.shutdown_write(two.fd)?
             }
@@ -405,7 +405,7 @@ test "no broker says who can delete the records" {
     }
 }
 
-test "the login of a broker ends before it can delete records" {
+test "a connection gets too old before it can delete records" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let a = admin()
         defer a.close()
@@ -415,7 +415,7 @@ test "the login of a broker ends before it can delete records" {
         defer two.close()
         // There is no time for a second try.
         a.cluster.config.timeout_ms = 120
-        a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 10_000_000
+        a.cluster.peers[1].conn.idle_until = std.sys.Clock.now() + 10_000_000
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
         one.answer(metadata_with(TOPIC_ID, [2]))
         std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())

@@ -347,17 +347,19 @@ test "a slow program does not send the results of old locks" {
         one.answer(work(0, 10, 1)?)
         assert taken(mut c) is .Ok(_)
         std.sim.Env.advance(std.time.millis(20_000))
-        // The connection was idle for too long, and its login ends soon. But only this one has the locks.
-        c.cluster.peers[0].conn.login_until = 0
+        // The connection was idle for too long, and its login ends. But only this one has the locks.
+        ends_login(mut c.cluster, 0)
+        one.accept_login(.Plain, 0)?
         one.answer(work(0, 11, 1)?)
         assert taken(mut c) is .Ok(_)
         std.sim.Env.advance(std.time.millis(10_000))
         one.answer(saved([(0, 0)]))
         assert not_committed(mut c) == [(0, .Broker(INVALID_RECORD_STATE))]
-        assert one.requests()?[2] == results_of(2, [(0, [ack(11, 11, ACCEPT)])])
+        assert one.requests()?[4] == results_of(2, [(0, [ack(11, 11, ACCEPT)])])
         assert c.stats.accepted == 1
         // Without locks, the next request needs a new connection.
-        assert taken(mut c) is .Err(e) && e.error == .HostNotFound
+        std.sim.Env.advance(std.time.millis(1000))
+        assert taken(mut c) is .Err(e) && e.error == .HostNotFound && one.requests()?.is_empty()
     }
 }
 
@@ -891,14 +893,133 @@ test "renew does not close the connection with the locks" {
         defer one.close()
         one.answer(work(0, 10, 1)?)
         assert taken(mut c) is .Ok(_)
-        // Broker 1 is also the coordinator.
-        c.cluster.peers[0].conn.login_until = 0
+        // Broker 1 is also the coordinator. The connection is too old, and its login ends.
+        c.cluster.peers[0].conn.idle_until = 0
+        c.cluster.peers[0].conn.max_idle_ms = 0
+        ends_login(mut c.cluster, 0)
+        one.accept_login(.Plain, 0)?
         c.member.heartbeat_at = 0
         one.answer(saved([(0, 0)]))
         one.answer(assigned(3, [0]))
         assert not_renewed(mut c) == [] && c.member.epoch == 3
         one.answer(saved([(0, 0)]))
-        assert not_committed(mut c) == [] && one.requests()?.len() == 4
+        assert not_committed(mut c) == [] && one.requests()?.len() == 6
+    }
+}
+
+test "the login ends while the program works on the records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for works in [true, false] {
+            let c = share_consumer([0])
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(work(0, 10, 1)?)
+            assert taken(mut c) is .Ok(_)
+            ends_login(mut c.cluster, 0)
+            if works {
+                one.accept_login(.Plain, 0)?
+                // The login can use only half of the time, but the request has all of it.
+                std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 700_000_000 })
+                one.answer(saved([(0, 0)]))
+                std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+                assert not_committed(mut c) == [] && c.stats.accepted == 1
+                assert one.requests()?[3] == results_of(1, [(0, [ack(10, 10, ACCEPT)])])
+            } else {
+                one.answer(HANDSHAKE_OK)
+                assert not_committed(mut c) == [(0, .TimedOut)] && c.stats.accepted == 0
+                assert one.requests()?.len() == 3
+            }
+        }
+    }
+}
+
+test "one broker does not log in again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // Broker 1 is silent. Broker 2 must log in too, or not, or its lock ends in this time.
+        for (two_logs_in, lock_ms, want) in [
+            (false, 10_000i32, [(0i32, Error.TimedOut)].to_vec()), (true, 10_000, [(0, .TimedOut)]),
+            // Without a lock, the login is not needed.
+            (true, 200, [(0, .TimedOut), (1, .Broker(INVALID_RECORD_STATE))]), (false, 200, [(0, .TimedOut)]),
+        ] {
+            let c = share_consumer([0, 1])
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut c.cluster, 2)?
+            defer two.close()
+            one.answer(work(0, 10, 1)?)
+            two.answer(share_fetched([(1, 0, records_from(20, 1)?, [lock(20, 20)])], lock_ms))
+            assert taken(mut c) is .Ok(_)
+            ends_login(mut c.cluster, 0)
+            if two_logs_in {
+                ends_login(mut c.cluster, 1)
+                two.accept_login(.Plain, 0)?
+            }
+            two.answer(saved([(1, 0)]))
+            let _ = two.requests()?
+            assert not_committed(mut c) == want
+            let sent = api_keys(two)?
+            if lock_ms == 200 && two_logs_in {
+                assert sent.is_empty()
+            } else {
+                assert sent[sent.len() - 1] == SHARE_ACKNOWLEDGE
+            }
+        }
+    }
+}
+
+test "the login ends while Kafka does not read the answers for the records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(work(0, 10, 1)?)
+        assert taken(mut c) is .Ok(_) && one.requests()?.len() == 1
+        ends_login(mut c.cluster, 0, 650)
+        // This is longer than the time that the login can use.
+        c.cluster.peers[0].conn.be_quiet(700)
+        one.accept_login(.Plain, 0)?
+        one.answer(saved([(0, 0)]))
+        let start = std.sys.Clock.now()
+        assert not_committed(mut c) == [] && ms_since(start) == 700
+        assert api_keys(one)? == [SASL_HANDSHAKE, SASL_AUTHENTICATE, SHARE_ACKNOWLEDGE]
+    }
+}
+
+test "the lock ends during a login that fails" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(share_fetched([(0, 0, records_from(10, 1)?, [lock(10, 10)])], 200))
+        assert taken(mut c) is .Ok(_)
+        ends_login(mut c.cluster, 0)
+        // The login is the reason, not the program.
+        assert not_committed(mut c) == [(0, .TimedOut)]
+    }
+}
+
+test "one of two locks ends during the login" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = share_consumer([0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(share_fetched([(0, 0, records_from(10, 1)?, [lock(10, 10)])], 200))
+        one.answer(share_fetched([(0, 0, records_from(11, 1)?, [lock(11, 11)])], 10_000))
+        for _ in 0..2 { assert taken(mut c) is .Ok(_) }
+        let _ = one.requests()?
+        ends_login(mut c.cluster, 0)
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 300_000_000 })
+        one.accept_login(.Plain, 0)?
+        one.answer(saved([(0, 0)]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        // Kafka would refuse both records if the old one was in the request.
+        assert not_committed(mut c) == [(0, .Broker(INVALID_RECORD_STATE))] && c.stats.accepted == 1
+        assert one.requests()?[2] == results_of(2, [(0, [ack(11, 11, ACCEPT)])])
     }
 }
 
@@ -1052,7 +1173,8 @@ test "how long a connection stays open for its locks" {
         one.answer(share_fetched([(0, 0, move control, [lock(12, 12)])]))
         two.answer(no_work(1))
         assert taken(mut c) == .Ok([])
-        c.cluster.peers[0].conn.login_until = 0
+        c.cluster.peers[0].conn.idle_until = 0
+        c.cluster.peers[0].conn.max_idle_ms = 0
         one.answer(saved([(0, 0)]))
         two.answer(no_work(1))
         two.answer(metadata_with(TOPIC_ID, [1, 2]))
@@ -1110,8 +1232,9 @@ test "without its session, an old connection is not used again" {
         defer one.close()
         one.answer(work(0, 10, 1)?)
         assert taken(mut c) is .Ok(_)
-        // The login ends soon, but the connection has a lock. Then Kafka forgets the session.
-        c.cluster.peers[0].conn.login_until = 0
+        // The connection was idle for too long, but it has a lock. Then Kafka forgets the session.
+        c.cluster.peers[0].conn.idle_until = 0
+        c.cluster.peers[0].conn.max_idle_ms = 0
         one.answer(share_refused(SHARE_SESSION_NOT_FOUND))
         assert taken(mut c) == .Err(PollError { error: .HostNotFound, partition: .None })
         assert one.requests()? == [share_fetch_of(0, [0], []), share_fetch_of(1, [0], [])]
@@ -1162,7 +1285,7 @@ test "a new partition of a topic that the user may not read" {
     }
 }
 
-test "close does not use a connection with an old login for the group" {
+test "close does not use an old connection for the group" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let answer = work(0, 10, 1)?
         let c = share_consumer([0])
@@ -1170,7 +1293,8 @@ test "close does not use a connection with an old login for the group" {
         defer one.close()
         one.answer(answer)
         assert taken(mut c) is .Ok(_)
-        c.cluster.peers[0].conn.login_until = 0
+        c.cluster.peers[0].conn.idle_until = 0
+        c.cluster.peers[0].conn.max_idle_ms = 0
         one.answer(saved([]))
         c.close()
         // The connection is only good for its locks. There is no other one to leave the group.

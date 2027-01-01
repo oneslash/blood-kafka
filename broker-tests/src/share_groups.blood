@@ -8,7 +8,10 @@ priv const UNSUPPORTED_VERSION: i16 = 35
 priv const INVALID_RECORD_STATE: i16 = 121
 
 priv fn test_share_groups()
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process,
+        std.sys.Stdio,
+    }
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
     create_topics("1:2,2:1", "work")?
@@ -43,6 +46,8 @@ priv fn test_share_groups()
     passed("our admin client reads, changes and deletes the offsets of a share group")
     broker_restarts(mut p, mut a, mut copies)?
     passed("a broker restarts, and the share group gets all records")
+    login_ends_in_work()?
+    passed("the login ends while a share consumer works on its records, and it keeps them")
 }
 
 /// From Kafka 4.2, they are on by default.
@@ -68,7 +73,7 @@ priv fn open_share(group: str) -> kafka.ShareConsumer
 }
 
 /// By default, a new group starts with the next record.
-priv fn start_at_first_record(group: str)
+priv fn start_at_first_record(group: str, lock_ms: i64 = LOCK_MS)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error }
 {
@@ -76,13 +81,13 @@ priv fn start_at_first_record(group: str)
     defer admin.close()
     assert admin.change_group_settings(kafka.GroupChange {
         group: group.clone(),
-        set: [("share.auto.offset.reset", "earliest"), ("share.record.lock.duration.ms", "${LOCK_MS}")],
+        set: [("share.auto.offset.reset", "earliest"), ("share.record.lock.duration.ms", "${lock_ms}")],
     })? is .None
     // Both brokers need the new settings.
     for host in ["localhost:19092", "localhost:19093"] {
         let other = open_admin(host)?
         defer other.close()
-        group_setting_after(mut other, group, "share.record.lock.duration.ms", ("${LOCK_MS}", true))?
+        group_setting_after(mut other, group, "share.record.lock.duration.ms", ("${lock_ms}", true))?
     }
 }
 
@@ -488,4 +493,37 @@ priv fn broker_restarts(mut p: kafka.Producer, mut c: kafka.ShareConsumer, mut c
         }
     }
     all_in_sync()?
+}
+
+/// Kafka ends each login after 2 seconds, and the program needs more time for the records.
+priv fn login_ends_in_work()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError }
+{
+    start_at_first_record("secure-workers", 15_000)?
+    let trusted = kafka.Tls.from_pem(std.sys.Fs.read("certificates/ca.pem")?)?
+    let c = kafka.ShareConsumer.open(kafka.ShareConsumerConfig {
+        hosts: ["localhost:${SECURE_PORT}"],
+        topics: ["work"],
+        group: "secure-workers",
+        limits: kafka.ShareLimits { max_wait_ms: 100, max_records: 10 },
+        connection: secure(trusted, .Plain, "alice", "alice-secret"),
+    })?
+    defer c.close()
+    let seen: Vec<(i32, i64)> = []
+    for _ in 0..3 {
+        let mine: Vec<(i32, i64, u64, u16)> = []
+        let end = std.sys.Clock.now() + 20 * SECOND
+        while mine.is_empty() {
+            assert std.sys.Clock.now() < end
+            mine = take_work(mut c)?
+        }
+        for (partition, offset, _, deliveries) in mine {
+            assert deliveries == 1 && !seen.contains((partition, offset))
+            seen.push((partition, offset))
+        }
+        let before = c.stats().network.connections
+        std.sys.Clock.sleep(std.time.millis(2500))
+        assert commit_work(mut c) == [] && c.stats().network.connections == before
+    }
 }

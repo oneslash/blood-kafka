@@ -13,6 +13,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 ### Changed
 
+- **The client logs in again on the same connection** (KIP-368) if the brokers end each login after some time (`connections.max.reauth.ms`). Before, it opened a new connection each time, and a `ShareConsumer` lost the records that the program worked on: `commit` failed with `Closed`, and other consumers got them again. This also works for a `Connection` that you use without the other clients.
 - `Admin.set_group_offsets` and `Admin.delete_group_offsets` do not send a change again after `Broker(16)`. Before, a new try could replace or delete an offset that a consumer saved after the first one. Now you get this error if the group moves to another broker at this moment.
 - `Admin.delete_records` with `offset: .None` does not send the request again after an answer from the leader. Before, a new try could also delete records that came later. Now you can get `Broker(6)` if the leader moves at this moment. With an offset, there is still a new try, but not if somebody deleted the topic and created it again. If the new try fails, you get an error that says that Kafka can have deleted the records. Before, you could get for example `Broker(1)`.
 

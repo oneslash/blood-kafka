@@ -76,7 +76,7 @@ fn FakeBroker.requests_with_version(b: FakeBroker) -> Vec<(i16, i16, Vec<u8>)>
         // The header ends after the client ID "me" and the tags. The old format has no tags.
         let api_key = std.bytes.load_u16_be(data, at + 4).to_i16()
         let version = std.bytes.load_u16_be(data, at + 6).to_i16()
-        let start: u64 = if api_key == OFFSET_DELETE { 16 } else { 17 }
+        let start: u64 = if api_key == OFFSET_DELETE || api_key == SASL_HANDSHAKE { 16 } else { 17 }
         all.push((api_key, version, data[at + start..end].to_vec()))
         at = end
     }

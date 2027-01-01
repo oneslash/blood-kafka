@@ -35,7 +35,7 @@ priv fn test_security()
     refused_connections(trusted)?
     passed("a wrong password, a wrong host and an unknown authority are errors")
     login_ends(trusted)?
-    passed("the consumer and the producer log in again after Kafka ends the login")
+    passed("all clients log in again on the same connection before Kafka ends the login")
     test_scram(trusted)?
     passed("our admin client lists, sets and deletes SCRAM passwords, and Kafka uses them")
     test_access(trusted)?
@@ -111,36 +111,57 @@ priv fn refused_connections(trusted: kafka.Tls)
     assert open_error(move hosts, secure(trusted, .Plain, "alice", "wrong")) == .Some(.Broker(LOGIN_FAILED))
 }
 
-/// Kafka closes a connection if it gets a request more than 2 seconds after the login.
+/// Kafka closes a connection if it gets a request more than 2 seconds after the login. All clients log in again before
+/// that, on the same connection.
 priv fn login_ends(trusted: kafka.Tls)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error, kafka.PollError }
 {
-    let config = secure(trusted, .ScramSha512, "bob", "bob-secret")
-    let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
-        hosts: ["localhost:${SECURE_PORT}"],
-        topics: [kafka.ConsumerTopic { name: "two-brokers" }],
-        start: .Latest,
-        group: .Some("secure"),
-        connection: config.clone(),
-    })?
-    defer consumer.close()
-    let producer = kafka.Producer.open(kafka.ProducerConfig {
-        hosts: ["localhost:${SECURE_PORT}"],
-        connection: config.clone(),
-    })?
-    defer producer.close()
-    let _ = send_numbers(mut producer, "idle", 1, 10)?
-    let c = kafka.Connection.connect(HOST, SECURE_PORT, config)?
-    defer c.close()
+    for config in [
+        secure(trusted, .Plain, "alice", "alice-secret"),
+        secure(trusted, .ScramSha256, "bob", "bob-secret"),
+        secure(trusted, .ScramSha512, "bob", "bob-secret"),
+    ] {
+        let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
+            hosts: ["localhost:${SECURE_PORT}"],
+            topics: [kafka.ConsumerTopic { name: "idle" }],
+            start: .Latest,
+            group: .Some("secure"),
+            connection: config.clone(),
+        })?
+        defer consumer.close()
+        let producer = kafka.Producer.open(kafka.ProducerConfig {
+            hosts: ["localhost:${SECURE_PORT}"],
+            connection: config.clone(),
+        })?
+        defer producer.close()
+        let admin = kafka.Admin.open(kafka.AdminConfig {
+            hosts: ["localhost:${SECURE_PORT}"],
+            connection: config.clone(),
+        })?
+        defer admin.close()
+        let c = kafka.Connection.connect(HOST, SECURE_PORT, config)?
+        defer c.close()
 
-    let end = std.sys.Clock.now() + 5 * SECOND / 2
-    while std.sys.Clock.now() < end { assert consumer.poll()?.is_empty() }
-    consumer.commit()?
-    let _ = send_numbers(mut producer, "idle", 11, 20)?
-    let error: Option<kafka.Error> = try {
-        let _ = c.metadata([])?
-        .None
-    } catch { e => .Some(e) }
-    assert error is .Some(.Closed | .Io(_))
+        let _ = send_numbers(mut producer, "idle", 1, 10)?
+        let count: u64 = 0
+        while count < 10 { for p in consumer.poll()? { count += p.records.len() } }
+        consumer.commit()?
+        let before = (
+            consumer.stats().network.connections, producer.stats().network.connections, admin.stats().connections,
+        )
+        for n in 2..4u64 {
+            let end = std.sys.Clock.now() + 5 * SECOND / 2
+            while std.sys.Clock.now() < end { assert consumer.poll()?.is_empty() }
+            let _ = send_numbers(mut producer, "idle", n * 10 - 9, n * 10)?
+            while count < n * 10 { for p in consumer.poll()? { count += p.records.len() } }
+            // This sends the new offsets.
+            consumer.commit()?
+            let _ = admin.cluster_info()?
+            let _ = c.metadata([])?
+        }
+        assert before == (
+            consumer.stats().network.connections, producer.stats().network.connections, admin.stats().connections,
+        )
+    }
 }

@@ -563,8 +563,8 @@ fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
         let mine = waiting_for(batches, id)
         // A broker that does not read its request leaves time for the others, and for a new try.
         p.cluster.peers[i].conn.until = share(until, peers.len() - n + 1)
-        p.cluster.peers[i].conn.check()
         try {
+            p.cluster.peers[i].conn.check_before_send()?
             let wait_ms = ms_until(p.answer_until(until))
             let s = p.cluster.peers[i].conn.send_produce(p.transaction.id, p.acks, requests(batches, mine), wait_ms)?
             sent.push((move mine, i, s))

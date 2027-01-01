@@ -3,6 +3,7 @@ namespace kafka
 
 priv const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3
 priv const LEADER_NOT_AVAILABLE: i16 = 5
+priv const ILLEGAL_SASL_STATE: i16 = 34
 
 /// After this time, a topic can have more partitions. The Java client uses the same time.
 priv const METADATA_MAX_AGE_MS: u64 = 300_000
@@ -256,9 +257,10 @@ fn Cluster.ask_all<T>(
 
     let waiting: Vec<(i32, u64, Sent)> = []
     for (id, i) in brokers {
-        try { waiting.push((id, i, c.peers[i].conn.send_question(api_key, version, body)?)) } catch {
-            e => problem = .Some(clearer(problem, e))
-        }
+        try {
+            c.peers[i].conn.check_before_send()?
+            waiting.push((id, i, c.peers[i].conn.send_question(api_key, version, body)?))
+        } catch { e => problem = .Some(clearer(problem, e)) }
     }
     let all: Vec<(i32, Vec<T>)> = []
     for (id, i, sent) in waiting {
@@ -359,8 +361,9 @@ fn Cluster.check_peers(mut c: Cluster) needs { std.sys.Poll, std.sys.Clock } {
 /// The index of an open connection to this address. This can change the other indexes. To connect,
 /// and all requests on this connection until the next call, end at `until`.
 ///
-/// Kafka closes connections that nobody uses, and it can end a login. After a request on such a connection, nobody
-/// knows if Kafka did the work. So this checks the connection. Call it again if there was a long step since then.
+/// Kafka closes connections that nobody uses. After a request on such a connection, nobody knows if Kafka did the work.
+/// So this checks the connection. Call it again if there was a long step since then. If the login ends soon, this logs
+/// in again, or opens a new connection if that does not work.
 ///
 /// If the client is over a limit, this waits until Kafka reads the next request, or fails if that is after `until`.
 fn Cluster.peer(mut c: Cluster, a: Address, until: u64) -> u64
@@ -406,6 +409,7 @@ priv fn Cluster.open_peer(mut c: Cluster, a: Address, is_second: bool, until: u6
 {
     // The callers try all brokers.
     if std.tasks.scope_cancelled() { fail .Closed }
+    let problem: Option<Error> = .None
     if c.peer_index(a, is_second) is .Some(i) {
         c.peers[i].conn.check()
         if c.peers[i].conn.usable && c.peers[i].conn.quiet_until > std.sys.Clock.now() {
@@ -415,15 +419,25 @@ priv fn Cluster.open_peer(mut c: Cluster, a: Address, is_second: bool, until: u6
         }
         if c.peers[i].conn.usable {
             c.peers[i].conn.until = until
-            return i
+            problem = try {
+                // The other step is a new connection.
+                c.peers[i].conn.renew_login(2)?
+                .None
+            } catch { e => .Some(e) }
+            let .Some(e) = problem else { return i }
+            // There was no time for the login, and a `ShareConsumer` can still need the connection.
+            if c.peers[i].conn.usable { fail e }
+            // The broker does not want a second login now. This says nothing about the new connection.
+            if e == .Broker(ILLEGAL_SASL_STATE) { problem = .None }
         }
         c.drop_peer(i)
     }
     // There is only one second connection.
     if is_second && c.second_peer() is .Some(i) { c.drop_peer(i) }
+    if std.tasks.scope_cancelled() { fail .Closed }
     let conn = Connection.connect_until(a.host, a.port, c.config, until) catch { e => {
         c.stats.failed_connections += 1
-        fail e
+        fail clearer(problem, e)
     } }
     c.stats.connections += 1
     c.peers.push_linear(Peer { address: a.clone(), conn: move conn, is_second })
@@ -488,8 +502,8 @@ fn Cluster.leaders(mut c: Cluster, ids: [i32], until: u64) -> (Vec<(i32, u64)>, 
 
 /// The index of the connection to each address, or the problem. Time is left for the requests to the others.
 ///
-/// Before a request that must not get lost, call `check` on the connection: the last steps here and the requests to the
-/// other brokers can take long. Then the request fails before it is sent.
+/// Before a request that must not get lost, call `check_before_send` on the connection: the last steps here and the
+/// requests to the other brokers can take long. Then the request fails before it is sent.
 fn Cluster.connect_all(mut c: Cluster, all: [Address], until: u64) -> Vec<Result<u64, Error>>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {

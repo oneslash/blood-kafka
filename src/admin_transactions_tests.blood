@@ -944,13 +944,14 @@ test "the login ends between the question and the abort" {
         let one = fake_broker(mut a.cluster, 1)?
         defer one.close()
         one.answer(metadata_with(TOPIC_ID, [1]))
-        a.cluster.peers[0].conn.login_until = deadline_after(10)
+        ends_login(mut a.cluster, 0, 10)
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
         one.answer(producers_in([(0, 0, [(7, 3, 100)])]))
         std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        one.answer(NO_LOGIN_NOW)
         // There is no new connection here, but the abort is not sent.
         assert aborted(mut a, open_in(0, 7, 3, 100)) == .Err(.HostNotFound)
-        assert one.requests()?.len() == 2
+        assert api_keys(one)? == [METADATA, DESCRIBE_PRODUCERS, SASL_HANDSHAKE]
     }
 }
 

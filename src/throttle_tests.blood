@@ -271,21 +271,15 @@ test "a connection that gets too old in the wait is not used" {
         for (quiet_ms, old_ms, e, waited) in [
             (300i32, 200u64, Error.HostNotFound, 200u64), (60_000, 200, .HostNotFound, 200), (60_000, 1000, .TimedOut, 0),
         ] {
-            for is_login in [false, true] {
-                let c = two_brokers()
-                defer c.close()
-                let one = fake_broker(mut c, 1)?
-                defer one.close()
-                let start = std.sys.Clock.now()
-                c.peers[0].conn.be_quiet(quiet_ms)
-                if is_login {
-                    c.peers[0].conn.login_until = deadline_after(old_ms)
-                } else {
-                    c.peers[0].conn.idle_until = deadline_after(old_ms)
-                }
-                assert peer_error(mut c, address_of(1), false) == .Some(e) && ms_since(start) == waited
-                assert c.peers.is_empty() == (e == .HostNotFound)
-            }
+            let c = two_brokers()
+            defer c.close()
+            let one = fake_broker(mut c, 1)?
+            defer one.close()
+            let start = std.sys.Clock.now()
+            c.peers[0].conn.be_quiet(quiet_ms)
+            c.peers[0].conn.idle_until = deadline_after(old_ms)
+            assert peer_error(mut c, address_of(1), false) == .Some(e) && ms_since(start) == waited
+            assert c.peers.is_empty() == (e == .HostNotFound)
         }
     }
 }
@@ -299,6 +293,24 @@ priv fn peer_error(mut c: Cluster, a: Address, is_second: bool) -> Option<Error>
         let _ = if is_second { c.group_peer(a, until)? } else { c.peer(a, until)? }
         .None
     } catch { e => .Some(e) }
+}
+
+test "the login ends in the wait" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = two_brokers()
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        ends_login(mut c, 0, 150)
+        c.peers[0].conn.be_quiet(1100)
+        let start = std.sys.Clock.now()
+        // Nothing is sent before Kafka reads the connection again.
+        assert peer_error(mut c, address_of(1), false) == .Some(.TimedOut) && one.requests()?.is_empty()
+        std.sim.Env.advance(std.time.millis(800))
+        one.accept_login(.Plain, 0)?
+        assert peer_error(mut c, address_of(1), false) is .None && ms_since(start) == 1100
+        assert one.requests()?.len() == 2
+    }
 }
 
 test "a broker can close the connection in the wait" {
@@ -395,8 +407,9 @@ test "poll reads from the other leaders" {
         // A connection that is too old is not used again, so its time does not count.
         c.cluster.peers[0].conn.idle_until = deadline_after(200)
         assert c.cluster.quiet_until(address_of(1)) == deadline_after(200)
+        // The end of a login does not change it, because the client can log in again.
         c.cluster.peers[0].conn.login_until = deadline_after(100)
-        assert c.cluster.quiet_until(address_of(1)) == deadline_after(100)
+        assert c.cluster.quiet_until(address_of(1)) == deadline_after(200)
         c.cluster.peers[0].conn.usable = false
         assert c.cluster.quiet_until(address_of(1)) == 0
         c.cluster.peers[0].conn.usable = true
@@ -859,7 +872,7 @@ test "a leader that does not read does not stop the batches of the others" {
             let start = std.sys.Clock.now()
             p.cluster.peers[0].conn.be_quiet(ms)
             // The second one works only at the start.
-            p.cluster.peers[1].conn.login_until = deadline_after(200)
+            p.cluster.peers[1].conn.idle_until = deadline_after(200)
             one.answer(produced(TOPIC_ID, [(0, 0, 100)]))
             two.answer(produced(TOPIC_ID, [(1, 0, 200)]))
             assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], first), (1, [1], .Ok(200))])

@@ -271,10 +271,11 @@ test "the connection to the active controller is too old for the change" {
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 50_000_000 })
         one.answer(quorum_answer(2, 0, 0))
         std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
-        a.cluster.peers[0].conn.login_until = std.sys.Clock.now() + 20_000_000
+        ends_login(mut a.cluster, 0, 20)
+        one.answer(NO_LOGIN_NOW)
         // There is no server for a new connection here. But the change did not go over the old one.
         assert remove_voter_result(mut a, 1, DIRECTORY) is .Err(_)
-        assert asked_for(one)? == [DESCRIBE_QUORUM]
+        assert asked_for(one)? == [DESCRIBE_QUORUM, SASL_HANDSHAKE]
     }
 }
 

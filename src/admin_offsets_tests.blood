@@ -293,7 +293,7 @@ test "the time for the offsets of a group" {
     }
 }
 
-test "the login of the coordinator ends before it gets a question about offsets" {
+test "the connection to the coordinator gets too old before a question about offsets" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let a = admin()
         defer a.close()
@@ -303,7 +303,7 @@ test "the login of the coordinator ends before it gets a question about offsets"
         defer two.close()
         // There is no time for a second try.
         a.cluster.config.timeout_ms = 110
-        a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 10_000_000
+        a.cluster.peers[1].conn.idle_until = std.sys.Clock.now() + 10_000_000
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
         one.answer(coordinators([("g", 2, 0)]))
         std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
@@ -324,8 +324,8 @@ test "a broker that cannot say where the group is" {
             defer two.close()
             two.answer(coordinators([("g", 2, 0)]))
             two.answer(all_saved([("t", 0, 5, 0)], 0))
-            // If not, its login is over.
-            if !is_silent { a.cluster.peers[0].conn.login_until = 1 }
+            // If not, its connection was idle for too long.
+            if !is_silent { a.cluster.peers[0].conn.idle_until = 1 }
             std.sys.Clock.sleep(std.time.millis(1))
             let start = std.sys.Clock.now()
             assert a.group_offsets("g")? == [at("t", 0, 5)]
@@ -767,8 +767,8 @@ test "a broker that cannot say who the leaders are" {
             defer two.close()
             two.answer(metadata_with(TOPIC_ID, [2]))
             two.answer(found([(0, 0, 3)]))
-            // If not, its login is over.
-            if !is_silent { a.cluster.peers[0].conn.login_until = 1 }
+            // If not, its connection was idle for too long.
+            if !is_silent { a.cluster.peers[0].conn.idle_until = 1 }
             std.sys.Clock.sleep(std.time.millis(1))
             let start = std.sys.Clock.now()
             assert a.find_offsets(["t"], .Latest)? == [at("t", 0, 3)]
@@ -780,7 +780,7 @@ test "a broker that cannot say who the leaders are" {
     }
 }
 
-test "the login of a leader ends before it gets a question about offsets" {
+test "the connection to a leader gets too old before a question about offsets" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let a = admin()
         defer a.close()
@@ -790,7 +790,7 @@ test "the login of a leader ends before it gets a question about offsets" {
         defer two.close()
         // There is no time for a second try.
         a.cluster.config.timeout_ms = 120
-        a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 10_000_000
+        a.cluster.peers[1].conn.idle_until = std.sys.Clock.now() + 10_000_000
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
         one.answer(metadata_with(TOPIC_ID, [2]))
         std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
@@ -800,7 +800,7 @@ test "the login of a leader ends before it gets a question about offsets" {
     }
 }
 
-test "the login of a leader ends while another one answers" {
+test "the connection to a leader gets too old while another one answers" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let a = admin()
         defer a.close()
@@ -809,7 +809,7 @@ test "the login of a leader ends while another one answers" {
         let two = fake_broker(mut a.cluster, 2)?
         defer two.close()
         a.cluster.config.timeout_ms = 120
-        a.cluster.peers[1].conn.login_until = std.sys.Clock.now() + 10_000_000
+        a.cluster.peers[1].conn.idle_until = std.sys.Clock.now() + 10_000_000
         one.answer(metadata_with(TOPIC_ID, [1, 2]))
         std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 20_000_000 })
         one.answer(found([(0, 0, 1)]))
