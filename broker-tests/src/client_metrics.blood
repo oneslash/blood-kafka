@@ -1,7 +1,7 @@
 /// Our admin client says which metrics Kafka asks from its clients.
 namespace broker_tests
 
-priv fn test_client_metrics()
+priv fn test_client_metrics(is_kafka_4: bool)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
     fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
 {
@@ -18,13 +18,18 @@ priv fn test_client_metrics()
     // Kafka refuses these, and then it does not make the other change either.
     for (name, value, code) in [
         ("interval", "60000", INVALID_REQUEST), ("interval.ms", "99", INVALID_REQUEST),
-        ("interval.ms", "3600001", INVALID_REQUEST), ("match", "client=a", INVALID_CONFIG), ("match", "client_id", INVALID_CONFIG),
+        ("interval.ms", "3600001", INVALID_REQUEST), ("match", "client=a", INVALID_CONFIG),
+        ("match", "client_id", INVALID_CONFIG), ("match", "client_id=[", INVALID_CONFIG),
+        ("metrics", "a", INVALID_REQUEST), // two times in one change
     ] {
         let wrong = kafka.MetricsChange { subscription: "wrong", set: [("metrics", "*"), (name.clone(), value.clone())] }
         for mode in [kafka.AdminMode.OnlyCheck, .Apply] {
             assert a.change_metrics_subscription(wrong, mode)? is .Some(e) && e.code == code && !e.message.is_empty()
         }
     }
+    let no_number = kafka.MetricsChange { subscription: "wrong", set: [("interval.ms", "60s")] }
+    let code: i16 = if is_kafka_4 { INVALID_CONFIG } else { -1 }
+    assert a.change_metrics_subscription(no_number)? is .Some(e) && e.code == code
     let empty = kafka.MetricsChange { subscription: "", set: [("metrics", "*")] }
     assert a.change_metrics_subscription(empty)? is .Some(e) && e.code == INVALID_REQUEST
     let error: Option<kafka.Error> = try {
@@ -33,9 +38,10 @@ priv fn test_client_metrics()
     } catch { e => .Some(e) }
     assert error == .Some(.Broker(INVALID_REQUEST))
 
-    // After these newer changes, the brokers would also know the others.
+    // After this newer change, the broker would also know the others.
     let all = kafka.MetricsChange { subscription: "all", set: [("metrics", "*")] }
     assert a.change_metrics_subscription(all)? is .None
+    subscriptions_after(mut a, ["all"])?
     assert a.change_metrics_subscription(billing)? is .None
     subscriptions_after(mut a, ["all", "billing"])?
     subscriptions_after(mut other, ["all", "billing"])?

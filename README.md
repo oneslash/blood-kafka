@@ -481,36 +481,6 @@ for s in admin.group_settings("billing")? {
 - If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
   it. You can make the same call again.
 
-### Metrics of clients
-
-Kafka can ask its clients for their metrics, for example how long their requests take. A subscription says which clients
-send which metrics:
-
-```blood
-let set = [("metrics", "org.apache.kafka.producer."), ("interval.ms", "60000"), ("match", "client_id=billing.*")]
-let billing = kafka.MetricsChange { subscription: "billing", set: set.to_vec() }
-if admin.change_metrics_subscription(billing)? is .Some(e) { std.sys.Stdio.eprintln("${e.message} (${e.code})") }
-for name in admin.metrics_subscriptions()? {
-    for s in admin.metrics_subscription(name)? {
-        if s.is_own { std.sys.Stdio.eprintln("${name}: ${s.name} = ${s.value ?? "?"}") }
-    }
-}
-```
-
-- This library does not send such metrics itself, but for example the Java clients do. The brokers need a plugin that
-  takes the metrics. Without it, you can save a subscription, but no client sends anything.
-- `metrics` has the starts of the names, with commas between them. `*` means all. Without `metrics`, the clients send
-  nothing for this subscription.
-- `interval.ms` is from 100 to 3600000. The default is 300000 (5 minutes).
-- `match` has regular expressions for the clients, with commas between them. Each one must fit the whole value, for
-  example the whole `client_id`, and a client must fit all of them. Without `match`, all clients send the metrics.
-- To delete a subscription, use `reset: ["metrics", "interval.ms", "match"]`.
-- The result is an error if Kafka refuses the change: 42 for an unknown setting, a wrong interval or an empty name, 40
-  for a wrong `match`, and 31 if you may not do this. With `.OnlyCheck` after the change, Kafka changes nothing and only
-  says if it would work.
-- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
-  it. You can make the same call again.
-
 ## Brokers and their settings
 
 With an open `kafka.Admin`:
@@ -694,6 +664,40 @@ for q in admin.quotas(kafka.QuotaFilter { user: .Some(.Name("billing")) })? {
 - Two limits are different. Over the `controller_mutation_rate`, the client waits too, but Kafka also does not create or
   delete the topic or the partitions, and the result has the code 89. Try it again later. Over the
   `connection_creation_rate`, Kafka closes the new connection after some time.
+- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
+  it. You can make the same call again.
+
+## Metrics of clients
+
+With an open `kafka.Admin`, you can say which metrics Kafka asks from its clients, for example how long their requests
+take. A subscription says which clients send which metrics:
+
+```blood
+let set = [("metrics", "org.apache.kafka.producer."), ("interval.ms", "60000"), ("match", "client_id=billing.*")]
+let billing = kafka.MetricsChange { subscription: "billing", set: set.to_vec() }
+if admin.change_metrics_subscription(billing)? is .Some(e) { std.sys.Stdio.eprintln("${e.message} (${e.code})") }
+for name in admin.metrics_subscriptions()? {
+    for s in admin.metrics_subscription(name)? {
+        if s.is_own { std.sys.Stdio.eprintln("${name}: ${s.name} = ${s.value ?? "?"}") }
+    }
+}
+```
+
+- This library does not send such metrics itself, but for example the Java clients do. The brokers need a plugin that
+  takes the metrics. Without it, you can save a subscription, but no client sends anything.
+- `metrics` has the starts of the names, with commas between them. `*` means all. Without `metrics`, the clients send
+  nothing for this subscription.
+- `interval.ms` is from 100 to 3600000. The default is 300000 (5 minutes).
+- `match` has regular expressions for the clients, with commas between them. Each one must fit the whole value, for
+  example the whole `client_id`, and a client must fit all of them. Use each name only one time: if not, Kafka only uses
+  the last one. Without `match`, all clients send the metrics.
+- `metrics_subscription` also returns the defaults with Kafka 4.1 or newer (without `is_own`), but not with an older one.
+- To delete a subscription, use `reset: ["metrics", "interval.ms", "match"]`.
+- The result is an error if Kafka refuses the change, for example with 42 for an unknown setting or an interval that is
+  too short or too long, and 40 for a wrong `match`. With `.OnlyCheck` after the change, Kafka changes nothing and only
+  says if it would work.
+- The code 31 means that you may not do this, and 42 is also for an empty name. The functions that read fail with them,
+  and `change_metrics_subscription` has them in its result.
 - If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7 or -1, Kafka can have made
   it. You can make the same call again.
 

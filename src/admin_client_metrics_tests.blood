@@ -36,7 +36,18 @@ test "the names of the subscriptions in an answer" {
     frame.push(0)
     assert decoded_subscriptions(frame) == .Err(.Malformed)
     assert decoded_subscriptions(with_id(b"\x00\x00\x00\x00\x00\x00\x00\x01\x00")) == .Ok([])
-    assert decoded_subscriptions(with_id(b"\x00\x00\x00\x00\x00\x00\x1f\x01\x00")) == .Err(.Broker(31))
+    let refused = with_id(b"\x00\x00\x00\x00\x00\x00\x1f\x01\x00")
+    assert decoded_subscriptions(refused) == .Err(.Broker(31))
+    for n in 0..refused.len() { assert decoded_subscriptions(refused[0..n]) is .Err(e) && !(e is .Broker(_)) }
+    // No list, a subscription without a name, and a name that is not text.
+    for rest in [b"\x00\x00".to_vec(), b"\x02\x00\x00\x00".to_vec(), b"\x02\x02\xff\x00\x00".to_vec()] {
+        let wrong = b"\x00\x00\x00\x00\x00\x00\x00".to_vec()
+        for b in rest { wrong.push(b) }
+        assert decoded_subscriptions(with_id(wrong)) is .Err(e) && !(e is .Broker(_))
+    }
+    // A newer Kafka can add something: a tag with the number 5 and one byte, in all three places.
+    let tags = b"\x01\x05\x01\x09\x00\x00\x00\x00\x00\x00\x02\x02a\x01\x05\x01\x09\x01\x05\x01\x09"
+    assert decoded_subscriptions(with_id(tags)) == .Ok(["a"].to_vec())
 }
 
 test "any broker gets the requests for client metrics" {
@@ -87,11 +98,18 @@ test "errors for client metrics" {
         assert metrics_change_result(mut a) == .Err(.Malformed)
         assert one.requests()?.len() == 3
 
-        // Broker 1 does not answer, so the question goes to broker 2.
+        // Another subscription.
+        one.answer(broker_answer("t", 0, "", 16, b"\x01"))
+        assert subscription_result(mut a) == .Err(.Malformed)
+        assert one.requests()?.len() == 1
+
+        // Broker 1 does not answer, so the questions go to broker 2.
         a.cluster.peers[0].conn.timeout_ms = 200
         two.answer(two_subscriptions())
         assert subscriptions_result(mut a) is .Ok(all) && all.len() == 2
-        assert one.requests()?.len() == 1 && two.requests()?.len() == 1
+        two.answer(broker_answer("s", 0, "", 16, b"\x01"))
+        assert subscription_result(mut a) == .Ok([])
+        assert one.requests()?.len() == 1 && two.requests()?.len() == 2
     }
 }
 
