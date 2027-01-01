@@ -7,8 +7,8 @@ priv const DELETE_RECORDS: i16 = 21
 pub struct RecordsBefore {
     pub topic: str,
     pub partition: i32,
-    /// The first record that stays. `.None` deletes all records that the partition has now. If the leader moves
-    /// during the call, this can include records that arrive during the call.
+    /// The first record that stays. `.None` deletes all records that the partition has when its leader gets the
+    /// request.
     pub offset: Option<i64>,
 }
 
@@ -23,10 +23,19 @@ pub struct DeletedRecords {
     /// For example `Broker(1)` if the partition does not have this offset yet, or `Broker(44)` if the topic does not
     /// allow it, because its `cleanup.policy` is only "compact".
     ///
-    /// After `Broker(7)`, and after an error that is not `Broker`, for example `TimedOut` or `Closed`, Kafka can have
-    /// deleted the records. In rare cases, this is also true after `Broker(3)`, `Broker(5)`, `Broker(6)` and
+    /// After `Broker(-1)` and `Broker(7)`, and after an error that is not `Broker`, for example `TimedOut` or `Closed`,
+    /// Kafka can have deleted the records. In rare cases, this is also true after `Broker(3)`, `Broker(6)` and
     /// `Broker(56)`: if the leader changes or fails while it waits for the other brokers with a copy.
     pub error: Option<Error>,
+}
+
+/// What we know about a partition after the tries so far.
+@derive(Copy)
+priv struct DeleteState {
+    /// Somebody can delete the topic and create it again. Then the new one has other records.
+    topic_id: Option<[u8; 16]> = .None,
+    /// A leader got the request, and can have deleted the records.
+    unknown: bool = false,
 }
 
 /// Deletes all records before an offset. This cannot be undone. Each partition can be in `partitions` only one time.
@@ -34,8 +43,8 @@ pub struct DeletedRecords {
 /// Returns one result for each partition, in the order of the call, also if some or all brokers do not answer. The
 /// call itself fails only with `InvalidInput`, and then it deletes nothing.
 ///
-/// If you do not know if Kafka deleted the records, you can call it again. With an offset, this is safe. But with
-/// `.None`, it can also delete newer records.
+/// If you do not know if Kafka deleted the records, you can call it again. With an offset, this is safe, if nobody
+/// deleted the topic and created it again. But with `.None`, it can also delete newer records.
 ///
 /// A consumer with a saved offset before the new first one starts again as `ConsumerConfig.start` says.
 pub fn Admin.delete_records(mut a: Admin, partitions: [RecordsBefore]) -> Vec<DeletedRecords>
@@ -43,6 +52,7 @@ pub fn Admin.delete_records(mut a: Admin, partitions: [RecordsBefore]) -> Vec<De
     fails { Error }
 {
     let results: Vec<DeletedRecords> = []
+    let states: Vec<DeleteState> = []
     // The indexes of the partitions without a final result.
     let left: Vec<u64> = []
     for i in 0..partitions.len() {
@@ -55,14 +65,16 @@ pub fn Admin.delete_records(mut a: Admin, partitions: [RecordsBefore]) -> Vec<De
         results.push(DeletedRecords {
             topic: p.topic.clone(), partition: p.partition, first_offset: .None, error: .None,
         })
+        states.push(DeleteState {})
         left.push(i)
     }
     let until = a.until()
     while !left.is_empty() {
         let next: Vec<u64> = []
-        let brokers = a.leaders_of(partitions, left, end_of_try(until), mut results, mut next)
-        a.delete_from(partitions, brokers, until, mut results, mut next)
-        // Without a new try, the results have the errors of the last ones.
+        let brokers = a.leaders_of(partitions, left, end_of_try(until), mut states, mut results, mut next)
+        a.delete_from(partitions, brokers, until, mut states, mut results, mut next)
+        // Without a new try, the results have the errors of the last ones, or of the one after which Kafka can have
+        // deleted the records.
         if next.is_empty() || !can_wait(until) { break }
         sleep_until(deadline_after(TRY_AGAIN_MS))
         left = move next
@@ -77,6 +89,7 @@ priv fn Admin.leaders_of(
     partitions: [RecordsBefore],
     left: [u64],
     end: u64,
+    mut states: Vec<DeleteState>,
     mut results: Vec<DeletedRecords>,
     mut next: Vec<u64>,
 ) -> Vec<(u64, Vec<u64>)>
@@ -91,7 +104,11 @@ priv fn Admin.leaders_of(
         let m = a.cluster.metadata(names, share(end, 2))?
         for i in left {
             try {
-                found.push((i, leader_of(topic_metadata(m, partitions[i].topic)?, partitions[i].partition)?))
+                let t = topic_metadata(m, partitions[i].topic)?
+                let id = states[i].topic_id ?? t.topic.id
+                if id != t.topic.id { fail Error.Broker(UNKNOWN_TOPIC_OR_PARTITION) }
+                states[i].topic_id = .Some(id)
+                found.push((i, leader_of(t, partitions[i].partition)?))
             } catch { e => problems.push((i, e)) }
         }
     } catch { e => for i in left { problems.push((i, e)) } }
@@ -103,7 +120,7 @@ priv fn Admin.leaders_of(
         for (i, leader) in found { if leader == id { problems.push((i, e)) } }
     }
     for (i, e) in problems {
-        results[i].error = error_after(results[i].error, e)
+        if !states[i].unknown { results[i].error = error_after(results[i].error, e) }
         if can_help(e) { next.push(i) }
     }
     let brokers: Vec<(u64, Vec<u64>)> = []
@@ -122,6 +139,7 @@ priv fn Admin.delete_from(
     partitions: [RecordsBefore],
     brokers: Vec<(u64, Vec<u64>)>,
     until: u64,
+    mut states: Vec<DeleteState>,
     mut results: Vec<DeletedRecords>,
     mut next: Vec<u64>,
 )
@@ -140,7 +158,7 @@ priv fn Admin.delete_from(
         // Without the full request, Kafka does nothing.
         try { waiting.push((peer, mine.clone(), a.cluster.peers[peer].conn.send_delete_records(asked)?)) } catch { e =>
             for i in mine {
-                results[i].error = error_after(results[i].error, e)
+                if !states[i].unknown { results[i].error = error_after(results[i].error, e) }
                 if can_help(e) { next.push(i) }
             }
         }
@@ -154,12 +172,18 @@ priv fn Admin.delete_from(
                         results[i].first_offset = .Some(answers[n].offset)
                         results[i].error = .None
                     }
-                    // This broker is not the leader any more.
+                    // This broker is not the leader any more, but it can have deleted the records before.
                     UNKNOWN_TOPIC_OR_PARTITION | LEADER_NOT_AVAILABLE | NOT_LEADER => {
                         results[i].error = .Some(.Broker(answers[n].error_code))
-                        next.push(i)
+                        states[i].unknown = true
+                        // The end can be another one for the new leader.
+                        if partitions[i].offset is .Some(_) { next.push(i) }
                     }
-                    code => results[i].error = .Some(.Broker(code)),
+                    code => {
+                        let can_be_done = code == UNKNOWN_SERVER_ERROR || code == REQUEST_TIMED_OUT
+                            || code == KAFKA_STORAGE_ERROR
+                        if can_be_done || !states[i].unknown { results[i].error = .Some(.Broker(code)) }
+                    }
                 }
             }
         } catch { e => for i in mine { results[i].error = .Some(e) } }
