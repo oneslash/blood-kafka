@@ -134,11 +134,17 @@ test "the answer to JoinGroup" {
         Subscription { id: "member-a", instance_id: .None, topics: ["t"] },
         Subscription { id: "member-b", instance_id: .None, topics: ["u", "t"] },
     ]
-    assert join_result(leader) == .Ok(Joined { error_code: 0, generation: 4, id: "member-a", members: members.to_vec() })
-    assert join_result(follows(4)) == .Ok(Joined { error_code: 0, generation: 4, id: "member-a", members: [] })
+    assert join_result(leader) == .Ok(Joined {
+        error_code: 0, generation: 4, id: "member-a", keeps_partitions: false, members: members.to_vec(),
+    })
+    assert join_result(follows(4)) == .Ok(Joined {
+        error_code: 0, generation: 4, id: "member-a", keeps_partitions: false, members: [],
+    })
     // A new member gets its ID with an error.
     let new = join_result(join_refused(MEMBER_ID_REQUIRED, "member-a"))
-    assert new == .Ok(Joined { error_code: MEMBER_ID_REQUIRED, generation: -1, id: "member-a", members: [] })
+    assert new == .Ok(Joined {
+        error_code: MEMBER_ID_REQUIRED, generation: -1, id: "member-a", keeps_partitions: false, members: [],
+    })
 
     for body in [leader.clone(), follows(4), join_refused(25)] {
         for n in 0..body.len() { assert join_result(body[0..n]) is .Err(_) }

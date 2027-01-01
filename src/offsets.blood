@@ -185,13 +185,14 @@ priv fn write_offsets_of(mut w: std.bytes.Bytes, with_id: bool, member: Option<M
         .Some(m) => {
             write_i32(mut w, m.epoch)
             write_bytes(mut w, m.id)
+            write_nullable(mut w, m.instance_id)
         }
         .None => {
             write_i32(mut w, -1)
             write_bytes(mut w, "")
+            write_null(mut w) // group instance ID
         }
     }
-    write_null(mut w) // group instance ID
     write_topics(mut w, with_id, partitions, { mut w, p =>
         write_i32(mut w, p.partition)
         write_i64(mut w, p.offset)

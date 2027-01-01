@@ -192,5 +192,13 @@ priv fn write_bytes(mut w: std.bytes.Bytes, bytes: [u8]) {
 /// A null compact string, bytes or array.
 priv fn write_null(mut w: std.bytes.Bytes) { w.push_byte(0) }
 
+/// A compact string that can be null.
+priv fn write_nullable(mut w: std.bytes.Bytes, text: Option<str>) {
+    match text {
+        .Some(t) => write_bytes(mut w, t),
+        .None => write_null(mut w),
+    }
+}
+
 /// We never send tags.
 priv fn write_no_tags(mut w: std.bytes.Bytes) { w.push_byte(0) }

@@ -1,0 +1,155 @@
+/// Consumers with an `instance_id`: they start again, and the other consumers of the group do not notice it.
+namespace broker_tests
+
+priv const FENCED_INSTANCE_ID: i16 = 82
+priv const UNRELEASED_INSTANCE_ID: i16 = 111
+
+/// The group and its topic have the same name. In the old way, Kafka removes a silent consumer after 10 seconds.
+priv fn open_static(name: str, instance_id: str, timeout_ms: u32 = 30_000) -> kafka.Consumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:19093", "localhost:19092"],
+        topics: [kafka.ConsumerTopic { name: name.clone() }],
+        start: .Earliest,
+        group: .Some(name.clone()),
+        share_partitions: true,
+        instance_id: .Some(instance_id.clone()),
+        session_timeout_ms: 10_000,
+        limits: kafka.FetchLimits { max_wait_ms: 100 },
+        connection: kafka.Config { timeout_ms },
+    })?
+}
+
+/// The numbers of its partitions, in order.
+priv fn numbers_of(c: kafka.Consumer) -> Vec<i32> {
+    let all: Vec<i32> = []
+    for p in c.partitions() { all.push(p.partition) }
+    all.sort()
+    all
+}
+
+/// Opens the consumer. If the ID is not free yet, it tries again.
+priv fn open_soon(name: str, instance_id: str) -> kafka.Consumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let end = std.sys.Clock.now() + 60 * SECOND
+    loop {
+        try { return open_static(name, instance_id)? } catch { e => std.sys.Stdio.eprintln("open ${instance_id}: ${e}") }
+        assert std.sys.Clock.now() < end
+    }
+}
+
+/// Calls `poll` one time. Returns the error.
+priv fn poll_error(mut c: kafka.Consumer) -> Option<kafka.Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let _ = c.poll()?
+        .None
+    } catch { e => .Some(e.error) }
+}
+
+/// Calls `poll` until the two consumers have `count` partitions, and each has some.
+priv fn until_shared(mut a: kafka.Consumer, mut b: kafka.Consumer, count: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let end = std.sys.Clock.now() + 60 * SECOND
+    while a.partitions().is_empty() || b.partitions().is_empty() || a.partitions().len() + b.partitions().len() != count {
+        assert std.sys.Clock.now() < end
+        assert poll_error(mut a) is .None && poll_error(mut b) is .None
+    }
+}
+
+/// Closes the consumer, and opens it again after 2 seconds. It gets the same partitions, and the other one always keeps its
+/// own.
+priv fn opened_again(move c: kafka.Consumer, mut other: kafka.Consumer, name: str, instance_id: str) -> kafka.Consumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let (mine, others) = (numbers_of(c), numbers_of(other))
+    c.close()
+    let end = std.sys.Clock.now() + 2 * SECOND
+    while std.sys.Clock.now() < end { assert poll_error(mut other) is .None && numbers_of(other) == others }
+    let next = open_soon(name, instance_id)
+    end += 5 * SECOND
+    while numbers_of(next) != mine {
+        assert std.sys.Clock.now() < end
+        assert poll_error(mut next) is .None && poll_error(mut other) is .None && numbers_of(other) == others
+    }
+    next
+}
+
+priv fn test_static_members(mut admin: kafka.Admin, name: str, new_groups: bool)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { kafka.Error }
+{
+    let new = kafka.NewTopic { name: name.clone(), partitions: .Some(4), replicas: .Some(2) }
+    check_results(admin.create_topics([new])?, [(0, name.clone())])
+    both_know(name, 4)?
+    {
+        let a1 = open_soon(name, "one")
+        let b1 = open_soon(name, "two")
+        until_shared(mut a1, mut b1, 4)
+        // One of them is the leader of the group in the old way.
+        let b2 = opened_again(move b1, mut a1, name, "two")
+        let a2 = opened_again(move a1, mut b2, name, "one")
+        b2.close()
+        a2.close()
+    }
+    let ids: Vec<str> = []
+    for m in admin.describe_groups([name.clone()])?[0].members { ids.push(m.instance_id.clone() ?? "") }
+    ids.sort_by { x, y => x.cmp(y) }
+    assert ids == ["one", "two"]
+
+    // The leader is away while the topic gets more partitions.
+    check_results(admin.add_partitions([kafka.MorePartitions { topic: name.clone(), total: 6 }])?, [(0, name.clone())])
+    both_know(name, 6)?
+    let a = open_soon(name, "one")
+    let b = open_soon(name, "two")
+    until_shared(mut a, mut b, 6)
+
+    if new_groups {
+        let error: Option<kafka.Error> = try {
+            open_static(name, "one", 3_000)?.close()
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.Broker(UNRELEASED_INSTANCE_ID))
+        assert poll_error(mut a) is .None && !a.partitions().is_empty()
+    }
+    // In the new way, this works after Kafka did not hear from the old consumer for 8 seconds.
+    let c = open_soon(name, "one")
+    // The old one sees it with its next heartbeat. In the old way, this takes at most 3 seconds.
+    let end = std.sys.Clock.now() + 5 * SECOND
+    loop {
+        if poll_error(mut a) is .Some(e) {
+            assert e == .Broker(FENCED_INSTANCE_ID)
+            break
+        }
+        assert std.sys.Clock.now() < end && poll_error(mut b) is .None
+    }
+    assert a.partitions().is_empty() && poll_error(mut a) == .Some(.Broker(FENCED_INSTANCE_ID))
+    a.close_and_leave()
+    until_shared(mut b, mut c, 6)
+
+    b.close_and_leave()
+    end = std.sys.Clock.now() + 7 * SECOND
+    while c.partitions().len() != 6 {
+        assert std.sys.Clock.now() < end
+        assert poll_error(mut c) is .None
+    }
+    c.close_and_leave()
+    assert admin.describe_groups([name.clone()])?[0].members.is_empty()
+}
+
+/// Waits until both brokers know the partitions. A client can ask any of them.
+priv fn both_know(topic: str, count: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for host in ["localhost:19092", "localhost:19093"] {
+        let a = open_admin(host)?
+        defer a.close()
+        let _ = leaders_after(mut a, topic, count)?
+    }
+}

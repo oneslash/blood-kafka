@@ -31,6 +31,10 @@ priv fn test_sharing(new_groups: bool)
     passed("a Java consumer and our consumer share the partitions")
     java_is_first(mut p, mut copies)?
     passed("our consumer joins the group of a Java consumer with default settings")
+    let admin = open_admin("localhost:19092")?
+    defer admin.close()
+    test_static_members(mut admin, "static", new_groups)?
+    passed("a consumer with an instance ID starts again, and keeps its partitions")
 }
 
 /// ConsumerGroupHeartbeat v1 came with Kafka 4.0.

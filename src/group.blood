@@ -8,11 +8,17 @@ priv const CONSUMER_GROUP_HEARTBEAT: i16 = 68
 priv const UNKNOWN_MEMBER_ID: i16 = 25
 priv const GROUP_ID_NOT_FOUND: i16 = 69
 priv const FENCED_MEMBER_EPOCH: i16 = 110
+/// Another consumer uses the instance ID now.
+priv const FENCED_INSTANCE_ID: i16 = 82
+/// Another consumer still uses the instance ID, or Kafka did not remove it yet after a crash.
+priv const UNRELEASED_INSTANCE_ID: i16 = 111
 
 /// The epoch of a member that is not in the group yet.
 priv const JOIN: i32 = 0
 /// The epoch of a member that must leave the group.
 priv const LEAVE: i32 = -1
+/// The epoch of a member with an instance ID that leaves for a short time. Kafka keeps its partitions for it.
+priv const COME_BACK: i32 = -2
 
 /// The most time that a member has to give a partition back. The Java client uses the same time.
 priv const GIVE_BACK_MS: i32 = 300_000
@@ -35,6 +41,11 @@ struct Heartbeat {
 /// What a member knows about its place in the group.
 struct Member {
     id: str,
+    /// The name that stays the same after a restart.
+    instance_id: Option<str> = .None,
+    /// Another consumer has the instance ID now. This member must not join again, or the two would remove each other
+    /// again and again.
+    is_fenced: bool = false,
     /// Kafka increases it when the partitions of the group change.
     epoch: i32 = JOIN,
     /// The partitions that we read. Kafka gives a partition to another member only after a heartbeat
@@ -56,13 +67,20 @@ struct Member {
 }
 
 /// A new member, with a random ID.
-fn Member.new() -> Member needs { std.sys.Random } fails { Error } {
-    Member { id: std.enc.hex_str(random_bytes(16)?) }
+fn Member.new(instance_id: Option<str> = .None) -> Member needs { std.sys.Random } fails { Error } {
+    Member { id: new_member_id()?, instance_id: instance_id.clone() }
+}
+
+priv fn new_member_id() -> str needs { std.sys.Random } fails { Error } { std.enc.hex_str(random_bytes(16)?) }
+
+/// A new member in the old way. Kafka chooses its ID.
+fn Member.new_classic(instance_id: Option<str>) -> Member {
+    Member { id: "", instance_id: instance_id.clone(), is_classic: true }
 }
 
 /// `sent_at` is the time of the request. Kafka can count from there.
 fn Member.use_heartbeat(mut m: Member, move h: Heartbeat, sent_at: u64) fails { Error } {
-    if m.epoch == LEAVE {
+    if m.epoch < JOIN {
         // The member left, so now it can join.
         m.epoch = JOIN
         return
@@ -71,6 +89,14 @@ fn Member.use_heartbeat(mut m: Member, move h: Heartbeat, sent_at: u64) fails { 
     m.epoch = h.epoch
     m.heartbeat_at = sent_at + h.interval_ms.to_u64() * 1_000_000
     if move h.assigned is .Some(assigned) { m.assigned = move assigned }
+}
+
+/// The join ended with `e`. If Kafka can have this member now, it refuses the next join with the same instance ID:
+/// Kafka 4.0 to 4.2 do this also if the member ID is the same. So the member says first that it comes back.
+fn Member.join_failed(mut m: Member, e: Error) {
+    if m.epoch != JOIN || m.instance_id is .None || e == .Broker(UNRELEASED_INSTANCE_ID) { return }
+    // After all other errors, Kafka did not get the join or refused it.
+    if is_group_moving(e) { m.epoch = COME_BACK }
 }
 
 /// Kafka answered a request of this member with `e`. Returns if the member lost its place in the group.
@@ -85,6 +111,12 @@ fn Member.lost_place(mut m: Member, e: Error) -> bool {
         .Broker(GROUP_ID_NOT_FOUND) if m.epoch != JOIN => JOIN,
         // Kafka still has the member, and Kafka 4.0 does not let it join before it leaves.
         .Broker(FENCED_MEMBER_EPOCH) => LEAVE,
+        // It wanted to leave, so this is not a problem.
+        .Broker(FENCED_INSTANCE_ID) if m.epoch < JOIN => JOIN,
+        .Broker(FENCED_INSTANCE_ID) => {
+            m.is_fenced = true
+            JOIN
+        }
         _ => return false,
     }
     m.owned = []
@@ -100,6 +132,10 @@ priv fn Member.lost_generation(mut m: Member, e: Error) -> bool {
         .Broker(UNKNOWN_MEMBER_ID | GROUP_ID_NOT_FOUND) if !m.id.is_empty() => m.id = "",
         // Kafka still knows the ID.
         .Broker(ILLEGAL_GENERATION | REBALANCE_IN_PROGRESS) => {}
+        .Broker(FENCED_INSTANCE_ID) => {
+            m.id = ""
+            m.is_fenced = true
+        }
         _ => return false,
     }
     m.leave_generation()
@@ -115,8 +151,15 @@ fn Member.leave_generation(mut m: Member) {
     m.heartbeat_at = 0
 }
 
-/// Kafka can know this member, so it must leave the group at the end.
-fn Member.must_leave(m: Member) -> bool { if m.is_classic { !m.id.is_empty() } else { m.epoch != JOIN } }
+/// Kafka can know this member, so it must leave the group at the end. In the old way, a member that comes back tells
+/// Kafka nothing.
+fn Member.must_leave(m: Member, for_good: bool) -> bool {
+    if m.is_classic { !m.id.is_empty() && (for_good || m.instance_id is .None) } else { m.epoch != JOIN }
+}
+
+/// In the old way, Kafka gives a new member its ID at once, and the member joins again with it. But with an instance
+/// ID, the first join is a real one, and its answer can take minutes.
+fn Member.waits_for_id(m: Member) -> bool { m.id.is_empty() && m.instance_id is .None }
 
 /// Finds the topic IDs for `named`. In the new way, `named` is empty, and Kafka sends the IDs.
 fn Member.find_ids(mut m: Member, all: Metadata) {
@@ -168,11 +211,12 @@ priv fn write_heartbeat(
     epoch: i32,
     topics: [str],
     owned: [GroupPartition],
+    instance_id: Option<str> = .None,
 ) {
     write_bytes(mut w, group)
     write_bytes(mut w, member_id)
     write_i32(mut w, epoch)
-    write_null(mut w) // group instance ID
+    write_nullable(mut w, instance_id)
     write_null(mut w) // rack
     write_i32(mut w, GIVE_BACK_MS)
     write_len(mut w, topics.len())

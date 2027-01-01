@@ -191,7 +191,7 @@ priv fn errors_with(max: (i16, i16, i16)) -> Vec<Option<Error>>
         .None
     } catch { e => .Some(e) })
     errors.push(try {
-        c.peers[0].conn.leave_group("g", member(2, [], []))?
+        c.peers[0].conn.leave_group("g", member(2, [], []), false)?
         .None
     } catch { e => .Some(e) })
     errors.push(try {
@@ -227,7 +227,7 @@ test "the requests of a member" {
         let m = member(2, [0, 1], [])
         let h = c.peers[0].conn.heartbeat("g", m, ["t", "u"])?
         assert h.epoch == 3 && h.assigned == .Some([part(0), part(1)])
-        c.peers[0].conn.leave_group("g", m)?
+        c.peers[0].conn.leave_group("g", m, false)?
         let some: Option<Member> = .Some(m.clone())
         assert summary(c.peers[0].conn.offset_fetch("g", some, orders([(0, 0), (1, 0)]), false)?) == [(0, 0, 7), (1, 0, -1)]
         assert summary(c.peers[0].conn.offset_commit("g", some, orders([(0, 5)]))?) == [(0, 0, -1)]

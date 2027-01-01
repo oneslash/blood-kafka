@@ -69,6 +69,18 @@ pub struct ConsumerConfig {
     ///
     /// Without it, you choose the partitions of each consumer.
     pub share_partitions: bool = false,
+    /// Only with `share_partitions`. A name for this consumer that stays the same when the program starts again
+    /// (`group.instance.id`). Each consumer of the group needs another one, for example the name of its computer.
+    ///
+    /// With it, `close` keeps the place in the group: Kafka does not give the partitions to other consumers, and this
+    /// one gets them back if it opens again in time. So a restart does not stop the other consumers. But nobody reads
+    /// these partitions until then. If the consumer does not come back, Kafka removes it, by default after 45 seconds.
+    /// See also `Consumer.close_and_leave`.
+    pub instance_id: Option<str> = .None,
+    /// Only with `share_partitions`, and only for the old way: Kafka removes a consumer that is silent for this time.
+    /// The brokers have limits for it, by default 6 seconds and 30 minutes. In the new way of Kafka 4, it is a setting
+    /// of the group: `consumer.session.timeout.ms`.
+    pub session_timeout_ms: u32 = 45_000,
     pub limits: FetchLimits = FetchLimits {},
     /// The most memory for the decompressed records of one `PartitionRecords`. If one batch needs more,
     /// `poll` fails with `TooLarge`. One `poll` can return each partition two times.
@@ -189,6 +201,8 @@ pub linear struct Consumer {
     priv member: Member,
     /// Only for `share`. Kafka said that it does not have the new way, or not for this group.
     priv only_classic: bool = false,
+    /// Only for the old way.
+    priv session_ms: i32 = SESSION_MS,
     /// Only for the old way. This consumer waits for the other members.
     priv joining: Option<Joining> = .None,
     /// Only for the leader of a group in the old way: the topics of all members when it shared the partitions.
@@ -238,26 +252,41 @@ pub linear struct Consumer {
 /// With `share_partitions`, it joins the group. If all partitions belong to other consumers, `poll`
 /// gets some of them later. In the old way of Kafka 3, this is always so. There, all other consumers of the group must
 /// call `poll` first, and Kafka waits some seconds for more consumers if the group is new.
+///
+/// `Broker(111)` means that another consumer has the same `instance_id`. This can also be the same program before a
+/// crash. Then Kafka needs some time to see that it is gone, by default 45 seconds, so call `open` again. In the old
+/// way, there is no such error, and the new consumer takes the place at once.
 pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    Consumer.of_config(move config)?.start_reading()?
+}
+
+/// The part of `open` without the network.
+fn Consumer.of_config(move config: ConsumerConfig) -> Consumer needs { std.sys.Random } fails { Error } {
     let ConsumerConfig {
-        hosts, topics, start, group, share_partitions, limits, max_records_bytes, isolation, connection,
+        hosts, topics, start, group, share_partitions, instance_id, session_timeout_ms, limits, max_records_bytes,
+        isolation, connection,
     } = move config
     if topics.is_empty() || (start is .Time(ms) && ms < 0) { fail .InvalidInput }
     if share_partitions {
         if (group.clone() ?? "").is_empty() { fail .InvalidInput }
         for t in topics { if !t.partitions.is_empty() { fail .InvalidInput } }
+        if instance_id == .Some("") { fail .InvalidInput }
+        if session_timeout_ms == 0 || session_timeout_ms > std.i32.MAX.to_u32() { fail .InvalidInput }
+    } else if instance_id is .Some(_) {
+        fail .InvalidInput
     }
-    let member = if share_partitions { Member.new()? } else { Member { id: "" } }
+    let member = if share_partitions { Member.new(instance_id)? } else { Member { id: "" } }
     let cluster = Cluster.new(hosts, move connection)?
-    let c = Consumer {
+    Consumer {
         topics: move topics,
         start,
         group: move group,
         share: share_partitions,
         member: move member,
+        session_ms: session_timeout_ms.to_i32(),
         first_partitions: [],
         group_fails_at: NO_LIMIT,
         group_try_at: 0,
@@ -276,7 +305,6 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
         retry: false,
         valid_until: 0,
     }
-    c.start_reading()?
 }
 
 /// Closes the consumer after an error.
@@ -287,7 +315,7 @@ fn Consumer.start_reading(move c: Consumer) -> Consumer
     let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
     let ready: Result<(), Error> = try { .Ok(c.prepare()?) } catch { e => .Err(e) }
     if ready is .Err(e) {
-        c.close_until(until)
+        c.close_until(until, false)
         fail e
     }
     c
@@ -298,23 +326,35 @@ fn Consumer.start_reading(move c: Consumer) -> Consumer
 /// With `share_partitions`, it leaves the group, so that the other consumers get the partitions soon.
 /// This takes at most `connection.timeout_ms`, and only a DNS lookup can take longer. If it does not
 /// work, Kafka removes the consumer after some time, by default 45 seconds.
+///
+/// With `instance_id`, the other consumers do not get the partitions before this time, because the consumer can come
+/// back. To leave at once, use `close_and_leave`.
 pub fn Consumer.close(move c: Consumer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
-    c.close_until(until)
+    c.close_until(until, false)
 }
 
-fn Consumer.close_until(move c: Consumer, until: u64)
+/// Same as `close`, but a consumer with `instance_id` leaves the group too. Use it if the consumer does not come back
+/// soon, or before it comes back with other `topics`.
+pub fn Consumer.close_and_leave(move c: Consumer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
-    if c.share && c.member.must_leave() {
+    let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
+    c.close_until(until, true)
+}
+
+fn Consumer.close_until(move c: Consumer, until: u64, for_good: bool)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    if c.share && c.member.must_leave(for_good) {
         // In a `defer`, a cancelled task can still send this request.
-        defer { c.leave(until) ?? () }
+        defer { c.leave(until, for_good) ?? () }
     }
     let Consumer {
         save_all_at: _, max_records_bytes: _, isolation: _, share: _, member: _, first_partitions: _, group_fails_at: _,
-        has_slow_error: _, only_classic: _, joining: _, sizes: _, sizes_valid_until: _,
+        has_slow_error: _, only_classic: _, session_ms: _, joining: _, sizes: _, sizes_valid_until: _,
         group_try_at: _, removed: _, lost_progress: _,
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
         retry: _, valid_until: _, stats: _,
@@ -341,6 +381,10 @@ fn Consumer.close_until(move c: Consumer, until: u64)
 /// If Kafka lost records that the consumer already read, it fails one time with `LostRecords` for each of these
 /// partitions. The error has the offset of the first lost record. The next `poll` continues there, so it returns all
 /// records that now have these offsets.
+///
+/// `Broker(82)` means that another consumer with the same `instance_id` took the place of this one. Then `poll`,
+/// `commit` and `keep_alive` always fail with it. Close the consumer, and check that each one has its own
+/// `instance_id`.
 pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { PollError }
@@ -500,7 +544,7 @@ priv fn Consumer.quiet_until(mut c: Consumer) -> u64 needs { std.sys.Poll, std.s
 /// With `share_partitions`, the errors `Broker(22)`, `Broker(25)`, `Broker(27)`, `Broker(69)` and `Broker(110)` mean
 /// that this consumer lost its place in the group. Then Kafka usually did not save the position, so the next owners of
 /// the partitions get the records since the last `commit` again. `commit` fails until the next `poll`, which joins the
-/// group again.
+/// group again. After `Broker(82)`, `poll` fails too, because another consumer has the same `instance_id`.
 pub fn Consumer.commit(mut c: Consumer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -1345,7 +1389,7 @@ priv fn Consumer.prepare_read_again(mut c: Consumer, mut last: Option<Error>, e:
 priv fn Consumer.forget_group_state(mut c: Consumer, e: Error) {
     match e {
         .Broker(STALE_MEMBER_EPOCH) => c.member.heartbeat_at = 0,
-        .Broker(UNSTABLE_OFFSET_COMMIT) => {}
+        .Broker(UNSTABLE_OFFSET_COMMIT | UNRELEASED_INSTANCE_ID) => {}
         _ => c.coordinator = .None,
     }
 }
@@ -1362,12 +1406,12 @@ priv fn is_partition_moving(e: Error) -> bool {
     }
 }
 
-/// Kafka needs some seconds for the first group of a cluster, or if the coordinator stops. An open
-/// transaction with offsets of the group ends soon too.
+/// Kafka needs some seconds for the first group of a cluster, or if the coordinator stops. An open transaction with
+/// offsets of the group ends soon too. And Kafka removes a consumer that crashed, so that its instance ID is free.
 priv fn is_group_moving(e: Error) -> bool {
     match e {
         .Broker(COORDINATOR_LOAD_IN_PROGRESS | COORDINATOR_NOT_AVAILABLE | NOT_COORDINATOR) => true,
-        .Broker(STALE_MEMBER_EPOCH | UNSTABLE_OFFSET_COMMIT | REQUEST_TIMED_OUT) => true,
+        .Broker(STALE_MEMBER_EPOCH | UNSTABLE_OFFSET_COMMIT | REQUEST_TIMED_OUT | UNRELEASED_INSTANCE_ID) => true,
         .Broker(_) => false,
         _ => can_retry(e),
     }
@@ -1382,6 +1426,7 @@ priv fn Consumer.update_group(mut c: Consumer, until: u64) -> Option<Error>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     if !c.share { return .None }
+    if c.member.is_fenced { return c.removed }
     c.removed = .None
     if std.sys.Clock.now() < c.group_try_at { return .None }
     let (problem, is_moving): (Option<Error>, bool) = try { (c.follow_group(until)?, true) } catch { e => {
@@ -1417,7 +1462,7 @@ fn Consumer.follow_group(mut c: Consumer, until: u64) -> Option<Error>
             .Ok(false) => {}
             .Err(e) => {
                 // Then it joins again.
-                if !c.lost_place(e) { fail e }
+                if !c.lost_place(e) || c.member.is_fenced { fail e }
                 c.stats.problems += 1
                 if is_lost { return .Some(e) }
                 is_lost = true
@@ -1462,23 +1507,29 @@ priv fn Consumer.heartbeat(mut c: Consumer, until: u64)
         c.member.heartbeat_at = sent_at + HEARTBEAT_MS * 1_000_000
         return
     }
-    let h = c.cluster.peers[i].conn.heartbeat(c.group.clone() ?? "", c.member, topics)?
+    let comes_back = c.member.epoch == COME_BACK
+    let h = c.cluster.peers[i].conn.heartbeat(c.group.clone() ?? "", c.member, topics) catch { e => {
+        c.member.join_failed(e)
+        fail e
+    } }
     c.member.use_heartbeat(move h, sent_at)?
+    // Kafka still has the old ID. It expects another one, as after a restart.
+    if comes_back { c.member.id = new_member_id()? }
 }
 
 /// If the coordinator moved or closed the connection, it tries one more time. Not more, because this can
 /// also mean that no broker works.
-fn Consumer.leave(mut c: Consumer, until: u64)
+fn Consumer.leave(mut c: Consumer, until: u64, for_good: bool)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    c.leave_once(end_of_try(until)) catch { e => {
+    c.leave_once(end_of_try(until), for_good) catch { e => {
         c.prepare_next_try(e, until)?
-        c.leave_once(until)?
+        c.leave_once(until, for_good)?
     } }
 }
 
-fn Consumer.leave_once(mut c: Consumer, until: u64)
+fn Consumer.leave_once(mut c: Consumer, until: u64, for_good: bool)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
@@ -1487,7 +1538,7 @@ fn Consumer.leave_once(mut c: Consumer, until: u64)
     if c.member.is_classic {
         c.cluster.peers[i].conn.leave_classic_group(group, c.member)?
     } else {
-        c.cluster.peers[i].conn.leave_group(group, c.member)?
+        c.cluster.peers[i].conn.leave_group(group, c.member, for_good)?
     }
 }
 
@@ -1549,10 +1600,12 @@ priv fn Consumer.lost_place(mut c: Consumer, e: Error) -> bool {
         || (e == .Broker(GROUP_ID_NOT_FOUND) && c.member.epoch == JOIN)
     if !c.member.is_classic && has_only_classic {
         c.only_classic = true
-        c.member = Member { id: "", is_classic: true }
+        c.member = Member.new_classic(c.member.instance_id)
     } else if !c.member.lost_place(e) {
         return false
     }
+    // For always.
+    if c.member.is_fenced { c.removed = .Some(e) }
     c.drop_positions()
     true
 }
