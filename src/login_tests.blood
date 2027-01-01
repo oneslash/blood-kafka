@@ -59,6 +59,151 @@ test "PLAIN sends the user name and the password" {
     }
 }
 
+priv fn token_login(token: str) -> Login {
+    Login { mechanism: .OAuthBearer, password: std.Redacted.new(token.clone()) }
+}
+
+priv fn with_token(token: str, extensions: [(str, str)]) -> Config {
+    let login = token_login(token)
+    login.extensions = extensions.to_vec()
+    Config { client_id: "me", timeout_ms: 1000, login: .Some(move login) }
+}
+
+test "OAUTHBEARER sends the token" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let cases: Vec<(Vec<(str, str)>, str)> = [
+            ([], "n,,\x01auth=Bearer a.b-c==\x01\x01"),
+            ([("one", "1"), ("two", "x=y z")], "n,,\x01auth=Bearer a.b-c==\x01one=1\x01two=x=y z\x01\x01"),
+        ]
+        for (extensions, want) in cases {
+            let config = with_token("a.b-c==", extensions)
+            let (error, sent) = log_in_with(config, [LOGIN_APIS.to_vec(), HANDSHAKE_OK.to_vec(), accepted("")])?
+            assert error is .None
+            assert sent[..23 + 6] == b"\x00\x00\x00\x19\x00\x11\x00\x01\x00\x00\x00\x01\x00\x02me\x00\x0bOAUTHBEARER"
+            let w = std.bytes.Bytes.new()
+            write_bytes(mut w, want)
+            write_no_tags(mut w)
+            // The size, and the header with the client ID.
+            assert sent[29 + 17..] == w.view_of()
+        }
+    }
+}
+
+test "the broker refuses the token" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let problem = accepted("{\"status\":\"invalid_token\"}")
+        // The answer after it. Without one, the message before says enough.
+        let cases: Vec<(Option<Vec<u8>>, i16)> = [
+            (.Some(b"\x00\x00\x3a\x03no\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec()), 58),
+            (.Some(b"\x00\x00\x22\x03no\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec()), 34),
+            (.Some(accepted("")), 58), (.None, 58),
+        ]
+        for (answer, want) in cases {
+            let answers: Vec<Vec<u8>> = [LOGIN_APIS.to_vec(), HANDSHAKE_OK.to_vec(), problem.clone()]
+            if answer is .Some(a) { answers.push(a.clone()) }
+            let (error, sent) = log_in_with(with_token("t", []), answers)?
+            assert error == .Some(.Broker(want)) && std.text.ends_with(std.text.from_utf8_lossy(sent), "\x02\x01\x00")
+        }
+    }
+}
+
+test "the next login uses the new token" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let (c, b) = logged_in(.Plain, 2000)?
+        defer c.close()
+        defer b.close()
+        let _ = b.requests()?
+        // A wrong one changes nothing.
+        let error: Option<Error> = try {
+            c.set_login(token_login("a b"))?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.InvalidInput) && c.login is .Some(old) && old.mechanism == .Plain
+        c.set_login(token_login("new"))?
+        // The old login is still good.
+        b.answer(EMPTY_METADATA)
+        let _ = c.metadata([])?
+        assert api_keys(b)? == [METADATA]
+        std.sim.Env.advance(std.time.millis(1800))
+        b.accept_login(.Plain, 0)?
+        b.answer(EMPTY_METADATA)
+        let _ = c.metadata([])?
+        let sent = b.requests()?
+        assert sent.len() == 3 && contains(sent[1].1, "auth=Bearer new\x01")
+    }
+}
+
+test "all connections of a client use the new token" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = two_brokers()
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let two = fake_broker(mut c, 2)?
+        defer two.close()
+        for i in 0..2u64 { ends_login(mut c, i) }
+        for (token, is_right) in [("new", true), ("a b", false)] {
+            let error: Option<Error> = try {
+                c.set_login(token_login(token))?
+                .None
+            } catch { e => .Some(e) }
+            assert error == (if is_right { .None } else { .Some(.InvalidInput) })
+            // New connections use the config.
+            assert c.config.login is .Some(l) && l.password.expose() == "new"
+        }
+        one.accept_login(.Plain, 0)?
+        two.accept_login(.Plain, 0)?
+        for id in [1i32, 2] { assert peer_error(mut c, address_of(id), false) is .None }
+        let first = one.requests()?
+        let second = two.requests()?
+        assert contains(first[1].1, "auth=Bearer new\x01") && contains(second[1].1, "auth=Bearer new\x01")
+    }
+}
+
+test "each client can get a new token" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let new = token_login("new")
+        let p = producer([1, 2])
+        defer p.close()
+        p.set_login(new)?
+        let c = consumer(.Latest, .None)
+        defer c.close()
+        c.set_login(new)?
+        let s = share_consumer([0])
+        defer s.close()
+        s.set_login(new)?
+        let a = admin()
+        defer a.close()
+        a.set_login(new)?
+        assert p.cluster.config.login is .Some(l) && l.password.expose() == "new"
+        assert c.cluster.config.login is .Some(l) && l.password.expose() == "new"
+        assert s.cluster.config.login is .Some(l) && l.password.expose() == "new"
+        assert a.cluster.config.login is .Some(l) && l.password.expose() == "new"
+    }
+}
+
+test "the queue uses the new token" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 2])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        ends_login(mut p.cluster, 0)
+        one.accept_login(.Plain, 0) catch { e => { p.close(); fail e } }
+        one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+        let q = SendQueue.new(move p, SendQueueConfig {})?
+        defer q.close()
+        push_all(q, values(["a"]))?
+        q.set_login(token_login("new"))?
+        let error: Option<Error> = try {
+            q.set_login(token_login("a b"))?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.InvalidInput) && run_all(q) == []
+        let sent = one.requests()?
+        assert sent.len() == 3 && contains(sent[1].1, "auth=Bearer new\x01")
+    }
+}
+
 test "the answer to a login can be longer than a string" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let long = accepted(std.text.repeat("x", MAX_STRING + 1))
@@ -558,15 +703,6 @@ test "the broker refuses the login" {
         let (error, sent) = log_in_with(config, [APIS.to_vec()])?
         assert error == .Some(.UnsupportedVersion)
         assert sent.is_empty()
-
-        // PLAIN uses this byte between the name and the password.
-        for (username, password) in [("me", "p\0w"), ("m\0e", "pw")] {
-            let secret = std.Redacted.new(password.clone())
-            config.login = .Some(Login { mechanism: .Plain, username: username.clone(), password: move secret })
-            let (error, sent) = log_in_with(config, [LOGIN_APIS.to_vec()])?
-            assert error == .Some(.InvalidInput)
-            assert sent.is_empty()
-        }
     }
 }
 
@@ -645,7 +781,23 @@ test "a wrong config fails before the first connection" {
             (Config { max_idle_ms: 0 }, false), (Config { max_idle_ms: 999 }, false),
             (Config { max_idle_ms: 1000 }, true), (Config { client_id: std.text.repeat("x", 32_768) }, false),
             (Config { client_id: std.text.repeat("x", 32_767) }, true),
+            (login(.Plain, "pw"), true), (login(.Plain, "p\0w"), false), (login(.ScramSha256, "p\0w"), false),
+            (with_token("a.b-c_d~e+f/G09==", []), true), (with_token("", []), false), (with_token("==", []), false),
+            (with_token("a=b", []), false), (with_token("a b", []), false), (with_token("a\x01b=c", []), false),
+            (with_token("t", [("azAZ", "a ~\t\r\n!"), ("b", "=")]), true),
+            (with_token("t", [("a", "1"), ("a", "2")]), false),
+            (with_token("t", [("", "1")]), false), (with_token("t", [("a", "")]), false),
+            (with_token("t", [("auth", "1")]), false), (with_token("t", [("a1", "1")]), false),
+            (with_token("t", [("a", "\x01")]), false), (with_token("t", [("a", "\x7f")]), false),
         ]
+        // Not for this mechanism, or a wrong user name.
+        let logins: Vec<(Mechanism, str, Vec<(str, str)>)> = [
+            (.Plain, "", []), (.Plain, "m\0e", []), (.ScramSha512, "me", [("a", "1")]), (.OAuthBearer, "me", []),
+        ]
+        for (mechanism, username, extensions) in move logins {
+            let login = Login { mechanism, username, password: std.Redacted.new("t"), extensions }
+            cases.push((Config { login: .Some(move login) }, false))
+        }
         for (config, is_right) in cases {
             let error: Option<Error> = try {
                 Connection.connect("broker-1", 9092, config)?.close()

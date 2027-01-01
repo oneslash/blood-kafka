@@ -3,21 +3,33 @@ namespace kafka
 
 priv const SASL_HANDSHAKE: i16 = 17
 priv const SASL_AUTHENTICATE: i16 = 36
+/// Error code.
+priv const SASL_AUTHENTICATION_FAILED: i16 = 58
 /// 30 days. A larger number from the broker must not cause an overflow.
 priv const MAX_LIFETIME_MS: u64 = 2_592_000_000
 
-/// A wrong user name or password fails with `.Broker(58)`.
+/// A wrong user name, password or token fails with `.Broker(58)`. An empty user name, or text that the mechanism cannot
+/// send, is `InvalidInput`.
 ///
-/// Kafka can limit the time of a login (`connections.max.reauth.ms`). If this time is almost over, the client logs in
+/// Kafka can limit the time of a login (`connections.max.reauth.ms`), and a login with a token ends with the token. If
+/// this time is almost over, the client logs in
 /// again on the same connection before the next request. If this fails, the request is not sent, you get the error of
 /// the login, and you must connect again. `Broker(34)` means that the broker does not want a second login now.
 ///
 /// `Consumer`, `ShareConsumer`, `Producer` and `Admin` connect again for you. But a `ShareConsumer` loses its records
 /// with the old connection, so `commit` fails, and other consumers get them again.
+///
+/// A token is only good for some time. Get a new one before 80% of this time is over, and give it to `set_login` of
+/// each client or `Connection`.
 pub struct Login {
     pub mechanism: Mechanism,
-    pub username: str,
+    /// Empty for `.OAuthBearer`, because the token has the user.
+    pub username: str = "",
+    /// For `.OAuthBearer`, the token.
     pub password: std.Redacted<str>,
+    /// More names and values for `.OAuthBearer`. Some services need them, for example `logicalCluster`. Kafka allows
+    /// only letters in the names.
+    pub extensions: Vec<(str, str)> = [],
 }
 
 @derive(Copy, Eq, Show)
@@ -26,6 +38,40 @@ pub enum Mechanism {
     Plain,
     ScramSha256,
     ScramSha512,
+    /// Sends a token from another service (OAUTHBEARER). Use this only with TLS, because a token is like a password.
+    OAuthBearer,
+}
+
+/// Before the first connection, because the error of a broker that is down would hide this one.
+fn check_login(login: Login) fails { Error } {
+    let secret = login.password.expose()
+    if login.mechanism != .OAuthBearer {
+        if login.username.is_empty() || !login.extensions.is_empty() { fail .InvalidInput }
+        if std.text.contains(login.username, "\0") || std.text.contains(secret, "\0") { fail .InvalidInput }
+        return
+    }
+    // With other characters, a part of the token could look like an extension.
+    if !login.username.is_empty() || !is_token(secret) { fail .InvalidInput }
+    for n in 0..login.extensions.len() {
+        let (name, value) = login.extensions[n]
+        if name.is_empty() || name == "auth" || value.is_empty() { fail .InvalidInput }
+        for b in std.bytes.of_str(name) { if !is_letter(b) { fail .InvalidInput } }
+        for b in std.bytes.of_str(value) { if !((b >= 32 && b <= 126) || b is 9 | 10 | 13) { fail .InvalidInput } }
+        for (other, _) in login.extensions[..n] { if other == name { fail .InvalidInput } }
+    }
+}
+
+priv fn is_letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+/// Letters, digits and some other characters, and then only `=` (RFC 6750).
+priv fn is_token(s: str) -> bool {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 61 { end -= 1 }
+    for b in std.bytes.of_str(s[..end]) {
+        // + - . / _ ~
+        if !is_letter(b) && !(b >= 48 && b <= 57) && !(b is 43 | 45 | 46 | 47 | 95 | 126) { return false }
+    }
+    end > 0
 }
 
 /// Logs in again on the open connection if the login ends soon (KIP-368). Kafka does not do this more than one time in
@@ -66,7 +112,6 @@ fn Connection.log_in(mut c: Connection, login: Login)
     fails { Error }
 {
     let password = login.password.expose()
-    if std.text.contains(login.username, "\0") || std.text.contains(password, "\0") { fail .InvalidInput }
     match login.mechanism {
         .Plain => {
             c.sasl_handshake("PLAIN")?
@@ -74,8 +119,59 @@ fn Connection.log_in(mut c: Connection, login: Login)
         }
         .ScramSha256 => c.scram(false, login.username, password)?,
         .ScramSha512 => c.scram(true, login.username, password)?,
+        .OAuthBearer => c.oauth_bearer(password, login.extensions)?,
     }
 }
+
+priv fn Connection.oauth_bearer(mut c: Connection, token: str, extensions: [(str, str)])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    c.sasl_handshake("OAUTHBEARER")?
+    let message = "n,,\x01auth=Bearer ${token}"
+    for (name, value) in extensions { message.push("\x01${name}=${value}") }
+    message.push("\x01\x01")
+    let problem = c.sasl_authenticate(message)?
+    if problem.is_empty() { return }
+    // The broker refused the token. It sends the error code after this message, and writes the problem to its log.
+    let end: Result<str, Error> = try { .Ok(c.sasl_authenticate("\x01")?) } catch { e => .Err(e) }
+    if end is .Err(.Broker(code)) { fail .Broker(code) }
+    fail .Broker(SASL_AUTHENTICATION_FAILED)
+}
+
+/// The next logins on this connection use this one. Call this before the token of the old one ends. An open connection
+/// keeps its login until this time is almost over.
+///
+/// Kafka does not allow another user or another mechanism on an open connection. Then the next login fails, and you
+/// must connect again. Fails with `InvalidInput` if Kafka cannot use the login, and then nothing changes.
+pub fn Connection.set_login(mut c: Connection, move login: Login) fails { Error } {
+    check_login(login)?
+    c.login = .Some(move login)
+}
+
+/// For all connections, also for the new ones.
+fn Cluster.set_login(mut c: Cluster, login: Login) fails { Error } {
+    check_login(login)?
+    c.config.login = .Some(login.clone())
+    for i in 0..c.peers.len() { c.peers[i].conn.login = .Some(login.clone()) }
+}
+
+/// Uses this login from now on, for example with a new token or a new password. Call this before the old token ends.
+/// The open connections use it for their next login, and new connections at once.
+///
+/// With another user or another mechanism, the open connections keep the old one until their login ends, and then the
+/// client connects again. Fails with `InvalidInput` if Kafka cannot use the login, and then nothing changes.
+pub fn Producer.set_login(mut p: Producer, login: Login) fails { Error } { p.cluster.set_login(login)? }
+
+/// Same as `Producer.set_login`.
+pub fn Consumer.set_login(mut c: Consumer, login: Login) fails { Error } { c.cluster.set_login(login)? }
+
+/// Same as `Producer.set_login`. With another user or another mechanism, a new connection loses the locks of the
+/// records, so call `commit` before it.
+pub fn ShareConsumer.set_login(mut c: ShareConsumer, login: Login) fails { Error } { c.cluster.set_login(login)? }
+
+/// Same as `Producer.set_login`.
+pub fn Admin.set_login(mut a: Admin, login: Login) fails { Error } { a.cluster.set_login(login)? }
 
 priv fn Connection.scram(mut c: Connection, sha512: bool, username: str, password: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }

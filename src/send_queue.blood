@@ -51,6 +51,8 @@ pub struct SendQueue {
     priv first_in_line: std.sync.Semaphore,
     /// From `run`.
     priv stats: std.sync.Mutex<ProducerStats>,
+    /// For `run`.
+    priv new_login: std.sync.Mutex<Option<Login>>,
 }
 
 /// Fails with `InvalidInput`, and closes the producer, if it has a `transactional_id`: the queue does not know
@@ -71,6 +73,7 @@ pub fn SendQueue.new(move producer: Producer, config: SendQueueConfig) -> SendQu
         free: std.sync.Semaphore.new(max_bytes),
         first_in_line: std.sync.Semaphore.new(1),
         stats: std.sync.Mutex.new(producer.stats()),
+        new_login: std.sync.Mutex.new(.None),
     }
     match q.producer.try_send(move producer) {
         .Ok(_) => {}
@@ -84,8 +87,9 @@ pub fn SendQueue.new(move producer: Producer, config: SendQueueConfig) -> SendQu
 pub fn SendQueue.close(move q: SendQueue)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
-    let SendQueue { producer, items, max_bytes: _, free: _, first_in_line: _, stats } = move q
+    let SendQueue { producer, items, max_bytes: _, free: _, first_in_line: _, stats, new_login } = move q
     let _ = std.sync.Mutex.into_inner(move stats)
+    let _ = std.sync.Mutex.into_inner(move new_login)
     std.sync.Channel.close_drain(move items) { move item =>
         let QueueItem { record: _, bytes: _, reply } = move item
         answer_and_release(move reply, .Err(.Closed))
@@ -127,6 +131,12 @@ pub fn SendQueue.stats(q: SendQueue) -> SendQueueStats {
         max_bytes: q.max_bytes,
         producer: q.stats.with { mut all => all.clone() },
     }
+}
+
+/// Same as `Producer.set_login`. Each task can call it at any time. `run` uses the login for its next requests.
+pub fn SendQueue.set_login(q: SendQueue, login: Login) fails { Error } {
+    check_login(login)?
+    q.new_login.with { mut next => next = .Some(login.clone()) }
 }
 
 /// `dropped` is the number of records that failed without a batch.
@@ -289,6 +299,8 @@ pub fn SendQueue.run(q: SendQueue, failed: |move ProducerRecord, Error| -> () fr
         dropped: 0,
     }
     while !std.tasks.scope_cancelled() && s.take(q, timeout_ms) {
+        // The queue checked it.
+        if q.new_login.with({ mut next => next.take() }) is .Some(login) { p.cluster.set_login(login) ?? () }
         // The end of this round.
         let until = deadline_after(timeout_ms)
         if s.has_waiting() { s.fill(q, mut p, until, failed) }
