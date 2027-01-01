@@ -124,13 +124,14 @@ struct Batch {
     tried: bool = false,
     /// The last try did not send it, because the leader did not read requests then.
     leader_is_quiet: bool = false,
-    /// After a problem, the new metadata can still have the old leader. This is when to ask again if that one is quiet.
-    ask_at: u64 = NO_LIMIT,
+    /// After a problem, the new metadata can still have the old leader. This is when to ask again if there was no
+    /// new try since then.
+    ask_at: u64 = 0,
     /// It is in the last request to its leader. A request does not always have space for all batches.
     has_space: bool = false,
     /// The last request that had space for a batch of this partition. The partitions take turns.
     turn: u64 = 0,
-    /// After a problem, the new batches of the other partitions go first until this time.
+    /// After a problem, the batches of the other partitions go first until this time.
     retry_at: u64 = 0,
     /// It is not in this round, because of `retry_at`.
     waits: bool = false,
@@ -264,15 +265,15 @@ priv fn Producer.send_all(mut p: Producer, records: [ProducerRecord]) -> Vec<Sen
         try_later(mut batches, start)
         p.start_next(mut batches, mut results)
         if batches.find_index({ b => !b.done }) is .None { break }
-        // A batch without a try does not wait.
-        let some_new = batches.find_index({ b => b.is_new() }) is .Some(_)
-        if !some_new {
+        let now = std.sys.Clock.now()
+        let some_ready = batches.find_index({ b => b.is_ready(now) }) is .Some(_)
+        if !some_ready {
             if !can_wait(until) { break }
             std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
         }
         start = std.sys.Clock.now()
         if start >= until || std.tasks.scope_cancelled() { break }
-        for b in mut batches { b.waits = some_new && b.tried && start < b.retry_at }
+        for b in mut batches { b.waits = some_ready && b.tried && start < b.retry_at }
         // If no broker answers, the next try uses the old leaders. It needs time too.
         p.refresh(mut batches, share(until, 2)) ?? ()
         // A slow DNS lookup can use all the time.
@@ -287,12 +288,17 @@ priv fn Producer.send_all(mut p: Producer, records: [ProducerRecord]) -> Vec<Sen
     results
 }
 
-/// Sets `retry_at` after a round that started at `start`. If a broker does not answer, a try can use half of the time
-/// that is left. Then the other partitions get at least the same time for their next batches.
+/// Sets `retry_at` after a round that started at `start`.
 priv fn try_later(mut batches: Vec<Batch>, start: u64) needs { std.sys.Clock } {
+    let at = time_for_others(start)
+    for b in mut batches { if b.has_space { b.retry_at = at } }
+}
+
+/// When to do something again that started at `start`. If a broker does not answer, this can use half of the time that
+/// is left. Then the other partitions get at least the same time.
+priv fn time_for_others(start: u64) -> u64 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let wait = std.num.max(now - start, TRY_AGAIN_MS * 1_000_000)
-    for b in mut batches { if b.has_space { b.retry_at = now + wait } }
+    now + std.num.max(now - start, TRY_AGAIN_MS * 1_000_000)
 }
 
 /// If Kafka has a batch, the next one of this partition takes its place.
@@ -332,8 +338,10 @@ fn Batch.start_part(mut b: Batch, transactional: bool) {
     b.tried = false
 }
 
-/// There was no try, and the next one can send it at once.
-priv fn Batch.is_new(b: Batch) -> bool { !b.done && !b.tried && !b.leader_is_quiet }
+/// The next round can send it at once.
+priv fn Batch.is_ready(b: Batch, now: u64) -> bool {
+    !b.done && !b.leader_is_quiet && (!b.tried || now >= b.retry_at)
+}
 
 /// Call this when the result of the batch is final.
 fn Producer.end_batch(mut p: Producer, b: Batch) {
@@ -579,14 +587,17 @@ fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    let start = std.sys.Clock.now()
     let names: Vec<str> = []
-    for b in mut batches {
-        if b.done || !b.tried || b.waits || (b.leader_is_quiet && std.sys.Clock.now() < b.ask_at) { continue }
-        b.ask_at = deadline_after(TRY_AGAIN_MS)
+    for b in batches {
+        if b.done || !b.tried || b.waits || start < b.ask_at { continue }
         if !names.contains(b.topic.name) { names.push(b.topic.name.clone()) }
     }
     if names.is_empty() { return }
-    let m = p.cluster.metadata(names, until)?
+    let asked: Result<Metadata, Error> = try { .Ok(p.cluster.metadata(names, until)?) } catch { e => .Err(e) }
+    let ask_at = time_for_others(start)
+    for b in mut batches { if names.contains(b.topic.name) { b.ask_at = ask_at } }
+    let m = asked?
     for i in 0..batches.len() {
         if batches[i].done || !names.contains(batches[i].topic.name) { continue }
         try {
@@ -679,6 +690,7 @@ fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
         batches[n].has_space = true
         batches[n].tried = true
         batches[n].turn = turn
+        batches[n].ask_at = 0
         if tried { p.stats.retries += 1 }
     }
     let (peers, failed) = p.cluster.leaders(ids, until)

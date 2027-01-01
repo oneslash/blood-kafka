@@ -658,6 +658,8 @@ priv fn Sending.start_batch(
 
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
     let b = p.new_batch(i, to)
+    // It does not go before the batches that need a new try.
+    for other in s.batches { b.turn = std.num.max(b.turn, other.turn + 1) }
     let builder = BatchBuilder.new()
     let records: Vec<Waiting> = []
     while s.topics[t].lanes[l].waiting.front() is .Some(next) {

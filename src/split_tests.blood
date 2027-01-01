@@ -110,13 +110,15 @@ test "a partition with a problem does not stop the next batches of the others" {
             one.answer(metadata_with(TOPIC_ID, [1, 2]))
         }
         one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
-        for offset in [20i64, 21, 22] { two.answer(produced(TOPIC_ID, [(1, 0, offset)])) }
+        for offset in 20i64..25 { two.answer(produced(TOPIC_ID, [(1, 0, offset)])) }
         p.max_batch_bytes = 600
         let start = std.sys.Clock.now()
-        assert send(mut p, [half(0, "a1"), half(1, "b1"), half(1, "b2"), half(1, "b3")]) == .Ok([
-            (0, [0], .Ok(10)), (1, [1], .Ok(20)), (1, [2], .Ok(21)), (1, [3], .Ok(22)),
+        let all = [half(0, "a1"), half(1, "b1"), half(1, "b2"), half(1, "b3"), half(1, "b4"), half(1, "b5")]
+        assert send(mut p, all) == .Ok([
+            (0, [0], .Ok(10)), (1, [1], .Ok(20)), (1, [2], .Ok(21)), (1, [3], .Ok(22)), (1, [4], .Ok(23)),
+            (1, [5], .Ok(24)),
         ])
-        // Each new try of partition 0 waits, also if partition 1 has new batches.
+        // Each new try of partition 0 waits. The batches of partition 1 would need more time if they did this too.
         assert ms_since(start) == 3 * TRY_AGAIN_MS
     }
 }
@@ -216,7 +218,6 @@ test "a request has a limit, and new batches are first" {
         one.answer(produced(TOPIC_ID, [(1, NOT_LEADER, -1)]))
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1)]))
-        one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(produced(TOPIC_ID, [(1, 0, 20)]))
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
@@ -224,9 +225,10 @@ test "a request has a limit, and new batches are first" {
         // Together, they are too large for one request.
         let records = [large("a", key_for(0), 9_000_000), large("b", key_for(1), 9_000_000)]
         assert send(mut p, records) == .Ok([(0, [0], .Ok(10)), (1, [1], .Ok(20))])
-        // The second one goes at once. Then they take turns.
+        // The second one goes at once. Then they take turns. In the next round, both are ready, so only the first one
+        // waits again.
         assert partitions_in(one.requests()?)? == [[0], [1], [0], [1], [0]]
-        assert ms_since(start) == 3 * TRY_AGAIN_MS && p.stats().retries == 3
+        assert ms_since(start) == 2 * TRY_AGAIN_MS && p.stats().retries == 3
 
         one.answer(produced(TOPIC_ID, [(0, 0, 11), (1, 0, 21)]))
         let records = [large("a", key_for(0), 7_900_000), large("b", key_for(1), 7_900_000)]
@@ -453,5 +455,81 @@ test "a request uses all the time before the next one" {
         let all = [large("a", key_for(0), 9_000_000), large("b", key_for(1), 9_000_000)]
         assert send(mut p, all) == .Ok([(0, [0], .Err(.TimedOut)), (1, [1], .Err(.TimedOut))])
         assert ms_since(start) == 1000 && one.requests()?.len() == 1
+    }
+}
+
+test "a partition with a problem can use the end of the time" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = small_batches([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        p.max_batch_bytes = 600
+        p.acks = .Leader
+        p.first_sequence = .None
+        one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 2]))
+        one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+        two.answer(produced(TOPIC_ID, [(1, 0, 20)]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 910_000_000 })
+        two.answer(produced(TOPIC_ID, [(1, 0, 21)]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        let start = std.sys.Clock.now()
+        assert send(mut p, [half(0, "a1"), half(1, "b1"), half(1, "b2")]) == .Ok([
+            (0, [0], .Ok(10)), (1, [1], .Ok(20)), (1, [2], .Ok(21)),
+        ])
+        // It waited long enough, so it needs no time before the new try.
+        assert ms_since(start) == 910
+    }
+}
+
+test "a broker that slows down the producer causes few questions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = small_batches([1, 2])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2)?
+        defer two.close()
+        p.max_batch_bytes = 600
+        let refused = produced(TOPIC_ID, [(0, NOT_LEADER, -1)])
+        one.answer(throttled(refused, 60_000, refused.len() - 5))
+        slow_second_answer(mut two, produced(TOPIC_ID, [(1, 0, 20)]), produced(TOPIC_ID, [(1, 0, 21)]))
+        two.answer(metadata_with(TOPIC_ID, [1, 2]))
+        for offset in 22i64..26 { two.answer(produced(TOPIC_ID, [(1, 0, offset)])) }
+        two.answer(metadata_with(TOPIC_ID, [2, 2]))
+        two.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+        let records: Vec<ProducerRecord> = [half(0, "a")]
+        for n in 1..7 { records.push(half(1, "b${n}-")) }
+        let start = std.sys.Clock.now()
+        assert send(mut p, records)?[0] == (0, [0], .Ok(10))
+        // One question after the slow answer, and the next one after all batches of partition 1.
+        let asked: Vec<i16> = []
+        for r in two.requests()? { asked.push(r.0) }
+        assert asked == [
+            PRODUCE, PRODUCE, METADATA, PRODUCE, PRODUCE, PRODUCE, PRODUCE, METADATA, PRODUCE,
+        ]
+        assert ms_since(start) == 150 + TRY_AGAIN_MS
+    }
+}
+
+test "the queue also sends a batch again if there are always new ones" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(1, 0, 20)]))
+        one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+        for offset in [21i64, 22] { one.answer(produced(TOPIC_ID, [(1, 0, offset)])) }
+        let q = SendQueue.new(move p, SendQueueConfig { max_bytes: 100_000_000 })?
+        defer q.close()
+        push_all(q, [large("a1", key_for(0), 9_000_000)])?
+        for n in 1..4 { q.push(large("b${n}", key_for(1), 9_000_000))? }
+        assert run_all(q) == []
+        assert names_in(one.requests()?)? == [["a1"], ["b1"], ["a1"], ["b2"], ["b3"]]
     }
 }
