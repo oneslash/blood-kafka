@@ -68,6 +68,7 @@ pub fn broker_tests.main()
     test_transactions()?
     let can_share = can_share_partitions()?
     test_sharing(can_share)?
+    test_share_groups()?
     test_exactly_once(can_share)?
     test_admin()?
     passed("our admin client creates, changes and deletes topics")

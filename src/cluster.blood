@@ -21,6 +21,18 @@ priv linear struct Peer {
     conn: Connection,
     /// See `group_peer` and `question_peer`.
     is_second: bool = false,
+    /// Only for a `ShareConsumer`.
+    session: ShareSession = ShareSession {},
+}
+
+/// What the broker knows about the partitions that a `ShareConsumer` reads on this connection. If the connection breaks,
+/// Kafka closes the session and unlocks its records.
+struct ShareSession {
+    /// For the next request.
+    epoch: i32 = OPEN_SESSION,
+    /// Each session of a consumer has another number. 0 if the session is not open.
+    number: u64 = 0,
+    partitions: Vec<GroupPartition> = [],
 }
 
 /// The brokers of a cluster, with open connections to some of them. Close it with `close`.
@@ -402,7 +414,7 @@ priv fn Cluster.open_peer(mut c: Cluster, a: Address, is_second: bool, until: u6
     c.peers.len() - 1
 }
 
-priv fn Cluster.drop_peer(mut c: Cluster, i: u64) needs { std.sys.Net, std.sys.Poll } {
+fn Cluster.drop_peer(mut c: Cluster, i: u64) needs { std.sys.Net, std.sys.Poll } {
     let old: Option<Peer> = try { .Some(c.peers.swap_remove(i)?) } catch { std.NotFound {} => .None }
     if move old is .Some(p) {
         c.stats.add(p.conn)
@@ -417,7 +429,7 @@ fn Cluster.network_stats(c: Cluster) -> NetworkStats {
 }
 
 priv fn close_peer(move p: Peer) needs { std.sys.Net, std.sys.Poll } {
-    let Peer { address: _, conn, is_second: _ } = move p
+    let Peer { address: _, conn, is_second: _, session: _ } = move p
     conn.close()
 }
 

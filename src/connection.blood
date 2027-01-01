@@ -661,7 +661,7 @@ fn Connection.round_trip(mut c: Connection, move request: std.bytes.Bytes, wait_
 
 /// After this, the connection is not usable until `receive_response` has the full answer. An error
 /// leaves the stream in an unknown state, so then it stays not usable.
-priv fn Connection.send_request(mut c: Connection, move request: std.bytes.Bytes, wait_ms: u32) -> Sent
+fn Connection.send_request(mut c: Connection, move request: std.bytes.Bytes, wait_ms: u32) -> Sent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
