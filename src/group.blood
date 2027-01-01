@@ -49,6 +49,8 @@ struct Member {
     is_classic: bool = false,
     /// Only for the old way: the partitions in `assigned`, with the names of the topics.
     named: Vec<MemberTopic> = [],
+    /// Only for the old way: when to look again for partitions in `named` that no broker knows.
+    find_ids_at: u64 = 0,
     /// Only for the old way: the group changes, so the next `poll` must give back all partitions and join again.
     must_join: bool = false,
 }
@@ -94,7 +96,8 @@ fn Member.lost_place(mut m: Member, e: Error) -> bool {
 /// The same for the old way.
 priv fn Member.lost_generation(mut m: Member, e: Error) -> bool {
     match e {
-        .Broker(UNKNOWN_MEMBER_ID) if !m.id.is_empty() => m.id = "",
+        // Kafka 4 has the second one if all members are gone.
+        .Broker(UNKNOWN_MEMBER_ID | GROUP_ID_NOT_FOUND) if !m.id.is_empty() => m.id = "",
         // Kafka still knows the ID.
         .Broker(ILLEGAL_GENERATION | REBALANCE_IN_PROGRESS) => {}
         _ => return false,

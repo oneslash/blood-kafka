@@ -234,8 +234,8 @@ pub linear struct Consumer {
 /// at once.
 ///
 /// With `share_partitions`, it joins the group. If all partitions belong to other consumers, `poll`
-/// gets some of them later. Before Kafka 4.0, this is always so, because all consumers of the group must call `poll`
-/// first.
+/// gets some of them later. In the old way of Kafka 3, this is always so. There, all other consumers of the group must
+/// call `poll` first, and Kafka waits some seconds for more consumers if the group is new.
 pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -609,7 +609,7 @@ pub fn Consumer.seek_to_last_commit(mut c: Consumer) {
 
 /// With `share_partitions`, tells Kafka that this consumer still works. Call it if you need long for the
 /// records of one `poll`. You can call it often: it sends something only if it is time, by default
-/// every 5 seconds, and every 3 seconds before Kafka 4.0. Without `share_partitions`, it does nothing.
+/// every 5 seconds, and every 3 seconds in the old way of Kafka 3. Without `share_partitions`, it does nothing.
 ///
 /// It does not move partitions, so you can still `commit` after it. But if Kafka wants to move some of
 /// them, it waits only 5 minutes for the next `poll`, and then it removes the consumer.
@@ -739,7 +739,13 @@ fn Consumer.prepare(mut c: Consumer)
         let try_until = end_of_try(until)
         let was_member = c.member.epoch > JOIN
         let done: Result<(), Error> = try {
-            .Ok(if c.share { c.follow_group(try_until)? } else { c.load_saved_offsets(mut positions, try_until)? })
+            if c.share {
+                // If it loses its place again and again, `poll` continues.
+                let _ = c.follow_group(try_until)?
+            } else {
+                c.load_saved_offsets(mut positions, try_until)?
+            }
+            .Ok(())
         } catch { e => .Err(e) }
         let .Err(e) = done else { break }
         // It joined the group in this try, or lost its place, so an older code is not the reason.
@@ -1371,33 +1377,40 @@ priv fn Consumer.update_group(mut c: Consumer, until: u64) -> Option<Error>
     if !c.share { return .None }
     c.removed = .None
     if std.sys.Clock.now() < c.group_try_at { return .None }
-    let done: Result<(), Error> = try { .Ok(c.follow_group(until)?) } catch { e => .Err(e) }
-    let .Err(e) = done else {
+    let (problem, is_moving): (Option<Error>, bool) = try { (c.follow_group(until)?, true) } catch { e => {
+        c.stats.problems += 1
+        c.forget_group_state(e)
+        (.Some(e), is_group_moving(e))
+    } }
+    let .Some(e) = problem else {
         // The next answer can still be the same problem.
         if c.joining is .None { c.group_fails_at = NO_LIMIT }
         return .None
     }
-    c.stats.problems += 1
-    c.forget_group_state(e)
     c.group_try_at = deadline_after(TRY_AGAIN_MS)
     if c.group_fails_at == NO_LIMIT { c.group_fails_at = deadline_after(c.cluster.config.timeout_ms.to_u64()) }
-    if is_group_moving(e) && std.sys.Clock.now() < c.group_fails_at { .None } else { .Some(e) }
+    if is_moving && std.sys.Clock.now() < c.group_fails_at { .None } else { .Some(e) }
 }
 
 /// Joins the group if necessary, and then does everything that Kafka asks for. It does not wait for the other members.
-fn Consumer.follow_group(mut c: Consumer, until: u64)
+///
+/// Returns an error if the member lost its place two times. Then wait a moment before the next call.
+fn Consumer.follow_group(mut c: Consumer, until: u64) -> Option<Error>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    while true {
+    let is_lost = false
+    loop {
         let done: Result<bool, Error> = try { .Ok(c.follow_once(until)?) } catch { e => .Err(e) }
         match done {
-            .Ok(true) => return,
+            .Ok(true) => return .None,
             .Ok(false) => {}
             .Err(e) => {
                 // Then it joins again.
                 if !c.lost_place(e) { fail e }
                 c.stats.problems += 1
+                if is_lost { return .Some(e) }
+                is_lost = true
             }
         }
     }
@@ -1412,7 +1425,7 @@ priv fn Consumer.follow_once(mut c: Consumer, until: u64) -> bool
     if c.member.is_classic {
         if c.member.epoch == JOIN || c.member.must_join { return c.join(until)? }
         c.heartbeat(until)?
-        c.check_sizes(until)?
+        if !c.member.must_join { c.check_sizes(until)? }
         if c.member.must_join { return false }
     } else {
         c.heartbeat(until)?
@@ -1487,10 +1500,12 @@ priv fn Consumer.move_partitions(mut c: Consumer, until: u64)
         // Another consumer waits for the next heartbeat.
         return
     }
-    if c.member.new_partitions().is_empty() && !c.member.misses_ids() { return }
+    let can_find = c.member.misses_ids() && std.sys.Clock.now() >= c.member.find_ids_at
+    if c.member.new_partitions().is_empty() && !can_find { return }
     let m = c.load_metadata(until)?
     c.use_metadata(m)
     c.member.find_ids(m)
+    c.member.find_ids_at = deadline_after(FIND_IDS_MS)
     let wanted = c.member.new_partitions()
     let positions: Vec<Position> = []
     for t in m.topics {

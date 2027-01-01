@@ -795,16 +795,17 @@ fn Connection.receive_response(mut c: Connection, sent: Sent) -> Vec<u8>
     c.receive_rest(prefix, sent, sent.deadline)?
 }
 
-/// Same as `receive_response`, but it waits only until `until`. `.None` if there is no answer yet. Then call it again.
-fn Connection.receive_until(mut c: Connection, sent: Sent, until: u64) -> Option<Vec<u8>>
+/// Same as `receive_response`, but it waits only until `wait_until`. `.None` if there is no answer yet. Then call it
+/// again. If the answer started, all of it must be there before `until`.
+fn Connection.receive_until(mut c: Connection, sent: Sent, wait_until: u64, until: u64) -> Option<Vec<u8>>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let prefix = c.receive(4, until) catch { e => {
+    let prefix = c.receive(4, wait_until) catch { e => {
         if e == .TimedOut && std.sys.Clock.now() < sent.deadline { return .None }
         fail e
     } }
-    .Some(c.receive_rest(prefix, sent, deadline_after(c.timeout_ms.to_u64()))?)
+    .Some(c.receive_rest(prefix, sent, until)?)
 }
 
 /// Waits until `receive_until` can have something new, or until `until`. It can return too early.
@@ -892,7 +893,8 @@ priv fn Connection.receive(mut c: Connection, size: u64, deadline: u64) -> Vec<u
                 c.send_raw(out, deadline) ?? ()
                 fail e
             } }
-            c.send_raw(out, deadline)?
+            // After an incomplete message, the broker cannot read the next one. So this is not `TimedOut`.
+            c.send_raw(out, deadline) catch { e => fail if e == .TimedOut { Error.Closed } else { e } }
             if full { break }
             // A broker can send TLS messages without end, and then `wait` never checks the time. But
             // the answer can be there already, so read one more time.

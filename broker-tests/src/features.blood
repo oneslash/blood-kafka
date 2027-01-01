@@ -68,28 +68,52 @@ priv fn test_features(mut a: kafka.Admin)
     assert a.features()? == before
 }
 
-/// Somebody turned off the new way to share partitions. Then our consumer uses the old one.
+/// Somebody turned off the new way to share partitions. Then our consumer uses the old one. After an update, it stays in
+/// its group, together with new consumers.
 priv fn without_new_groups(mut a: kafka.Admin)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error }
 {
     assert a.downgrade_feature("group.version", 0)? is .None
     feature_after(mut a, "group.version", 0)?
-    for (level, kind) in [(0i16, "classic"), (1, "consumer")] {
-        if level == 1 {
-            assert a.upgrade_feature("group.version", 1)? is .None
-            feature_after(mut a, "group.version", 1)?
-        }
-        let c = open_shared("features-${kind}")?
-        defer c.close()
-        let end = std.sys.Clock.now() + 30 * SECOND
-        while c.partitions().is_empty() {
+    let end = std.sys.Clock.now() + 90 * SECOND
+    let new = {
+        let old = open_shared("features")?
+        defer old.close()
+        while old.partitions().is_empty() {
             assert std.sys.Clock.now() < end
+            let _ = old.poll() ?? []
+        }
+        let count = old.partitions().len()
+        assert kind_of(mut a, "features")? == "classic"
+        assert a.upgrade_feature("group.version", 1)? is .None
+        feature_after(mut a, "group.version", 1)?
+
+        let c = open_shared("features")?
+        // Until each of the two has some partitions.
+        while c.partitions().is_empty() || old.partitions().len() + c.partitions().len() != count {
+            assert std.sys.Clock.now() < end
+            let _ = old.poll() ?? []
+            old.commit() ?? ()
             let _ = c.poll() ?? []
         }
-        let found = a.groups()?
-        assert found.find_index({ g => g.name == "features-${kind}" && g.kind == kind }) is .Some(_)
+        c
     }
+    defer new.close()
+    assert kind_of(mut a, "features")? == "consumer"
+    let some = new.partitions().len()
+    while new.partitions().len() == some {
+        assert std.sys.Clock.now() < end
+        let _ = new.poll() ?? []
+    }
+}
+
+priv fn kind_of(mut a: kafka.Admin, group: str) -> str
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for g in a.groups()? { if g.name == group { return g.kind.clone() } }
+    fail .Malformed
 }
 
 priv fn level_of(features: [kafka.Feature], name: str) -> i16 fails { kafka.Error } {

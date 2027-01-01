@@ -286,7 +286,7 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
   as long as Kafka waits for a silent consumer.
 - Consumers with and without `share_partitions` cannot use the same group at the same time. Java consumers can be in
   the group, also with their default settings. But if somebody changed their `partition.assignment.strategy` and it does
-  not have the `RangeAssignor`, `poll` can fail with `Broker(23)`.
+  not have the `RangeAssignor`, `open` or `poll` can fail with `Broker(23)`.
 
 Kafka 4.0 has a new way to share partitions (KIP-848), and the consumer uses it if the cluster has it. With older
 versions, and if the feature `group.version` is 0, it uses the old way, which Java calls `classic`. Your code is the same,
@@ -299,7 +299,9 @@ but the old way has some differences:
   of a group, this takes 3 seconds by default.
 - If a topic gets more partitions, the group finds them after at most 5 minutes.
 - After an update from Kafka 3 to Kafka 4, a consumer that is already in a group stays in the old way until it opens
-  again. Consumers of both ways can be in the same group, so you can restart them one after the other.
+  again or loses its place in the group. Consumers of both ways can be in the same group, so you can restart them one
+  after the other. Only if somebody set `group.consumer.migration.policy` of the brokers to another value than
+  `bidirectional` or `upgrade`, first stop all of them.
 
 ## Share groups
 

@@ -25,6 +25,8 @@ priv const SESSION_MS: i32 = 45_000
 priv const HEARTBEAT_MS: u64 = 3_000
 /// Kafka answers a join after at most `GIVE_BACK_MS`.
 priv const JOIN_MS: u64 = 305_000
+/// The time between two looks for partitions that no broker knows.
+priv const FIND_IDS_MS: u64 = 1_000
 /// The leader looks this soon for a topic that did not exist.
 priv const MISSING_TOPIC_MS: u64 = 10_000
 
@@ -58,6 +60,7 @@ struct Joined {
 @derive(Copy)
 struct Joining {
     sent: Sent,
+    sent_at: u64,
     /// From the answer to JoinGroup. `JOIN` if this is the JoinGroup request.
     generation: i32,
 }
@@ -113,7 +116,9 @@ priv fn decode_join_group(frame: [u8]) -> Joined fails { Error } {
     if error_code == 0 {
         if generation <= JOIN || id.is_empty() || protocol != .Some(RANGE) { fail .Malformed }
         // The leader gets all members, also itself. The others get nobody.
-        if (leader == id) != (members.find_index({ m => m.id == id }) is .Some(_)) { fail .Malformed }
+        // Only the leader gets the members, and it is one of them.
+        let has_me = members.find_index({ m => m.id == id }) is .Some(_)
+        if has_me != (leader == id) || (leader != id && !members.is_empty()) { fail .Malformed }
     }
     Joined { error_code, generation, id: move id, members: move members }
 }
@@ -170,7 +175,13 @@ priv fn decode_sync_group(frame: [u8]) -> Vec<MemberTopic> fails { Error } {
     skip_tags(mut r)?
     if !r.is_empty() { fail .Malformed }
     if error_code != 0 { fail .Broker(error_code) }
-    classic_assignment(frame[span.from..span.to])?
+    let topics = classic_assignment(frame[span.from..span.to])?
+    // The leader is another program, and Kafka does not check what it sends.
+    let seen = Set.new<(str, i32)>()
+    for t in topics {
+        for p in t.partitions { if p < 0 || !seen.insert((t.topic.clone(), p)) { fail .Malformed } }
+    }
+    topics
 }
 
 /// Request body of Heartbeat, v4.
@@ -287,7 +298,7 @@ fn Consumer.join(mut c: Consumer, until: u64) -> bool
     // Kafka gives a new member its ID at once.
     let wait_until = if c.member.id.is_empty() { until } else { std.sys.Clock.now() }
     let answer: Result<Option<Vec<u8>>, Error> = try {
-        .Ok(c.cluster.peers[i].conn.receive_until(joining.sent, wait_until)?)
+        .Ok(c.cluster.peers[i].conn.receive_until(joining.sent, wait_until, until)?)
     } catch { e => .Err(e) }
     if answer is .Ok(.None) { return true }
     c.stop_joining()
@@ -295,7 +306,9 @@ fn Consumer.join(mut c: Consumer, until: u64) -> bool
         .Ok(f) => f ?? [],
         .Err(e) => fail e,
     }
-    if joining.generation == JOIN { c.use_join(frame, until)? } else { c.use_sync(frame, joining.generation)? }
+    // A wait for other members is not a part of a problem with Kafka.
+    if c.group_fails_at != NO_LIMIT { c.group_fails_at += std.sys.Clock.now() - joining.sent_at }
+    if joining.generation == JOIN { c.use_join(frame, until)? } else { c.use_sync(frame, joining)? }
     false
 }
 
@@ -326,7 +339,7 @@ priv fn Consumer.send_and_wait(
     let sent = c.cluster.peers[i].conn.send_question(api_key, version, body.view_of())?
     sent.deadline = give_up_at
     c.cluster.peers[i].is_waiting = true
-    c.joining = .Some(Joining { sent, generation })
+    c.joining = .Some(Joining { sent, sent_at: std.sys.Clock.now(), generation })
 }
 
 priv fn Consumer.use_join(mut c: Consumer, frame: [u8], until: u64)
@@ -355,13 +368,15 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], until: u64)
     c.send_and_wait(SYNC_GROUP, 5, w, joined.generation, deadline_after(JOIN_MS), until)?
 }
 
-fn Consumer.use_sync(mut c: Consumer, frame: [u8], generation: i32) needs { std.sys.Clock } fails { Error } {
+fn Consumer.use_sync(mut c: Consumer, frame: [u8], joining: Joining) fails { Error } {
     let named = decode_sync_group(frame)?
     let topics = c.topic_names()
     named.retain { t => topics.contains(t.topic) }
     c.member.named = move named
-    c.member.epoch = generation
-    c.member.heartbeat_at = deadline_after(HEARTBEAT_MS)
+    c.member.find_ids_at = 0
+    c.member.epoch = joining.generation
+    // Kafka counts from its answer, and that can be long ago.
+    c.member.heartbeat_at = joining.sent_at + HEARTBEAT_MS * 1_000_000
 }
 
 /// How many partitions these topics have now.
