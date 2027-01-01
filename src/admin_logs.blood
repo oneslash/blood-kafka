@@ -48,7 +48,7 @@ pub fn Admin.log_levels(mut a: Admin, broker: i32) -> Vec<Logger>
     fails { Error }
 {
     let all: Vec<Logger> = []
-    for s in a.read_broker(LOGGER_RESOURCE, .Some(broker))? {
+    for s in a.settings_of(LOGGER_RESOURCE, broker_name(.Some(broker))?, .Some(broker))? {
         let .Some(level) = s.value else { fail .Malformed }
         all.push(Logger { name: s.name.clone(), level: log_level(level) })
     }
@@ -72,8 +72,8 @@ pub fn Admin.change_log_levels(mut a: Admin, change: LogChange, mode: AdminMode 
 {
     let set: Vec<(str, str)> = []
     for (name, level) in change.set { set.push((name.clone(), level_name(level))) }
-    let same = BrokerChange { broker: .Some(change.broker), set: move set, reset: change.reset.clone() }
-    a.change_broker(LOGGER_RESOURCE, same, mode)?
+    let broker: Option<i32> = .Some(change.broker)
+    a.change_settings_of(LOGGER_RESOURCE, broker_name(broker)?, broker, set, change.reset, mode)?
 }
 
 priv fn log_level(name: str) -> LogLevel {

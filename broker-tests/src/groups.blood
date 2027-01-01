@@ -84,6 +84,82 @@ priv fn test_groups(can_share: bool)
     check_results(a.delete_topics(["admin-h", "admin-old"])?, [(0, "admin-h"), (0, "admin-old")])
 }
 
+/// A group gets its own settings, also before it exists and after somebody deleted it.
+priv fn test_group_settings(can_share: bool)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+{
+    let a = open_admin("localhost:19093")?
+    defer a.close()
+    let group = "admin-own"
+    let name = "consumer.session.timeout.ms"
+    let change = kafka.GroupChange { group: group.clone(), set: [(name.clone(), "9000")] }
+    if !can_share {
+        // Kafka 3.8 does not know these settings.
+        let error: Option<kafka.Error> = try {
+            let _ = a.group_settings(group)?
+            .None
+        } catch { e => .Some(e) }
+        assert error == .Some(.Broker(INVALID_REQUEST))
+        assert a.change_group_settings(change)? is .Some(e) && e.code == INVALID_REQUEST
+        return
+    }
+    // The defaults are from `compose.yml`.
+    let interval = "consumer.heartbeat.interval.ms"
+    let before = a.group_settings(group)?
+    assert group_setting(before, name) == .Some(("8000", false)) && group_setting(before, interval) == .Some(("1000", false))
+    assert a.change_group_settings(change, .OnlyCheck)? is .None
+    // Kafka refuses these, and then it does not make the other change either.
+    for (wrong, value) in [("consumer.session.timeout", "9000"), (interval.clone(), "1"), (interval.clone(), "many")] {
+        let both = kafka.GroupChange { group: group.clone(), set: [(name.clone(), "9500"), (wrong.clone(), value.clone())] }
+        for mode in [kafka.AdminMode.OnlyCheck, .Apply] {
+            assert a.change_group_settings(both, mode)? is .Some(e) && e.code == INVALID_CONFIG && e.message.contains(wrong)
+        }
+    }
+    // After this newer change, the broker would also know the others.
+    let newer = kafka.GroupChange { group: group.clone(), set: [(interval.clone(), "1500")] }
+    assert a.change_group_settings(newer)? is .None
+    group_setting_after(mut a, group, interval, ("1500", true))?
+    assert group_setting(a.group_settings(group)?, name) == .Some(("8000", false))
+
+    assert a.change_group_settings(change)? is .None
+    group_setting_after(mut a, group, name, ("9000", true))?
+    let tool = "${TOOLS}/kafka-configs.sh ${SERVER} --describe --entity-type groups --entity-name ${group}"
+    assert in_container(tool)?.contains("${name}=9000")
+    // Another group does not have it.
+    assert group_setting(a.group_settings("admin-other")?, name) == .Some(("8000", false))
+
+    check_results(a.create_topics([kafka.NewTopic { name: "admin-g", replicas: .Some(2) }])?, [(0, "admin-g")])
+    let _ = leaders_after(mut a, "admin-g", 1)?
+    let start = [kafka.GroupOffset { topic: "admin-g", partition: 0, offset: 0 }]
+    assert a.set_group_offsets(group, start)?[0].error is .None
+    check_groups(a.delete_groups([group.clone()]), [(0, group.clone())])
+    assert group_setting(a.group_settings(group)?, name) == .Some(("9000", true))
+    check_results(a.delete_topics(["admin-g"])?, [(0, "admin-g")])
+
+    assert a.change_group_settings(kafka.GroupChange { group: group.clone(), reset: [name.clone(), interval.clone()] })? is .None
+    group_setting_after(mut a, group, name, ("8000", false))?
+    assert group_setting(a.group_settings(group)?, interval) == .Some(("1000", false))
+}
+
+/// The value, and if it is from the group itself.
+priv fn group_setting(all: [kafka.Setting], name: str) -> Option<(str, bool)> {
+    for s in all { if s.name == name { return .Some((s.value.clone() ?? "", s.is_own)) } }
+    .None
+}
+
+/// Waits until the broker has this value.
+priv fn group_setting_after(mut a: kafka.Admin, group: str, name: str, want: (str, bool))
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    for _ in 0..100 {
+        if group_setting(a.group_settings(group)?, name) == .Some(want.clone()) { return () }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .TimedOut
+}
+
 /// Reads and changes the offsets of a group that has read all 30 records of the topic, and of a group with a member.
 priv fn test_group_offsets(mut a: kafka.Admin)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }

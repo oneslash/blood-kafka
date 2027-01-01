@@ -4,6 +4,7 @@ namespace broker_tests
 
 priv const TOPIC_NOT_ALLOWED: i16 = 29
 priv const CLUSTER_NOT_ALLOWED: i16 = 31
+priv const GROUP_NOT_ALLOWED: i16 = 30
 priv const INVALID_REQUEST: i16 = 42
 
 priv fn access_rule(user: str, name: str, operation: kafka.Operation) -> kafka.AccessRule {
@@ -30,6 +31,7 @@ priv fn test_access(trusted: kafka.Tls)
     }
     assert a.access_rules()?.is_empty()
     transactions_of_bob(mut a, mut bob)?
+    if can_share_partitions()? { group_settings_of_bob(mut a, mut bob)? }
     topic_code_after(mut bob, 0)?
 
     // The first rule for the topic takes the access away from bob.
@@ -181,6 +183,32 @@ priv fn test_access(trusted: kafka.Tls)
     let b = open_admin("localhost:19092")?
     defer b.close()
     check_results(b.delete_topics(["access-a"])?, [(0, "access-a")])
+}
+
+/// bob may not see or change the settings of a group of alice.
+priv fn group_settings_of_bob(mut a: kafka.Admin, mut bob: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let alice = kafka.AccessRule { kind: .Group, name: "access-g", user: "User:alice", operation: .Read }
+    let _ = bob.group_settings("access-g")?
+    assert a.add_access_rules([alice.clone()])?[0].error is .None
+    let error: Option<kafka.Error> = .None
+    for _ in 0..100 {
+        error = try {
+            let _ = bob.group_settings("access-g")?
+            .None
+        } catch { e => .Some(e) }
+        if error is .Some(_) { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    assert error == .Some(.Broker(GROUP_NOT_ALLOWED))
+    let change = kafka.GroupChange { group: "access-g", set: [("consumer.session.timeout.ms", "9000")] }
+    for mode in [kafka.AdminMode.OnlyCheck, .Apply] {
+        assert bob.change_group_settings(change, mode)? is .Some(e) && e.code == GROUP_NOT_ALLOWED
+    }
+    assert a.delete_access_rules([alice])?[0].existed
+    let _ = rules_after(mut a, kafka.AccessFilter {}, 0)?
 }
 
 /// Waits until the broker knows this number of rules.

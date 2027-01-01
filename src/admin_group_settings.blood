@@ -1,0 +1,51 @@
+/// Reads and changes the settings of a group. DescribeConfigs v4 and IncrementalAlterConfigs v1.
+namespace kafka
+
+/// In the requests for the settings of a group.
+priv const GROUP_RESOURCE: u8 = 32
+
+/// In the answer, the value is from the group itself.
+priv const GROUP_SOURCE: u8 = 8
+
+/// For `Admin.change_group_settings`. The settings that are not here stay as they are.
+///
+/// Kafka makes all changes, or none of them if one is wrong. A setting can be here only one time.
+pub struct GroupChange {
+    pub group: str,
+    /// The name and the new value of each setting, for example `("consumer.session.timeout.ms", "60000")`.
+    pub set: Vec<(str, str)> = [],
+    /// The names of the settings that get the default of the brokers again.
+    pub reset: Vec<str> = [],
+}
+
+/// Gets all settings of a group, also those with the default of the brokers, in no fixed order. This needs Kafka 4.0 or
+/// newer, and an older one answers with `Broker(42)`.
+///
+/// The group does not need to exist: then it has the settings that it would get. It fails with `Broker(30)` if you may
+/// not see them.
+pub fn Admin.group_settings(mut a: Admin, group: str) -> Vec<Setting>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let all: Vec<Setting> = []
+    for s in a.settings_of(GROUP_RESOURCE, group, .None)? {
+        all.push(Setting { name: s.name.clone(), value: s.value.clone(), is_own: s.source == .Other(GROUP_SOURCE) })
+    }
+    all
+}
+
+/// Changes some settings of a group. This needs Kafka 4.0 or newer. The group does not need to exist, and the settings
+/// stay if somebody deletes it.
+///
+/// Returns `.None` if Kafka saved the change. It can take a moment until all brokers use it. If not, it returns the error
+/// of Kafka, for example 40 for a name that it does not know and for a wrong value, 30 if you may not change it, and 42
+/// if Kafka is too old. After the codes 7 (Kafka needed too much time) and -1, Kafka can have made the change.
+///
+/// After an error like `TimedOut` or `Closed`, Kafka can have made the change, and this function does not send it again.
+/// You can call it again with the same change.
+pub fn Admin.change_group_settings(mut a: Admin, change: GroupChange, mode: AdminMode = .Apply) -> Option<AdminError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    a.change_settings_of(GROUP_RESOURCE, change.group, .None, change.set, change.reset, mode)?
+}

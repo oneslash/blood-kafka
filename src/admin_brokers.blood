@@ -96,15 +96,15 @@ pub fn Admin.broker_settings(mut a: Admin, broker: Option<i32>) -> Vec<BrokerSet
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    a.read_broker(BROKER_RESOURCE, broker)?
+    a.settings_of(BROKER_RESOURCE, broker_name(broker)?, broker)?
 }
 
-/// The settings or the log levels of a broker. `kind` is the type of the resource.
-fn Admin.read_broker(mut a: Admin, kind: u8, broker: Option<i32>) -> Vec<BrokerSetting>
+/// The settings of a broker, its log levels, or the settings of a group. `kind` is the type of the resource, and `broker`
+/// is the one to ask, or `.None` for any broker.
+fn Admin.settings_of(mut a: Admin, kind: u8, name: str, broker: Option<i32>) -> Vec<BrokerSetting>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let name = broker_name(broker)?
     let w = std.bytes.Bytes.new()
     write_describe_settings(mut w, kind, [name.clone()])
     let until = a.until()
@@ -133,25 +133,33 @@ pub fn Admin.change_broker_settings(mut a: Admin, change: BrokerChange, mode: Ad
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    a.change_broker(BROKER_RESOURCE, change, mode)?
+    let name = broker_name(change.broker)?
+    a.change_settings_of(BROKER_RESOURCE, name, change.broker, change.set, change.reset, mode)?
 }
 
-/// Changes the settings or the log levels of a broker. `kind` is the type of the resource.
-fn Admin.change_broker(mut a: Admin, kind: u8, change: BrokerChange, mode: AdminMode) -> Option<AdminError>
+/// Changes what `settings_of` returns. It sends the change only one time.
+fn Admin.change_settings_of(
+    mut a: Admin,
+    kind: u8,
+    name: str,
+    broker: Option<i32>,
+    set: [(str, str)],
+    reset: [str],
+    mode: AdminMode,
+) -> Option<AdminError>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let name = broker_name(change.broker)?
     let w = std.bytes.Bytes.new()
     write_len(mut w, 1)
-    write_changes(mut w, kind, name, change.set, change.reset)
+    write_changes(mut w, kind, name, set, reset)
     w.push_byte(if mode == .OnlyCheck { 1 } else { 0 })
     write_no_tags(mut w)
     let until = a.until()
     let last: Option<Error> = .None
     loop {
         // Kafka did nothing until now, so all errors here are safe for a new try.
-        let found: Result<u64, Error> = try { .Ok(a.open_broker(change.broker, until)?) } catch { e => .Err(e) }
+        let found: Result<u64, Error> = try { .Ok(a.open_broker(broker, until)?) } catch { e => .Err(e) }
         match found {
             .Ok(i) => {
                 a.cluster.peers[i].conn.until = until
@@ -222,7 +230,7 @@ fn decode_cluster_info(version: i16, frame: [u8]) -> ClusterInfo fails { Error }
     ClusterInfo { id: move id, brokers: move brokers }
 }
 
-/// The answer to DescribeConfigs, v4, for one broker.
+/// The answer to DescribeConfigs, v4, for one resource.
 priv fn decode_broker_settings(kind: u8, name: str, frame: [u8]) -> Vec<BrokerSetting> fails { Error } {
     let r = std.bytes.Reader.new(frame)
     if read_broker_result(kind, name, frame, mut r)? is .Some(e) { fail .Broker(e.code) }
@@ -243,7 +251,7 @@ priv fn decode_broker_settings(kind: u8, name: str, frame: [u8]) -> Vec<BrokerSe
     settings
 }
 
-/// The answer to IncrementalAlterConfigs, v1, for one broker.
+/// The answer to IncrementalAlterConfigs, v1, for one resource.
 priv fn decode_broker_change(kind: u8, name: str, frame: [u8]) -> Option<AdminError> fails { Error } {
     let r = std.bytes.Reader.new(frame)
     let error = read_broker_result(kind, name, frame, mut r)?
