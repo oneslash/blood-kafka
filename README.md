@@ -1006,10 +1006,10 @@ for r in admin.delete_access_rules(rules)? {
 - `delete_access_rules` deletes only exactly the same rules. Look at `error` and at `existed`: if there is an error, or
   if `existed` is false, the user can still have access.
 - If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7, 41 or -1, Kafka can have
-  made it. You can make the same call again, but after a second delete, `existed` can be false.
+  made it. Make the same call again: Kafka never has a rule two times. But after a second delete, `existed` can be
+  false.
 - The code 54 means that the brokers have no authorizer, and 31 that you may not see or change the rules. `access_rules`
   fails with `Broker(54)` or `Broker(31)`. The other two functions have the code in the `error` of each result.
-- After an error like `TimedOut` or `Closed`, call it again with the same rules. Kafka never has a rule two times.
 - It can take a moment until all brokers know a change.
 
 ## Monitoring

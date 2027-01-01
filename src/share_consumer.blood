@@ -296,7 +296,7 @@ pub fn ShareConsumer.acknowledge(mut c: ShareConsumer, topic: str, partition: i3
 ///
 /// It takes at most `connection.timeout_ms`, and tries again after a temporary problem. If it fails, the error has all
 /// partitions with a problem. The group can get their records again, but Kafka can also have the results after the
-/// codes -1, 6, 7, 15 and 16, and after an error that is not `Broker`, for example `TimedOut` or `Closed`.
+/// codes -1, 3, 6 and 15, and after an error that is not `Broker`, for example `TimedOut` or `Closed`.
 /// `Broker(121)` means that you were too slow: the lock of a record ended.
 ///
 /// Also after an error, the consumer forgets all these records. Call `poll` to continue.
@@ -808,10 +808,7 @@ priv fn ShareConsumer.finish(mut c: ShareConsumer, rest: Acknowledge)
             let .Err(e) = result else { continue }
             c.stats.problems += 1
             if (is_state_moving(e) || e == .Broker(REQUEST_TIMED_OUT)) && can_wait(until) {
-                // While the state is not loaded, Kafka does nothing.
-                let is_loading = e == .Broker(COORDINATOR_LOAD_IN_PROGRESS)
-                let problem: Option<Error> = if h.problem is .None && !is_loading { .Some(e) } else { h.problem }
-                left.push(Held { problem, ..h })
+                left.push(Held { problem: .Some(h.problem ?? e), ..h })
             } else {
                 // A later error, for example an ended lock, must not hide that Kafka can have the answer.
                 add_failure(mut failed, h, h.problem ?? e)
