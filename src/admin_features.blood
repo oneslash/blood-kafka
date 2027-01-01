@@ -26,7 +26,7 @@ pub struct FeatureRange {
 /// Gets the features of the cluster, sorted by name. After an update of Kafka, you can see here what the cluster does
 /// not use yet: `supported.max` is larger than `level`.
 ///
-/// This asks one server, and the others can have another version of Kafka. But Kafka asks all of them before an
+/// This asks one server, and the others can have another version of Kafka. But Kafka checks all of them before an
 /// upgrade. After a change, it can take a moment until all servers know the new level.
 pub fn Admin.features(mut a: Admin) -> Vec<Feature>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
@@ -45,19 +45,21 @@ pub fn Admin.features(mut a: Admin) -> Vec<Feature>
 /// Sets a feature to a higher level. Do this after all servers have the new version of Kafka, and work well. **Often
 /// there is no way back:** see `downgrade_feature`. With `.OnlyCheck`, Kafka only says if it would work.
 ///
-/// Kafka 4.0 says that it changed `kraft.version`, but it does not do it. Newer versions do.
+/// Kafka 4.0 says that it upgraded `kraft.version`, but it does not do it. Newer versions do.
 ///
 /// Returns `.None` if Kafka made the change, or if the feature already has this level. If not, it returns the error of
 /// Kafka, for example 95 if a server cannot use this level or the feature is at a higher level, and 31 if you may not
-/// do this. After the codes 7 (Kafka needed too much time), 41 (the cluster got another controller) and -1, Kafka can have
-/// made the change.
+/// do this. After the codes 7 (Kafka needed too much time), 41 (the cluster got another controller) and -1, Kafka can
+/// have made the change.
 ///
 /// If it fails with an error, for example `TimedOut` or `Closed`, Kafka can also have made the change, because this
-/// function sends the request only one time. You can make the same call again.
+/// function sends the request only one time. You can make the same call again. An empty name or a level below 1 is
+/// `InvalidInput`.
 pub fn Admin.upgrade_feature(mut a: Admin, name: str, level: i16, mode: AdminMode = .Apply) -> Option<AdminError>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
+    if level < 1 { fail .InvalidInput }
     a.update_feature(name, level, UPGRADE, mode)?
 }
 
@@ -66,7 +68,9 @@ pub fn Admin.upgrade_feature(mut a: Admin, name: str, level: i16, mode: AdminMod
 /// Kafka refuses this if it would lose metadata. So for `metadata.version`, most steps back are not possible, and
 /// `kraft.version` never goes back.
 ///
-/// The result is the same as for `upgrade_feature`, and 95 is also for a level that is higher than now.
+/// The result is the same as for `upgrade_feature`, and 95 is also for a level that is higher than now. But Kafka 3.8
+/// returns no error if it does not know the feature and the level is 0. An empty name or a negative level is
+/// `InvalidInput`.
 pub fn Admin.downgrade_feature(mut a: Admin, name: str, level: i16, mode: AdminMode = .Apply) -> Option<AdminError>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -124,17 +128,22 @@ priv fn decode_features(frame: [u8]) -> Vec<Feature> fails { Error } {
     let _throttle_time_ms = read_i32(mut r)?
     let (supported, levels): (Vec<(str, i16, i16)>, Vec<(str, i16, i16)>) = ([], [])
     let epoch: i64 = -1
+    let last_tag: Option<u64> = .None
     for _ in 0..read_uvarint(mut r)? {
         let tag = read_uvarint(mut r)?
+        // Each tag can be there only one time, and they are in order.
+        if last_tag is .Some(before) && tag <= before { fail .Malformed }
+        last_tag = .Some(tag)
         let size = read_uvarint(mut r)?
         let span = read_span(mut r, size)?
         let value = frame[span.from..span.to]
         match tag {
             0 => supported = read_features(value)?,
             1 => {
+                if value.len() != 8 { fail .Malformed }
                 let inner = std.bytes.Reader.new(value)
                 epoch = read_i64(mut inner)?
-                if !inner.is_empty() { fail .Malformed }
+                if epoch < -1 { fail .Malformed }
             }
             2 => levels = read_features(value)?,
             _ => {}
@@ -142,10 +151,14 @@ priv fn decode_features(frame: [u8]) -> Vec<Feature> fails { Error } {
     }
     let all: Vec<Feature> = []
     for (name, min, max) in move supported {
+        if min < 0 || max < min { fail .Malformed }
         all.push(Feature { name: move name, level: .None, supported: .Some(FeatureRange { min, max }) })
     }
-    // Kafka sends the same number for the lowest and the highest level.
-    for (name, level, _) in move levels {
+    // Without the epoch, the levels mean nothing.
+    if epoch < 0 { levels = [] }
+    // Kafka sends the same number for the highest and the lowest level.
+    for (name, level, min) in move levels {
+        if min < 0 || level < min { fail .Malformed }
         all.push(Feature { name: move name, level: .Some(level), supported: .None })
     }
     all.sort_by { x, y => x.name.cmp(y.name) }
@@ -160,7 +173,7 @@ priv fn decode_features(frame: [u8]) -> Vec<Feature> fails { Error } {
             features.push(move f)
         }
     }
-    // Kafka does not send a level of 0. Without the epoch, the levels mean nothing.
+    // Kafka does not always send a level of 0.
     for f in mut features { f.level = if epoch < 0 { .None } else { .Some(f.level ?? 0) } }
     features
 }

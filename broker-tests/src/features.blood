@@ -22,15 +22,28 @@ priv fn test_features(mut a: kafka.Admin)
             }
             // Feature: NAME SupportedMinVersion: MIN SupportedMaxVersion: MAX FinalizedVersionLevel: LEVEL Epoch: EPOCH
             if words.len() < 8 || words[1] != f.name { continue }
-            // For this one, the tool shows names like 4.0-IV3.
-            if f.name != "metadata.version" {
+            if f.name == "metadata.version" {
+                // The tool shows names like 4.0-IV3 here. The cluster is new, so it has the highest level.
+                assert words[5] == words[7] && level == range.max
+            } else {
                 assert words[3] == "${range.min}" && words[5] == "${range.max}" && words[7] == "${level}"
             }
             same += 1
         }
     }
     assert same == before.len() && same == std.text.split(table, "Feature:").len() - 1
-    assert before.find_index({ f => f.name == "metadata.version" }) is .Some(_)
+
+    let metadata = level_of(before, "metadata.version")?
+    for mode in [kafka.AdminMode.OnlyCheck, .Apply] {
+        // It already has this level.
+        assert a.upgrade_feature("metadata.version", metadata, mode)? is .None
+        assert a.downgrade_feature("metadata.version", metadata, mode)? is .None
+        let lower = a.upgrade_feature("metadata.version", metadata - 1, mode)?
+        assert lower is .Some(e) && e.code == WRONG_LEVEL
+    }
+    // This would lose metadata.
+    assert a.downgrade_feature("metadata.version", 7, .OnlyCheck)? is .Some(e) && e.code == WRONG_LEVEL
+    assert a.features()? == before
 
     for (name, level) in [("metadata.version", 30_000i16), ("no.such.feature", 1)] {
         for mode in [kafka.AdminMode.OnlyCheck, .Apply] {
@@ -38,18 +51,25 @@ priv fn test_features(mut a: kafka.Admin)
             assert e.code == WRONG_LEVEL && e.message.contains(name)
         }
     }
-    // Kafka 3.8 has only `metadata.version`.
-    if before.find_index({ f => f.name == "transaction.version" }) is .Some(_) {
-        assert a.downgrade_feature("transaction.version", 1, .OnlyCheck)? is .None
-        assert a.upgrade_feature("transaction.version", 1)? is .Some(e) && e.code == WRONG_LEVEL
+    // Kafka 3 has only `metadata.version` here. The version decides what we expect, not the result.
+    let version = in_container("${TOOLS}/kafka-topics.sh --version 2>/dev/null")?
+    if !std.text.starts_with(version, "3.") {
+        let now = level_of(before, "transaction.version")?
+        assert a.downgrade_feature("transaction.version", now - 1, .OnlyCheck)? is .None
+        assert a.upgrade_feature("transaction.version", now - 1)? is .Some(e) && e.code == WRONG_LEVEL
         assert a.features()? == before
-        assert a.downgrade_feature("transaction.version", 1)? is .None
-        feature_after(mut a, "transaction.version", 1)?
-        assert a.downgrade_feature("transaction.version", 2)? is .Some(e) && e.code == WRONG_LEVEL
-        assert a.upgrade_feature("transaction.version", 2)? is .None
-        feature_after(mut a, "transaction.version", 2)?
+        assert a.downgrade_feature("transaction.version", now - 1)? is .None
+        feature_after(mut a, "transaction.version", now - 1)?
+        assert a.downgrade_feature("transaction.version", now)? is .Some(e) && e.code == WRONG_LEVEL
+        assert a.upgrade_feature("transaction.version", now)? is .None
+        feature_after(mut a, "transaction.version", now)?
     }
     assert a.features()? == before
+}
+
+priv fn level_of(features: [kafka.Feature], name: str) -> i16 fails { kafka.Error } {
+    for f in features { if f.name == name && f.level is .Some(level) { return level } }
+    fail .Malformed
 }
 
 /// Waits until the broker knows this level.

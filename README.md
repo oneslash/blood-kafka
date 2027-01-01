@@ -683,7 +683,7 @@ if admin.upgrade_feature("group.version", 1, .OnlyCheck)? is .Some(e) {
 - **Often there is no way back.** `downgrade_feature` sets a lower level, but Kafka refuses this if it would lose
   metadata. So after an upgrade of `metadata.version`, you often cannot go back to the older version of Kafka.
 - `31` means that you may not change the features. Everybody can see them.
-- Kafka 4.0 says that it changed `kraft.version`, but it does not do it. Newer versions do.
+- `kraft.version` never goes back. Kafka 4.0 says that it upgraded it, but it does not do it. Newer versions do.
 - If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7, 41 or -1, Kafka can have
   made it. You can make the same call again.
 
