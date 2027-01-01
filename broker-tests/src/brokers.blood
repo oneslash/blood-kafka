@@ -217,8 +217,9 @@ priv fn test_quorum(mut a: kafka.Admin)
     assert value_in(status, "LeaderId:") == "1" && value_in(status, "LeaderEpoch:") == "${q.leader_epoch}"
     // The list of controllers is fixed, so a voter has no ID.
     assert one.directory_id is .None && two.listeners.is_empty()
-    // Kafka 3.9 and newer send more. These versions can share partitions.
-    if can_share_partitions()? {
+    // Kafka 3.9 and newer send more.
+    let version = in_container("${TOOLS}/kafka-topics.sh --version 2>/dev/null")?
+    if !std.text.starts_with(version, "3.") || std.text.starts_with(version, "3.9.") {
         assert one.listeners == [kafka.QuorumListener { name: "CONTROLLER", host: "kafka", port: 9093 }]
         assert two.directory_id is .Some(id) && id.len() == 22 && status.contains(id)
     } else {

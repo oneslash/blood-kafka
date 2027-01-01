@@ -257,7 +257,39 @@ test "a controller that works says more than a broken one" {
         // Nobody knows it, so a new try does not help.
         for api in mut a.cluster.peers[0].conn.apis { if api.api_key == DESCRIBE_QUORUM { api.min_version = 9 } }
         let before = std.sys.Clock.now()
-        assert quorum_result(mut a) is .Err(_) && std.sys.Clock.now() - before < 100_000_000
+        assert quorum_result(mut a) == .Err(.UnsupportedVersion) && std.sys.Clock.now() - before < 100_000_000
+    }
+}
+
+test "the time of silent controllers" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // Together, they need one half of the time. After that, there is a new try every 0.1 seconds.
+        let start = std.sys.Clock.now()
+        assert quorum_result(mut a) is .Err(_) && std.sys.Clock.now() - start == 900_000_000
+        assert one.requests()?.len() == 1 && two.requests()?.len() == 1
+    }
+}
+
+test "a controller that does not read now" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // This client is over a limit of the first one, for longer than one try. So the second one gets all its time.
+        a.cluster.peers[0].conn.quiet_until = std.sys.Clock.now() + 900_000_000
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 300_000_000 })
+        two.answer(quorum_answer(2, 0, 0))
+        assert a.quorum()? == quorum_of(2)
+        assert one.requests()?.is_empty() && two.requests()?.len() == 1
     }
 }
 
