@@ -1,0 +1,102 @@
+/// Says which metrics Kafka asks from its clients (KIP-714). ListClientMetricsResources v0, DescribeConfigs v4 and
+/// IncrementalAlterConfigs v1.
+namespace kafka
+
+priv const LIST_CLIENT_METRICS: i16 = 74
+
+/// In the requests for the settings of a subscription.
+priv const CLIENT_METRICS_RESOURCE: u8 = 16
+
+/// In the answer, the value is from the subscription itself.
+priv const CLIENT_METRICS_SOURCE: u8 = 7
+
+/// For `Admin.change_metrics_subscription`. The settings that are not here stay as they are.
+///
+/// Kafka makes all changes, or none of them if one is wrong. A setting can be here only one time.
+pub struct MetricsChange {
+    /// The name of the subscription. Kafka makes a new one if it does not exist.
+    pub subscription: str,
+    /// The name and the new value of each setting:
+    ///
+    /// - `metrics`: the metrics that the clients send, as the starts of their names with commas between them, for
+    ///   example `org.apache.kafka.producer.`. `*` means all. Without it, the clients send nothing for this subscription.
+    /// - `interval.ms`: how often they send them, from 100 to 3600000. The default is 300000 (5 minutes).
+    /// - `match`: which clients do this, as regular expressions with commas between them, for example
+    ///   `client_id=billing.*`. Each one must fit the whole value, and a client must fit all of them. Without it, all
+    ///   clients do it. The names are `client_id`, `client_instance_id`, `client_software_name`,
+    ///   `client_software_version`, `client_source_address` and `client_source_port`. Use each name only one time: if
+    ///   not, Kafka only uses the last one. An expression cannot have a comma or `=`.
+    pub set: Vec<(str, str)> = [],
+    /// The names of the settings that get their default again. A subscription without own settings does not exist any
+    /// more, so all three names here delete it.
+    pub reset: Vec<str> = [],
+}
+
+/// Lists the names of all subscriptions for client metrics, sorted.
+///
+/// It fails with `Broker(31)` if you may not see them.
+pub fn Admin.metrics_subscriptions(mut a: Admin) -> Vec<str>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let until = a.until()
+    let last: Option<Error> = .None
+    loop {
+        try {
+            let i = a.open_peer(until)?
+            // The body has only the tags.
+            return decode_metrics_subscriptions(a.cluster.peers[i].conn.ask(LIST_CLIENT_METRICS, 0, 0, [0])?)?
+        } catch { e => wait_after(mut last, e, until)? }
+    }
+}
+
+/// Gets the settings of a subscription for client metrics, in no fixed order. Kafka 4.1 or newer also returns those with
+/// their default. An older one returns only the own settings of the subscription.
+///
+/// A subscription that does not exist has no own settings, and this is not an error. It fails with `Broker(31)` if you
+/// may not see them, and with `Broker(42)` if the name is empty.
+pub fn Admin.metrics_subscription(mut a: Admin, name: str) -> Vec<Setting>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let all: Vec<Setting> = []
+    for s in a.settings_of(CLIENT_METRICS_RESOURCE, name, .None)? {
+        let is_own = s.source == .Other(CLIENT_METRICS_SOURCE)
+        all.push(Setting { name: s.name.clone(), value: s.value.clone(), is_own })
+    }
+    all
+}
+
+/// Makes, changes or deletes a subscription for client metrics. This library does not send such metrics itself, but for
+/// example the Java clients do. The brokers need a plugin that takes them.
+///
+/// Returns `.None` if Kafka saved the change. It can take a moment until all brokers use it. If not, it returns the
+/// error of Kafka, for example 42 for an unknown setting, an empty name or an interval that is too short or too long, 40
+/// for a wrong `match`, and 31 if you may not change it. An interval that is not a number gives 40, and -1 before Kafka
+/// 4.0. After the codes 7 (Kafka needed too much time) and -1, Kafka can have made the change.
+///
+/// After an error like `TimedOut` or `Closed`, Kafka can have made the change, and this function does not send it again.
+/// You can call it again with the same change.
+pub fn Admin.change_metrics_subscription(mut a: Admin, change: MetricsChange, mode: AdminMode = .Apply) -> Option<AdminError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    a.change_settings_of(CLIENT_METRICS_RESOURCE, change.subscription, .None, change.set, change.reset, mode)?
+}
+
+/// The answer to ListClientMetricsResources, v0.
+priv fn decode_metrics_subscriptions(frame: [u8]) -> Vec<str> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let code = read_i16(mut r)?
+    let names: Vec<str> = []
+    for _ in 0..read_len(mut r)? {
+        names.push(read_string(frame, mut r)?)
+        skip_tags(mut r)?
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    if code != 0 { fail .Broker(code) }
+    names.sort()
+    names
+}

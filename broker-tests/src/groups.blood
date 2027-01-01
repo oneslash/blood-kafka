@@ -124,6 +124,10 @@ priv fn test_group_settings(can_share: bool)
 
     assert a.change_group_settings(change)? is .None
     group_setting_after(mut a, group, name, ("9000", true))?
+    // The tool and the next clients can ask the other broker.
+    let other = open_admin("localhost:19092")?
+    defer other.close()
+    group_setting_after(mut other, group, name, ("9000", true))?
     let tool = "${TOOLS}/kafka-configs.sh ${SERVER} --describe --entity-type groups --entity-name ${group}"
     assert in_container(tool)?.contains("${name}=9000")
     // Another group does not have it.
@@ -131,6 +135,7 @@ priv fn test_group_settings(can_share: bool)
 
     check_results(a.create_topics([kafka.NewTopic { name: "admin-g", replicas: .Some(2) }])?, [(0, "admin-g")])
     let _ = leaders_after(mut a, "admin-g", 1)?
+    let _ = leaders_after(mut other, "admin-g", 1)?
     let start = [kafka.GroupOffset { topic: "admin-g", partition: 0, offset: 0 }]
     assert a.set_group_offsets(group, start)?[0].error is .None
     check_groups(a.delete_groups([group.clone()]), [(0, group.clone())])

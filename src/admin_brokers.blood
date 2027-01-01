@@ -99,8 +99,8 @@ pub fn Admin.broker_settings(mut a: Admin, broker: Option<i32>) -> Vec<BrokerSet
     a.settings_of(BROKER_RESOURCE, broker_name(broker)?, broker)?
 }
 
-/// The settings of a broker, its log levels, or the settings of a group. `kind` is the type of the resource, and `broker`
-/// is the one to ask, or `.None` for any broker.
+/// The settings of a broker, its log levels, or the settings of a group or of a subscription for client metrics. `kind`
+/// is the type of the resource, and `broker` is the one to ask, or `.None` for any broker.
 fn Admin.settings_of(mut a: Admin, kind: u8, name: str, broker: Option<i32>) -> Vec<BrokerSetting>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }

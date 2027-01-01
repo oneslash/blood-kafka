@@ -44,6 +44,23 @@ test "any broker gets the requests for the settings of a group" {
     }
 }
 
+test "only values of the group itself are its own" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // From the broker, from all brokers, and from the file of the broker. The last one has no value.
+        let rest = b"\x04\x02a\x021\x00\x02\x00\x01\x03\x00\x00\x02b\x022\x00\x03\x00\x01\x03\x00\x00\x02c\x00\x00\x04\x00\x01\x03\x00\x00"
+        one.answer(broker_answer("g", 0, "", 32, rest))
+        let want: Vec<Setting> = [
+            Setting { name: "a", value: .Some("1"), is_own: false }, Setting { name: "b", value: .Some("2"), is_own: false },
+            Setting { name: "c", value: .None, is_own: false },
+        ]
+        assert group_settings_result(mut a) == .Ok(want)
+    }
+}
+
 test "errors for the settings of a group" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let a = admin()

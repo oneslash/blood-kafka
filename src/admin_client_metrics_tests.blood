@@ -1,0 +1,128 @@
+/// Uses the simulated brokers of `consumer_tests` and the answers of `admin_brokers_tests`.
+namespace kafka
+
+/// The names "b" and "a".
+priv fn two_subscriptions() -> Vec<u8> {
+    b"\x00\x00\x00\x00\x00\x00\x00\x03\x02b\x00\x02a\x00\x00".to_vec()
+}
+
+priv fn subscriptions_result(mut a: Admin) -> Result<Vec<str>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.metrics_subscriptions()?) } catch { e => .Err(e) }
+}
+
+priv fn subscription_result(mut a: Admin) -> Result<Vec<Setting>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try { .Ok(a.metrics_subscription("s")?) } catch { e => .Err(e) }
+}
+
+priv fn metrics_change_result(mut a: Admin, mode: AdminMode = .Apply) -> Result<Option<AdminError>, Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let change = MetricsChange { subscription: "s", set: [("a", "1")], reset: ["b"] }
+    try { .Ok(a.change_metrics_subscription(change, mode)?) } catch { e => .Err(e) }
+}
+
+priv fn decoded_subscriptions(frame: [u8]) -> Result<Vec<str>, Error> {
+    try { .Ok(decode_metrics_subscriptions(frame)?) } catch { e => .Err(e) }
+}
+
+test "the names of the subscriptions in an answer" {
+    let frame = with_id(two_subscriptions())
+    assert decoded_subscriptions(frame) == .Ok(["a", "b"].to_vec())
+    for n in 0..frame.len() { assert decoded_subscriptions(frame[0..n]) is .Err(_) }
+    frame.push(0)
+    assert decoded_subscriptions(frame) == .Err(.Malformed)
+    assert decoded_subscriptions(with_id(b"\x00\x00\x00\x00\x00\x00\x00\x01\x00")) == .Ok([])
+    let refused = with_id(b"\x00\x00\x00\x00\x00\x00\x1f\x01\x00")
+    assert decoded_subscriptions(refused) == .Err(.Broker(31))
+    for n in 0..refused.len() { assert decoded_subscriptions(refused[0..n]) is .Err(e) && !(e is .Broker(_)) }
+    // No list, a subscription without a name, and a name that is not text.
+    for rest in [b"\x00\x00".to_vec(), b"\x02\x00\x00\x00".to_vec(), b"\x02\x02\xff\x00\x00".to_vec()] {
+        let wrong = b"\x00\x00\x00\x00\x00\x00\x00".to_vec()
+        for b in rest { wrong.push(b) }
+        assert decoded_subscriptions(with_id(wrong)) is .Err(e) && !(e is .Broker(_))
+    }
+    // A newer Kafka can add something: a tag with the number 5 and one byte, in all three places.
+    let tags = b"\x01\x05\x01\x09\x00\x00\x00\x00\x00\x00\x02\x02a\x01\x05\x01\x09\x01\x05\x01\x09"
+    assert decoded_subscriptions(with_id(tags)) == .Ok(["a"].to_vec())
+}
+
+test "any broker gets the requests for client metrics" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(two_subscriptions())
+        assert subscriptions_result(mut a) == .Ok(["a", "b"].to_vec())
+        // "a" is from the subscription itself, "b" has the default, and "c" is from the broker.
+        let rest = b"\x04\x02a\x021\x00\x07\x00\x01\x03\x00\x00\x02b\x01\x00\x05\x00\x01\x03\x00\x00\x02c\x00\x00\x02\x00\x01\x03\x00\x00"
+        one.answer(broker_answer("s", 0, "", 16, rest))
+        let want: Vec<Setting> = [
+            Setting { name: "a", value: .Some("1"), is_own: true }, Setting { name: "b", value: .Some(""), is_own: false },
+            Setting { name: "c", value: .None, is_own: false },
+        ]
+        assert subscription_result(mut a) == .Ok(want)
+        one.answer(broker_answer("s", 42, "no", 16, []))
+        assert metrics_change_result(mut a, .OnlyCheck) == .Ok(.Some(AdminError { code: 42, message: "no" }))
+        one.answer(broker_answer("s", 0, "", 16, []))
+        assert metrics_change_result(mut a) == .Ok(.None)
+        let sent = one.requests_with_version()?
+        assert sent.len() == 4
+        assert sent[0] == (74, 0, b"\x00".to_vec())
+        assert sent[1] == (DESCRIBE_CONFIGS, 4, b"\x02\x10\x02s\x00\x00\x00\x00\x00".to_vec())
+        let body = b"\x02\x10\x02s\x03\x02a\x00\x021\x00\x02b\x01\x00\x00\x00\x01\x00".to_vec()
+        assert sent[2] == (INCREMENTAL_ALTER_CONFIGS, 1, body.clone())
+        body[body.len() - 2] = 0
+        assert sent[3] == (INCREMENTAL_ALTER_CONFIGS, 1, body)
+    }
+}
+
+test "errors for client metrics" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        one.answer(b"\x00\x00\x00\x00\x00\x00\x1f\x01\x00")
+        assert subscriptions_result(mut a) == .Err(.Broker(31))
+        one.answer(broker_answer("s", 31, "no", 16, b"\x01"))
+        assert subscription_result(mut a) == .Err(.Broker(31))
+        // The settings of a group with the same name.
+        one.answer(broker_answer("s", 0, "", 32, []))
+        assert metrics_change_result(mut a) == .Err(.Malformed)
+        assert one.requests()?.len() == 3
+
+        // Another subscription.
+        one.answer(broker_answer("t", 0, "", 16, b"\x01"))
+        assert subscription_result(mut a) == .Err(.Malformed)
+        assert one.requests()?.len() == 1
+
+        // Broker 1 does not answer, so the questions go to broker 2.
+        a.cluster.peers[0].conn.timeout_ms = 200
+        two.answer(two_subscriptions())
+        assert subscriptions_result(mut a) is .Ok(all) && all.len() == 2
+        two.answer(broker_answer("s", 0, "", 16, b"\x01"))
+        assert subscription_result(mut a) == .Ok([])
+        assert one.requests()?.len() == 1 && two.requests()?.len() == 2
+    }
+}
+
+test "a change for client metrics is not sent again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        a.cluster.peers[0].conn.timeout_ms = 200
+        assert metrics_change_result(mut a) == .Err(.TimedOut)
+        assert one.requests()?.len() == 1 && two.requests()?.is_empty()
+    }
+}
