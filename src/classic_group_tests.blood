@@ -711,7 +711,8 @@ test "Kafka does not have the new way, or not for this group" {
 
 test "the group does not have the old way any more" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        for id in ["member-a", ""] {
+        // The code of LeaveGroup does not change the result.
+        for (id, leave_code) in [("member-a", 0i16), ("member-a", GROUP_ID_NOT_FOUND), ("", 0)] {
             let c = classic(JOIN, [])
             defer c.close()
             c.member.id = id.clone()
@@ -719,7 +720,7 @@ test "the group does not have the old way any more" {
             defer one.close()
             one.answer(join_refused(INCONSISTENT_GROUP_PROTOCOL))
             // Kafka can still have the old member.
-            if !id.is_empty() { one.answer(classic_code(0, LEAVE_GROUP)) }
+            if !id.is_empty() { one.answer(classic_code(leave_code, LEAVE_GROUP)) }
             assert poll_summary(mut c) == .Err(.Broker(INCONSISTENT_GROUP_PROTOCOL))
             assert !c.only_classic && c.member.id.is_empty()
             let sent = one.requests()?

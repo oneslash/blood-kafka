@@ -405,9 +405,12 @@ test "after a commit with an unknown result, only commit helps" {
                 assert commit_of_producer(mut p) is .None
                 assert again.requests()? == [ends(0, true)]
             } else {
+                // A clear error does not say what the first `commit` did.
+                one.answer(ended_with(53))
+                assert commit_of_producer(mut p) == e && abort_of_producer(mut p) == e
                 one.answer(ended_with(0))
                 assert commit_of_producer(mut p) is .None
-                assert one.requests()? == [ends(0, true)]
+                assert one.requests()? == [ends(0, true), ends(0, true)]
             }
             // The next transaction is a normal one again: an error stops its `commit`.
             assert !p.transaction.unknown
@@ -446,6 +449,8 @@ test "a commit that Kafka can have stays unknown after a clear error" {
             ([[UNKNOWN_SERVER_ERROR].to_vec(), [53i16].to_vec()].to_vec(), UNKNOWN_SERVER_ERROR),
             // Then this producer cannot work any more, and the caller must know it.
             ([[UNKNOWN_SERVER_ERROR].to_vec(), [PRODUCER_FENCED].to_vec()].to_vec(), PRODUCER_FENCED),
+            ([[PRODUCER_FENCED].to_vec(), [NOT_COORDINATOR, 53i16].to_vec()].to_vec(), PRODUCER_FENCED),
+            ([[NOT_COORDINATOR, UNKNOWN_SERVER_ERROR].to_vec()].to_vec(), UNKNOWN_SERVER_ERROR),
             ([[INVALID_PRODUCER_EPOCH].to_vec()].to_vec(), INVALID_PRODUCER_EPOCH),
             ([[INVALID_TXN_STATE].to_vec()].to_vec(), INVALID_TXN_STATE),
             ([[INVALID_PRODUCER_ID_MAPPING].to_vec()].to_vec(), INVALID_PRODUCER_ID_MAPPING),

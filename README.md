@@ -167,7 +167,7 @@ pub fn main()
     provide { std.tasks.PoolTasks } {
         scope {
             let running = fork {
-                queue.run { move record, e => std.sys.Stdio.eprintln("${record.topic}: not stored, ${e}") }
+                queue.run { move record, e => std.sys.Stdio.eprintln("${record.topic}: no offset, ${e}") }
             }
             // Sends the rest, and waits for it.
             defer {
@@ -281,8 +281,8 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
   `consumer.keep_alive()?` during this work, for example after each record. But if Kafka wants to move
   partitions, it waits only 5 minutes for the next `poll`, and then it removes the consumer.
 - If `commit` or `keep_alive` fails with `Broker(22)`, `Broker(25)`, `Broker(27)`, `Broker(69)` or `Broker(110)`, the
-  consumer lost its place in the group. Other consumers get the records since the last `commit` again. Both functions
-  fail until you call `poll`, which joins the group again.
+  consumer lost its place in the group. Other consumers usually get the records since the last `commit` again. Both
+  functions fail until you call `poll`, which joins the group again.
 - `close` leaves the group, and the other consumers get the partitions soon. After a crash, this takes
   as long as Kafka waits for a silent consumer.
 - Consumers with and without `share_partitions` cannot use the same group at the same time. Java consumers can be in
@@ -358,7 +358,8 @@ fn do_job(job: [u8]) -> bool needs { std.sys.Stdio } {
 - If your work needs longer than the lock, call `consumer.renew()?` during this work, for example after each record.
   Then all records since the last `commit` have the full time again. This needs Kafka 4.2.
 - If `commit` fails, `failed` in the error has the partitions with a problem. The other partitions are fine. The
-  group can get these records again. `Broker(121)` means that you were too slow.
+  group can get these records again. But after an error like `TimedOut`, `Closed` or `Broker(15)`, Kafka can also have
+  the results. `Broker(121)` means that you were too slow.
 - You can call `poll` again before `commit`, to get more records. But Kafka locks only 2000 records of a partition
   at the same time (the default).
 - A new group starts with the records that come after `open`. To start with the first ones, change a [setting of the
@@ -1004,6 +1005,8 @@ for r in admin.delete_access_rules(rules)? {
   default.
 - `delete_access_rules` deletes only exactly the same rules. Look at `error` and at `existed`: if there is an error, or
   if `existed` is false, the user can still have access.
+- If a change fails with an error like `TimedOut` or `Closed`, or its result has the code 7, 41 or -1, Kafka can have
+  made it. You can make the same call again, but after a second delete, `existed` can be false.
 - The code 54 means that the brokers have no authorizer, and 31 that you may not see or change the rules. `access_rules`
   fails with `Broker(54)` or `Broker(31)`. The other two functions have the code in the `error` of each result.
 - After an error like `TimedOut` or `Closed`, call it again with the same rules. Kafka never has a rule two times.

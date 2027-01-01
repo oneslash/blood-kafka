@@ -173,7 +173,7 @@ priv fn Admin.delete_from(
                         results[i].error = .None
                     }
                     // This broker is not the leader any more, but it can have deleted the records before.
-                    UNKNOWN_TOPIC_OR_PARTITION | LEADER_NOT_AVAILABLE | NOT_LEADER => {
+                    UNKNOWN_TOPIC_OR_PARTITION | NOT_LEADER => {
                         results[i].error = .Some(.Broker(answers[n].error_code))
                         states[i].unknown = true
                         // The end can be another one for the new leader.

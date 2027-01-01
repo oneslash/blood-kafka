@@ -182,6 +182,12 @@ test "the admin client tries again only if Kafka did nothing" {
         assert delete(mut a, ["a"]) == .Ok([ok("a")])
         assert one.requests()?.len() == 3
 
+        // For a name that is in the call two times, Kafka can send the same result two times.
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(changed(DELETE_TOPICS, [("a", 42, ""), ("a", 42, "")]))
+        assert delete(mut a, ["a", "a"]) == .Ok([refused_topic("a", 42, ""), refused_topic("a", 42, "")])
+        assert one.requests()?.len() == 2
+
         // Two different results for one topic.
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(changed(DELETE_TOPICS, [("a", 0, ""), ("a", REQUEST_TIMED_OUT, "")]))

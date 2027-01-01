@@ -252,12 +252,24 @@ test "commit says which partitions have a problem" {
         assert taken(mut c) is .Ok(_)
         assert not_committed(mut c) == [(1, .Malformed)]
 
-        // Kafka can have the result of the first try, so the error of the second one does not count.
-        one.answer(both)
-        one.answer(saved([(0, 0), (1, COORDINATOR_NOT_AVAILABLE)]))
-        one.answer(saved([(1, INVALID_RECORD_STATE)]))
-        assert taken(mut c) is .Ok(_)
-        assert not_committed(mut c) == [(1, .Broker(COORDINATOR_NOT_AVAILABLE))]
+        // Kafka can have the result of the first try, so the later errors do not count. But after 14, it did nothing.
+        for (codes, want) in [
+            ([COORDINATOR_NOT_AVAILABLE, INVALID_RECORD_STATE].to_vec(), COORDINATOR_NOT_AVAILABLE),
+            ([NOT_COORDINATOR, COORDINATOR_LOAD_IN_PROGRESS, INVALID_RECORD_STATE].to_vec(), NOT_COORDINATOR),
+            ([REQUEST_TIMED_OUT, NOT_COORDINATOR, INVALID_RECORD_STATE].to_vec(), REQUEST_TIMED_OUT),
+            ([COORDINATOR_LOAD_IN_PROGRESS, INVALID_RECORD_STATE].to_vec(), INVALID_RECORD_STATE),
+            ([COORDINATOR_LOAD_IN_PROGRESS, NOT_LEADER].to_vec(), NOT_LEADER),
+        ] {
+            one.answer(both)
+            for n in 0..codes.len() {
+                let results = [(1i32, codes[n])].to_vec()
+                // Partition 0 is done after the first try.
+                if n == 0 { results.push((0, 0)) }
+                one.answer(saved(results))
+            }
+            assert taken(mut c) is .Ok(_)
+            assert not_committed(mut c) == [(1, .Broker(want))]
+        }
 
         // It moves for a long time.
         one.answer(both)

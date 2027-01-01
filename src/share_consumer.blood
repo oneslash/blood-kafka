@@ -94,7 +94,7 @@ priv struct Held {
     records: Vec<HeldRecord>,
     /// Sorted. The caller does not know these offsets.
     others: Vec<AckRange>,
-    /// The error of the last try to send our answer. Kafka can have it.
+    /// The first error of a try to send our answer after which Kafka can have it.
     problem: Option<Error> = .None,
 }
 
@@ -808,7 +808,10 @@ priv fn ShareConsumer.finish(mut c: ShareConsumer, rest: Acknowledge)
             let .Err(e) = result else { continue }
             c.stats.problems += 1
             if (is_state_moving(e) || e == .Broker(REQUEST_TIMED_OUT)) && can_wait(until) {
-                left.push(Held { problem: .Some(e), ..h })
+                // While the state is not loaded, Kafka does nothing.
+                let is_loading = e == .Broker(COORDINATOR_LOAD_IN_PROGRESS)
+                let problem: Option<Error> = if h.problem is .None && !is_loading { .Some(e) } else { h.problem }
+                left.push(Held { problem, ..h })
             } else {
                 // A later error, for example an ended lock, must not hide that Kafka can have the answer.
                 add_failure(mut failed, h, h.problem ?? e)

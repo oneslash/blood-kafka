@@ -73,8 +73,8 @@ fn Transaction.failed(mut t: Transaction, e: Error) { if t.is_used() && t.proble
 /// It takes at most `connection.timeout_ms`, and only a DNS lookup can take longer.
 ///
 /// After an error that is not `Broker`, for example `Closed` or `TimedOut`, Kafka can have done the commit. In rare
-/// cases, this is also true for the codes -1, 3, 7, 14, 15, 16, 47, 48, 49, 51 and 90. Then `abort` fails too. Call
-/// `commit` again, or close the producer. If `abort` works, Kafka did not do the commit.
+/// cases, this is also true for the codes -1, 14, 15, 16, 48, 49, 51 and 90. Then `abort` fails too. Call `commit`
+/// again, or close the producer. If `abort` works, Kafka did not do the commit.
 ///
 /// `Broker(47)`, `Broker(49)` and `Broker(90)` mean that a newer producer has the same `transactional_id`,
 /// that the transaction was open for longer than `transaction_timeout_ms`, or that Kafka forgot the ID because
@@ -262,7 +262,8 @@ priv fn Producer.ask_coordinator(mut p: Producer, question: TransactionRequest, 
         let .Err(e) = done else { return }
         if question is .End(true) && can_have_commit(e) {
             p.transaction.unknown = true
-            p.transaction.problem = .Some(e)
+            // The caller must know that this producer cannot work any more, also if later no broker answers.
+            if !is_fenced(p.transaction.problem) { p.transaction.problem = .Some(e) }
         }
         p.prepare_next_question(e, until)?
     }
@@ -284,10 +285,14 @@ priv fn Producer.prepare_next_question(mut p: Producer, e: Error, until: u64) ne
 priv fn can_have_commit(e: Error) -> bool {
     match e {
         .Broker(UNKNOWN_SERVER_ERROR | INVALID_TXN_STATE) => true,
-        .Broker(INVALID_PRODUCER_EPOCH | INVALID_PRODUCER_ID_MAPPING | PRODUCER_FENCED) => true,
-        .Broker(_) => can_ask_again(e),
+        .Broker(_) => is_fenced(.Some(e)) || can_ask_again(e),
         _ => true,
     }
+}
+
+/// Kafka does not work with this producer any more.
+priv fn is_fenced(e: Option<Error>) -> bool {
+    e is .Some(.Broker(INVALID_PRODUCER_EPOCH | INVALID_PRODUCER_ID_MAPPING | PRODUCER_FENCED))
 }
 
 /// The coordinator moves or starts, or there is no answer.

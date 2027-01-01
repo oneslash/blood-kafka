@@ -18,7 +18,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 ### Fixed
 
-- **`Producer.commit` and `commit_with_offsets`:** if Kafka can have done the commit, a later error like `Broker(53)` does not hide this any more: you get the first error, and `abort` fails. This is now also so after the codes 47, 48, 49 and 90, which Kafka can send after it saved the commit. The docs of `commit` list all these codes.
+- **`Producer.commit` and `commit_with_offsets`:** if Kafka can have done the commit, a later error like `Broker(53)` does not hide this any more: you get the error after which Kafka can have the commit, and `abort` fails. This is now also so after the codes 48, 49 and 90, which Kafka can send after it saved the commit. The docs of `commit` list all these codes.
 - **`ShareConsumer.commit` and `release`:** if Kafka can have the results of a first try, you get the error of this try. Before, a later try could replace it with `Broker(121)`, which says that the records were not accepted.
 - `Producer.send` in a transaction and the functions of `Admin` that change topics fail with `Malformed` if an answer of Kafka has a partition two times, or two different results for a topic. Before, they did not see this.
 - The docs of all changes of `Admin` list the codes after which Kafka can have made the change.
