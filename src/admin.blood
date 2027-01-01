@@ -1,8 +1,8 @@
 /// Creates, changes and deletes topics, and reads their settings. The groups are in
 /// `admin_groups`, their offsets in `admin_offsets`, the access rules in `admin_access`, the brokers in
-/// `admin_brokers`, the controllers in `admin_cluster`, the limits for clients in `admin_quotas`, the SCRAM passwords
-/// in `admin_scram`, the moves of partitions in `admin_moves`, the transactions in `admin_transactions`, and
-/// `admin_records` deletes records.
+/// `admin_brokers`, the controllers in `admin_cluster`, the features in `admin_features`, the limits
+/// for clients in `admin_quotas`, the SCRAM passwords in `admin_scram`, the moves of partitions in `admin_moves`, the
+/// transactions in `admin_transactions`, and `admin_records` deletes records.
 namespace kafka
 
 priv const CREATE_TOPICS: i16 = 19

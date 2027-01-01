@@ -1,0 +1,222 @@
+/// Shows and changes the features of the cluster. ApiVersions v3 and v4, and UpdateFeatures v1 and v2.
+namespace kafka
+
+priv const UPDATE_FEATURES: i16 = 57
+
+/// Something that the whole cluster must agree on, for example the format of the metadata. Each feature has a level,
+/// and new versions of Kafka add new levels. From `Admin.features`.
+@derive(Eq, Show)
+pub struct Feature {
+    /// For example "metadata.version", "group.version" or "transaction.version".
+    pub name: str,
+    /// What the cluster uses now. 0 means that the feature is off. `.None` if the server does not know it, for example
+    /// because it just started.
+    pub level: Option<i16>,
+    /// What the software of this server can use. `.None` if it does not know the feature.
+    pub supported: Option<FeatureRange>,
+}
+
+/// The levels of a `Feature` that a server can use, from `min` to `max`.
+@derive(Copy, Eq, Show)
+pub struct FeatureRange {
+    pub min: i16,
+    pub max: i16,
+}
+
+/// Gets the features of the cluster, sorted by name. After an update of Kafka, you can see here what the cluster does
+/// not use yet: `supported.max` is larger than `level`.
+///
+/// This asks one server, and the others can have another version of Kafka. But Kafka checks all of them before an
+/// upgrade. After a change, it can take a moment until all servers know the new level.
+pub fn Admin.features(mut a: Admin) -> Vec<Feature>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let until = a.until()
+    let last: Option<Error> = .None
+    loop {
+        try {
+            let i = a.open_peer(until)?
+            return a.cluster.peers[i].conn.features()?
+        } catch { e => wait_after(mut last, e, until)? }
+    }
+}
+
+/// Sets a feature to a higher level. Do this after all servers have the new version of Kafka, and work well. **Often
+/// there is no way back:** see `downgrade_feature`. With `.OnlyCheck`, Kafka only says if it would work.
+///
+/// Kafka 3.9 and 4.0 return no error for a change of `kraft.version`, but they do not make it. Newer versions can
+/// upgrade it.
+///
+/// Returns `.None` if Kafka made the change, or if the feature already has this level. If not, it returns the error of
+/// Kafka, for example 95 if a server cannot use this level or the feature is at a higher level, and 31 if you may not
+/// do this. After the codes 7 (Kafka needed too much time), 41 (the cluster got another controller) and -1, Kafka can
+/// have made the change.
+///
+/// If it fails with an error, for example `TimedOut` or `Closed`, Kafka can also have made the change, because this
+/// function sends the request only one time. You can make the same call again. An empty name or a level below 1 is
+/// `InvalidInput`.
+pub fn Admin.upgrade_feature(mut a: Admin, name: str, level: i16, mode: AdminMode = .Apply) -> Option<AdminError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if level < 1 { fail .InvalidInput }
+    a.update_feature(name, level, UPGRADE, mode)?
+}
+
+/// Sets a feature to a lower level, for example before you go back to an older version of Kafka. 0 turns it off.
+///
+/// Kafka refuses this if it would lose metadata. So for `metadata.version`, most steps back are not possible, and
+/// `kraft.version` never goes back (Kafka 3.9 and 4.0 return no error for this, but they do not do it).
+///
+/// The result is the same as for `upgrade_feature`, and 95 is also for a level that is higher than now. But Kafka
+/// before 4.0 returns no error if it does not know the feature and the level is 0. An empty name or a negative level is
+/// `InvalidInput`.
+pub fn Admin.downgrade_feature(mut a: Admin, name: str, level: i16, mode: AdminMode = .Apply) -> Option<AdminError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    a.update_feature(name, level, SAFE_DOWNGRADE, mode)?
+}
+
+priv const UPGRADE: u8 = 1
+priv const SAFE_DOWNGRADE: u8 = 2
+
+/// Only one feature in each request. With more of them, Kafka before 4.0 can make only some of the changes.
+priv fn Admin.update_feature(mut a: Admin, name: str, level: i16, kind: u8, mode: AdminMode) -> Option<AdminError>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if name.is_empty() || level < 0 { fail .InvalidInput }
+    let i = a.peer_for_change()?
+    let version = common_version(a.cluster.peers[i].conn.apis, UPDATE_FEATURES, 1, 2)?
+    let w = std.bytes.Bytes.new()
+    w.push_u32_be(a.cluster.peers[i].conn.work_ms()?)
+    write_len(mut w, 1)
+    write_bytes(mut w, name)
+    write_i16(mut w, level)
+    w.push_byte(kind)
+    write_no_tags(mut w)
+    w.push_byte(if mode == .OnlyCheck { 1 } else { 0 })
+    write_no_tags(mut w)
+    let frame = a.cluster.peers[i].conn.ask(UPDATE_FEATURES, version, version, w.view_of())?
+    decode_update_feature(version, name, frame)?
+}
+
+/// Each connection gets this answer when it opens. This asks again, because the levels can change.
+fn Connection.features(mut c: Connection) -> Vec<Feature>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let w = c.request(API_VERSIONS, common_version(c.apis, API_VERSIONS, 3, 4)?)
+    write_api_versions(mut w)
+    let frame = c.round_trip(move w, 0)?
+    let v = ApiVersions.decode(frame)?
+    c.be_quiet(v.throttle_time_ms)
+    if v.error_code != 0 { fail .Broker(v.error_code) }
+    decode_features(frame)?
+}
+
+/// The features in the answer to ApiVersions, v3 and v4. They are in the tags at the end.
+priv fn decode_features(frame: [u8]) -> Vec<Feature> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    let _correlation_id = read_i32(mut r)?
+    let _error_code = read_i16(mut r)?
+    for _ in 0..read_len(mut r)? {
+        let _ = read_api_range(mut r)?
+        skip_tags(mut r)?
+    }
+    let _throttle_time_ms = read_i32(mut r)?
+    let (supported, levels): (Vec<(str, i16, i16)>, Vec<(str, i16, i16)>) = ([], [])
+    let epoch: i64 = -1
+    let last_tag: Option<u64> = .None
+    for _ in 0..read_uvarint(mut r)? {
+        let tag = read_uvarint(mut r)?
+        // Each tag can be there only one time, and they are in order.
+        if last_tag is .Some(before) && tag <= before { fail .Malformed }
+        last_tag = .Some(tag)
+        let size = read_uvarint(mut r)?
+        let span = read_span(mut r, size)?
+        let value = frame[span.from..span.to]
+        match tag {
+            0 => supported = read_features(value)?,
+            1 => {
+                if value.len() != 8 { fail .Malformed }
+                let inner = std.bytes.Reader.new(value)
+                epoch = read_i64(mut inner)?
+                if epoch < -1 { fail .Malformed }
+            }
+            2 => levels = read_features(value)?,
+            _ => {}
+        }
+    }
+    let all: Vec<Feature> = []
+    for (name, min, max) in move supported {
+        if min < 0 || max < min { fail .Malformed }
+        all.push(Feature { name: move name, level: .None, supported: .Some(FeatureRange { min, max }) })
+    }
+    // Without the epoch, the levels mean nothing.
+    if epoch < 0 { levels = [] }
+    // Kafka sends the same number for the highest and the lowest level.
+    for (name, level, min) in move levels {
+        if min < 0 || level < min { fail .Malformed }
+        all.push(Feature { name: move name, level: .Some(level), supported: .None })
+    }
+    all.sort_by { x, y => x.name.cmp(y.name) }
+    let features: Vec<Feature> = []
+    for f in move all {
+        let last = features.len()
+        if last > 0 && features[last - 1].name == f.name {
+            // The sort keeps the order of equal names: the first one is from `supported`, this one from `levels`.
+            if f.level.is_none() || features[last - 1].level.is_some() { fail .Malformed }
+            features[last - 1].level = f.level
+        } else {
+            features.push(move f)
+        }
+    }
+    // Kafka does not always send a level of 0.
+    for f in mut features { f.level = if epoch < 0 { .None } else { .Some(f.level ?? 0) } }
+    features
+}
+
+/// Names with two numbers.
+priv fn read_features(value: [u8]) -> Vec<(str, i16, i16)> fails { Error } {
+    let r = std.bytes.Reader.new(value)
+    let all: Vec<(str, i16, i16)> = []
+    for _ in 0..read_len(mut r)? {
+        let name = read_string(value, mut r)?
+        let first = read_i16(mut r)?
+        let second = read_i16(mut r)?
+        skip_tags(mut r)?
+        all.push((move name, first, second))
+    }
+    if !r.is_empty() { fail .Malformed }
+    all
+}
+
+/// The answer to UpdateFeatures, v1 and v2, for a request with one feature.
+priv fn decode_update_feature(version: i16, name: str, frame: [u8]) -> Option<AdminError> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let code = read_i16(mut r)?
+    let message = read_nullable_string(frame, mut r)?
+    let found = false
+    if version < 2 {
+        // Kafka before 4.0 has the error here. Newer versions have it above, and then there is nothing here.
+        for _ in 0..read_len(mut r)? {
+            if found || read_string(frame, mut r)? != name { fail .Malformed }
+            found = true
+            let own_code = read_i16(mut r)?
+            let own_message = read_nullable_string(frame, mut r)?
+            skip_tags(mut r)?
+            if code == 0 {
+                code = own_code
+                message = move own_message
+            }
+        }
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    if version < 2 && code == 0 && !found { fail .Malformed }
+    admin_error(code, message ?? "")
+}
