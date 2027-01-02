@@ -143,8 +143,11 @@ pub struct ConsumerPartition {
     /// The next offset to read. `.None` if the consumer did not find it yet.
     pub offset: Option<i64>,
     /// The offset after the last record that the consumer can read, from the last answer of Kafka. With
-    /// `ReadCommitted`, this is before the oldest open transaction. `.None` before the first answer.
+    /// `ReadCommitted`, this is before the oldest open transaction. `.None` before the first answer. It does not change
+    /// while the partition is paused.
     pub end: Option<i64>,
+    /// `poll` does not read it, see `Consumer.pause`.
+    pub is_paused: bool,
 }
 
 /// How far the consumer is behind the end of the partition, in offsets. Kafka uses some offsets for
@@ -188,6 +191,8 @@ priv struct Position {
     end: i64 = NO_OFFSET,
     /// The last answer of this leader says that it is not the leader, or that it cannot answer now.
     refused: bool = false,
+    /// `poll` asks nothing about this partition, until the program calls `resume`.
+    is_paused: bool = false,
 }
 
 priv fn Position.place(p: Position) -> PartitionPosition {
@@ -492,7 +497,8 @@ priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> V
         if std.tasks.scope_cancelled() { fail PollError { error: .Closed, partition: .None } }
         let now = std.sys.Clock.now()
         if now >= quiet { break }
-        // No leader reads a request now, because this client is over a limit. This is not a problem.
+        // No leader reads a request now, because this client is over a limit. Or all partitions are paused. This is not
+        // a problem.
         if now < c.valid_until { return [] }
         // But a partition can get another leader in this time. This leaves time for the requests to it.
         let time = until - c.timeout_ns() / 4 * 3
@@ -549,6 +555,8 @@ priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> V
 /// records now.
 priv fn Consumer.next_lost(mut c: Consumer) -> Option<PollError> {
     for i in 0..c.positions.len() {
+        // `poll` says it after `resume`.
+        if c.positions[i].is_paused { continue }
         let .Some(end) = c.positions[i].lost else { continue }
         c.stats.problems += 1
         c.positions[i].lost = .None
@@ -583,13 +591,14 @@ priv fn Consumer.is_lasting(mut c: Consumer, e: PollError) -> bool needs { std.s
     quiet > std.sys.Clock.now()
 }
 
-/// When the first of the leaders reads the next request. This can be in the past.
+/// When the first of the leaders reads the next request. This can be in the past. `NO_LIMIT` if all partitions are paused.
 priv fn Consumer.quiet_until(mut c: Consumer) -> u64 needs { std.sys.Poll, std.sys.Clock } {
+    if c.positions.is_empty() { return 0 }
     let first = NO_LIMIT
     let ids: Vec<i32> = []
-    for p in c.positions { if !ids.contains(p.leader) { ids.push(p.leader) } }
+    for p in c.positions { if !p.is_paused && !ids.contains(p.leader) { ids.push(p.leader) } }
     for id in ids { first = std.num.min(first, c.cluster.leader_quiet_until(id)) }
-    if first == NO_LIMIT { 0 } else { first }
+    first
 }
 
 /// Saves the position of all partitions, so call it after you used all records from `poll`.
@@ -767,6 +776,37 @@ pub fn Consumer.seek(mut c: Consumer, topic: str, partition: i32, offset: i64) f
     c.problem = .None
 }
 
+/// `poll` does not read this partition until you call `resume`. The other partitions go on. Use it if you cannot take more
+/// records of this partition now, and call `poll` again and again, so that the consumer stays in its group. If all
+/// partitions are paused, `poll` waits for `limits.max_wait_ms` and returns no records.
+///
+/// The position does not change, and `commit`, `seek` and `seek_all` work as before. If you did not use the last records of
+/// the partition, first `seek` to the first one of them.
+///
+/// `poll` also does not fail because of a problem with a paused partition, for example a damaged batch. So you can pause it
+/// and read the others.
+///
+/// A partition that the consumer gets is never paused, also if it had this partition before. In the old way, without
+/// `CooperativeSticky`, this is after each change of the group. See `take_changes`.
+///
+/// It does not ask Kafka. Fails with `InvalidInput` if the consumer does not have this partition.
+pub fn Consumer.pause(mut c: Consumer, topic: str, partition: i32) fails { Error } {
+    let .Some(i) = position_of(c.positions, topic, partition) else { fail .InvalidInput }
+    c.positions[i].is_paused = true
+    // `poll` does not ask the leader now, so it cannot learn that the leader has the offset. `resume` starts a new time.
+    c.positions[i].old_leader_until = 0
+    if c.problem is .Some(e) && e.partition is .Some(p) && p.topic == topic && p.partition == partition {
+        c.problem = .None
+    }
+}
+
+/// The next `poll` reads the partition again, from its position. It is not an error if the partition is not paused. See
+/// `pause`.
+pub fn Consumer.resume(mut c: Consumer, topic: str, partition: i32) fails { Error } {
+    let .Some(i) = position_of(c.positions, topic, partition) else { fail .InvalidInput }
+    c.positions[i].is_paused = false
+}
+
 /// Moves all partitions that this consumer reads now, also if the group has saved offsets for them. With
 /// `Start.Time`, you can read old records again. The next `commit` saves the new positions.
 ///
@@ -831,6 +871,7 @@ pub fn Consumer.partitions(c: Consumer) -> Vec<ConsumerPartition> {
             partition: p.partition,
             offset: known(p.offset),
             end: known(p.end),
+            is_paused: p.is_paused,
         })
     }
     all
@@ -1047,7 +1088,8 @@ fn Consumer.use_next_metadata(mut c: Consumer) needs { std.sys.Clock } {
 priv fn Consumer.has_old_leader(mut c: Consumer) -> bool needs { std.sys.Poll, std.sys.Clock } {
     for i in 0..c.positions.len() {
         let id = c.positions[i].leader
-        if c.positions[i].refused && c.cluster.leader_quiet_until(id) > std.sys.Clock.now() { return true }
+        if !c.positions[i].refused || c.positions[i].is_paused { continue }
+        if c.cluster.leader_quiet_until(id) > std.sys.Clock.now() { return true }
     }
     false
 }
@@ -1106,6 +1148,7 @@ priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) needs { std.sys.Cloc
                 c.positions[i].back_epoch = -1
                 c.positions[i].used = false
                 c.positions[i].end = NO_OFFSET
+                c.positions[i].is_paused = false
                 c.changes.remove(t.topic.name, c.positions[i].partition, .Lost)
                 c.changes.add(t.topic.name, c.positions[i].partition)
                 if c.problem is .Some(e) && e.partition is .Some(p) && p.topic == t.topic.name { c.problem = .None }
@@ -1145,12 +1188,13 @@ priv fn epoch_of(t: TopicMetadata, partition: i32) -> i32 {
 }
 
 /// The leaders of the positions that have an offset, or of the others. Reports the positions
-/// without a leader.
-priv fn Consumer.leaders(mut c: Consumer, has_offset: bool) -> Vec<i32> {
+/// without a leader. `for_poll` is without the paused partitions.
+priv fn Consumer.leaders(mut c: Consumer, has_offset: bool, for_poll: bool) -> Vec<i32> {
     let ids: Vec<i32> = []
     for i in 0..c.positions.len() {
         let (id, no_leader) = (c.positions[i].leader, c.positions[i].no_leader)
         if (c.positions[i].offset != NO_OFFSET) != has_offset || c.positions[i].lost is .Some(_) { continue }
+        if for_poll && c.positions[i].is_paused { continue }
         if c.cluster.nodes.find_index({ n => n.id == id }) is .None {
             c.report(no_leader, .Some(i))
         } else if !ids.contains(id) {
@@ -1160,19 +1204,19 @@ priv fn Consumer.leaders(mut c: Consumer, has_offset: bool) -> Vec<i32> {
     ids
 }
 
-/// Same as `leaders`, without those that do not read requests now, because this client is over a limit.
+/// Same as `leaders` for `poll`, without those that do not read requests now, because this client is over a limit.
 priv fn Consumer.reading_leaders(mut c: Consumer, has_offset: bool) -> Vec<i32>
     needs { std.sys.Poll, std.sys.Clock }
 {
     let ids: Vec<i32> = []
     let now = std.sys.Clock.now()
-    for id in c.leaders(has_offset) { if c.cluster.leader_quiet_until(id) <= now { ids.push(id) } }
+    for id in c.leaders(has_offset, true) { if c.cluster.leader_quiet_until(id) <= now { ids.push(id) } }
     ids
 }
 
-/// Uses `start` for the positions without an offset. Leaves time for the next step. With `only_reading`, it does not
-/// wait for leaders that do not read requests now.
-priv fn Consumer.find_offsets(mut c: Consumer, start: Start, until: u64, only_reading: bool)
+/// Uses `start` for the positions without an offset. Leaves time for the next step. With `for_poll`, it does not
+/// wait for leaders that do not read requests now, and leaves out the paused partitions.
+priv fn Consumer.find_offsets(mut c: Consumer, start: Start, until: u64, for_poll: bool)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let time: i64 = match start {
@@ -1181,24 +1225,26 @@ priv fn Consumer.find_offsets(mut c: Consumer, start: Start, until: u64, only_re
         .Time(ms) => ms,
         .Fail => {
             for i in 0..c.positions.len() {
-                if c.positions[i].offset == NO_OFFSET { c.report(.NoOffset, .Some(i)) }
+                // `seek_all` does not use it, so this is for `poll`.
+                if c.positions[i].offset == NO_OFFSET && !c.positions[i].is_paused { c.report(.NoOffset, .Some(i)) }
             }
             return
         }
     }
-    let ids = if only_reading { c.reading_leaders(false) } else { c.leaders(false) }
+    let ids = if for_poll { c.reading_leaders(false) } else { c.leaders(false, false) }
     for n in 0..ids.len() {
-        try { c.find_offsets_of(ids[n], time, share(until, ids.len() - n + 1))? } catch { e => c.report(e, .None) }
+        let end = share(until, ids.len() - n + 1)
+        try { c.find_offsets_of(ids[n], time, end, for_poll)? } catch { e => c.report(e, .None) }
     }
 }
 
 /// The part of `find_offsets` for one leader.
-priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64, until: u64)
+priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64, until: u64, for_poll: bool)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let i = c.cluster.leader(leader, until)?
-    for r in c.offsets_at(i, leader, time)? {
+    for r in c.offsets_at(i, leader, time, for_poll)? {
         c.positions[r.position].refused = r.error_code != 0 && is_partition_moving(.Broker(r.error_code))
         if r.error_code != 0 {
             c.report(.Broker(r.error_code), .Some(r.position))
@@ -1217,13 +1263,13 @@ priv fn Consumer.find_offsets_of(mut c: Consumer, leader: i32, time: i64, until:
 }
 
 /// Asks this leader for the positions without an offset. `i` is the index of its connection.
-priv fn Consumer.offsets_at(mut c: Consumer, i: u64, leader: i32, time: i64) -> Vec<Checked>
+priv fn Consumer.offsets_at(mut c: Consumer, i: u64, leader: i32, time: i64, for_poll: bool) -> Vec<Checked>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
     let wanted: Vec<PartitionOffset> = []
     for p in c.positions {
-        if p.offset == NO_OFFSET && p.leader == leader {
+        if p.offset == NO_OFFSET && p.leader == leader && !(for_poll && p.is_paused) {
             wanted.push(PartitionOffset { topic: p.topic.clone(), partition: p.partition, offset: time })
         }
     }
@@ -1297,7 +1343,7 @@ priv fn Consumer.fetch_topics(c: Consumer, leader: i32) -> Vec<FetchTopicRequest
     let topics: Vec<FetchTopicRequest> = []
     for i in c.order {
         let p = c.positions[i]
-        if p.leader != leader || p.offset == NO_OFFSET || p.lost is .Some(_) { continue }
+        if p.leader != leader || p.offset == NO_OFFSET || p.lost is .Some(_) || p.is_paused { continue }
         let wanted = FetchPartitionRequest {
             partition: p.partition, offset: p.offset, last_epoch: p.epoch, leader_epoch: p.leader_epoch,
         }
@@ -1321,7 +1367,7 @@ priv fn answered_positions(positions: [Position], leader: i32, f: FetchResponse)
                 fail .Malformed
             }
             if seen[i] || positions[i].leader != leader || positions[i].offset == NO_OFFSET { fail .Malformed }
-            if positions[i].lost is .Some(_) { fail .Malformed }
+            if positions[i].lost is .Some(_) || positions[i].is_paused { fail .Malformed }
             seen[i] = true
             all.push(i)
         }
