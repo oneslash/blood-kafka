@@ -88,8 +88,18 @@ priv fn all_in_sync()
     let elect = "--election-type preferred --all-topic-partitions"
     let _ = in_container("${TOOLS}/kafka-leader-election.sh ${SERVER} ${elect}")?
     // Broker 1 stops its work as a leader before broker 2 starts. On a slow computer, this can take half a second, and
-    // `poll` can fail then. This asks the leaders until all of them answer.
+    // `poll` can fail then. So first broker 1 must know the new leaders, and then all of them must answer.
     let a = open_admin("localhost:19092")?
     defer a.close()
+    while !all_preferred(a.metadata([])?) {
+        assert std.sys.Clock.now() < end
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
     let _ = a.find_offsets(["two-brokers"], .Latest)?
+}
+
+/// True if the leader of each partition is its first broker.
+priv fn all_preferred(m: kafka.Metadata) -> bool {
+    for t in m.topics { for p in t.partitions { if p.leader != p.replicas[0] { return false } } }
+    true
 }
