@@ -237,6 +237,8 @@ priv struct TopicLanes {
     problem: Option<Error>,
     /// See `can_be_new`.
     missing_until: u64 = 0,
+    /// After a problem, this is when to ask again. The other topics can need many rounds until then.
+    try_at: u64 = 0,
 }
 
 struct Flush {
@@ -555,6 +557,7 @@ fn Sending.load(
     let missing: Vec<u64> = []
     let names: Vec<str> = []
     for t in 0..s.topics.len() {
+        if now < s.topics[t].try_at { continue }
         s.topics[t].problem = .None
         if !s.topics[t].has_waiting() { continue }
         // `refresh` gets the metadata for a topic with a batch, because it changes the batch too.
@@ -576,12 +579,19 @@ fn Sending.load(
         for t in 0..s.topics.len() { if s.topics[t].problem is .None { s.topics[t].problem = .Some(e) } }
     } }
     for t in 0..s.topics.len() {
-        let problem = s.topics[t].problem
-        let is_missing = problem == .Some(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
+        if now < s.topics[t].try_at { continue }
+        let .Some(e) = s.topics[t].problem else {
+            s.topics[t].missing_until = 0
+            continue
+        }
         // The other topics do not wait for a topic that can be new.
-        if is_missing && can_be_new(mut s.topics[t].missing_until) { continue }
-        s.topics[t].missing_until = 0
-        if problem is .Some(e) && !can_prepare_later(e) { s.end_topic(q, t, e, failed) }
+        let is_missing = e == .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+        if can_prepare_later(e) || (is_missing && can_be_new(mut s.topics[t].missing_until)) {
+            s.topics[t].try_at = deadline_after(TRY_AGAIN_MS)
+        } else {
+            s.topics[t].missing_until = 0
+            s.end_topic(q, t, e, failed)
+        }
     }
     // Topics that do not exist must not collect here.
     s.topics.retain { t => t.has_waiting() || p.topic_index(t.name) is .Some(_) }

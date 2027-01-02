@@ -965,7 +965,7 @@ test "open waits for a leader to find the first offsets" {
 
 test "open waits some seconds for a new topic" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        for (count, ms) in [(3u64, 300u64), (60, 5000)] {
+        for (count, ms) in [(3u64, 300u64), (60, 4900)] {
             let c = consumer(.Latest, .None)
             defer c.close()
             c.positions = []

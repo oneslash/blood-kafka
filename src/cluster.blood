@@ -166,18 +166,43 @@ fn Cluster.metadata(mut c: Cluster, names: [str], until: u64, only_brokers: bool
     fail last ?? .InvalidInput // no hosts
 }
 
-/// Like `metadata`, but if a topic does not exist, it first waits some seconds for it. See `can_be_new`.
+/// Like `metadata`, but it fails if one of the topics has an error. If Kafka says that a topic does not exist, it can
+/// be new, so this asks again for `NEW_TOPIC_MS`.
 fn Cluster.topics(mut c: Cluster, names: [str], until: u64) -> Metadata
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let missing_until: u64 = 0
+    let missing: Error = .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+    let m = c.metadata(names, until)?
+    // The time for all new tries.
+    let end = std.num.min(until, deadline_after(NEW_TOPIC_MS))
     loop {
-        let m = c.metadata(names, until)?
-        let all_exist = m.topics.find_index({ t => t.error_code == UNKNOWN_TOPIC_OR_PARTITION }) is .None
-        if all_exist || !can_be_new(mut missing_until) || !can_wait(until) { return m }
+        let .Some(e) = topics_error(m, names) else { return m }
+        if e != missing { fail e }
+        if std.tasks.scope_cancelled() { fail .Closed }
+        if !can_wait(end) { fail e }
         std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
+        // If no broker answers now, the last answer is still the best one. But a new try does not help after a problem
+        // with the login, which is a `Broker`.
+        try { m = c.metadata(names, end_of_try(end))? } catch { e => if e is .Broker(_) || !can_retry(e) { fail e } }
     }
+}
+
+/// The most important error of these topics. A new try can help with `LEADER_NOT_AVAILABLE`, and for some time with
+/// `UNKNOWN_TOPIC_OR_PARTITION`, but not with the others.
+priv fn topics_error(m: Metadata, names: [str]) -> Option<Error> {
+    let worst: Option<(u64, Error)> = .None
+    for name in names {
+        try { let _ = topic_metadata(m, name)? } catch { e => {
+            let rank: u64 = match e {
+                .Broker(LEADER_NOT_AVAILABLE) => 1,
+                .Broker(UNKNOWN_TOPIC_OR_PARTITION) => 2,
+                _ => 3,
+            }
+            if !(worst is .Some(w) && w.0 >= rank) { worst = .Some((rank, e)) }
+        } }
+    }
+    if worst is .Some(w) { .Some(w.1) } else { .None }
 }
 
 /// Call this after each answer that a topic does not exist. It is true for `NEW_TOPIC_MS` after the first one. Until

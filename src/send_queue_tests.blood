@@ -293,10 +293,13 @@ test "the queue waits for a topic each time that it is missing" {
         }
         s.topics.push(TopicLanes { name: "t", new: std.VecDeque.new(), lanes: [], problem: .None })
         let failed: u64 = 0
-        // The time before the answer, if the topic exists, and how many records failed until then.
-        for (wait_ms, exists, want) in [
-            (0i64, false, 0u64), (3000, false, 0), (1000, true, 0), (2000, false, 0), (4900, false, 0), (100, false, 1),
-            (100, false, 1), (4900, false, 1), (100, false, 2),
+        // The time before the answer, the code of the topic, and how many records failed until then.
+        for (wait_ms, code, want) in [
+            (0i64, UNKNOWN_TOPIC_OR_PARTITION, 0u64), (3000, UNKNOWN_TOPIC_OR_PARTITION, 0), (1000, 0, 0),
+            (2000, UNKNOWN_TOPIC_OR_PARTITION, 0), (2500, LEADER_NOT_AVAILABLE, 0),
+            (2400, UNKNOWN_TOPIC_OR_PARTITION, 0),
+            (100, UNKNOWN_TOPIC_OR_PARTITION, 1), (100, UNKNOWN_TOPIC_OR_PARTITION, 1),
+            (4900, UNKNOWN_TOPIC_OR_PARTITION, 1), (100, UNKNOWN_TOPIC_OR_PARTITION, 2),
         ] {
             std.sim.Env.advance(std.time.millis(wait_ms))
             if s.topics[0].new.is_empty() {
@@ -304,16 +307,41 @@ test "the queue waits for a topic each time that it is missing" {
                 s.topics[0].new.push_back(Waiting { number: 0, record, bytes: 0, reply: .None, deadline: NO_LIMIT })
             }
             p.topics[0].valid_until = 0
-            one.answer(if exists { metadata_with(TOPIC_ID, [1, 1]) } else { metadata_without_topic() })
-            s.load(q, mut p, deadline_after(1000)) { move _, e => {
-                assert e == .Broker(UNKNOWN_TOPIC_OR_PARTITION)
-                failed += 1
-            } }
-            assert failed == want
+            one.answer(metadata_with_error(code))
+            // The second call comes too soon, so it does not ask again. It keeps the problem.
+            for _ in 0..(if s.topics[0].try_at == 0 && code != 0 && want == 0 { 2u64 } else { 1 }) {
+                s.load(q, mut p, deadline_after(1000)) { move _, e => {
+                    assert e == .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+                    failed += 1
+                } }
+            }
+            assert failed == want && (code == 0) == (s.topics[0].problem is .None)
         }
         let Sending { replies, flushes, .. } = move s
         std.Vec.drain_with(move replies) { move r => answer_and_release(move r, .Err(.Closed)) }
         std.Vec.drain_with(move flushes) { move f => f.answer() }
+    }
+}
+
+test "a missing topic does not slow down the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        let missing = metadata_without_topic()
+        missing[53] = 120 // the name "x"
+        one.answer(missing)
+        for offset in 10i64..15 { one.answer(produced(TOPIC_ID, [(0, 0, offset)])) }
+        for _ in 0..12 { one.answer(missing) }
+        let q = SendQueue.new(move p, SendQueueConfig {})?
+        defer q.close()
+        q.push(ProducerRecord.new("x", .None, .Some("wrong"), []))?
+        for n in 0..5 { q.push(large("a${n}", key_for(0), 900_000))? }
+        assert run_all(q) == [("wrong", Error.Broker(UNKNOWN_TOPIC_OR_PARTITION))]
+        let asked = one.requests()?
+        // One question about "x", then all batches of the other topic.
+        for n in 0..6 { assert (asked[n].0 == METADATA) == (n == 0) }
+        assert asked.len() >= 14 && asked.len() <= 17
     }
 }
 

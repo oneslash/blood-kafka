@@ -620,8 +620,10 @@ fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>, until: u64)
             p.use_metadata(t)
         } catch { e => {
             batches[i].failed(e, false)
-            // Someone deleted the topic, or this broker does not know it yet.
-            if e == .Broker(UNKNOWN_TOPIC_OR_PARTITION) && !p.is_new(batches[i].topic.name) { batches[i].done = true }
+            // Someone deleted the topic or the partition, or this broker does not know the topic yet.
+            let name = batches[i].topic.name.clone()
+            let waits = p.is_new(name) && topics_error(m, [name.clone()]) is .Some(_)
+            if e == .Broker(UNKNOWN_TOPIC_OR_PARTITION) && !waits { batches[i].done = true }
         } }
     }
 }
