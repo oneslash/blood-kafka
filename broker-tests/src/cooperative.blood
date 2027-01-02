@@ -9,6 +9,7 @@ priv fn test_cooperative(mut p: kafka.Producer, mut admin: kafka.Admin)
     fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
     two_restarts()?
+    restart_during_change()?
     let copies: Vec<u64> = []
     {
         let a = open_at_end("cooperative", [.CooperativeSticky])?
@@ -46,12 +47,12 @@ priv fn open_at_end(group: str, assignors: [kafka.Assignor]) -> kafka.Consumer
 }
 
 /// Same as `open_shared`, without errors.
-priv fn open_surely(group: str, assignors: [kafka.Assignor]) -> kafka.Consumer
+priv fn open_surely(group: str, assignors: [kafka.Assignor], instance_id: Option<str> = .None) -> kafka.Consumer
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let end = std.sys.Clock.now() + 30 * SECOND
     loop {
-        try { return open_shared(group, assignors)? } catch { e => assert std.sys.Clock.now() < end && e != .InvalidInput }
+        try { return open_shared(group, assignors, instance_id)? } catch { e => assert std.sys.Clock.now() < end && e != .InvalidInput }
     }
 }
 
@@ -73,6 +74,39 @@ priv fn two_restarts()
         until_shared(mut a, mut b, count)
     }
     a.close()
+    b.close()
+}
+
+/// A consumer with an instance ID must give back a partition, but it closes before it does this, and opens again. Then
+/// another consumer gets the partition.
+priv fn restart_during_change()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let leader = open_at_end("cooperative-restart", [.CooperativeSticky])?
+    defer leader.close()
+    let count = leader.partitions().len()
+    let b = open_surely("cooperative-restart", [.CooperativeSticky], .Some("b"))
+    until_shared(mut leader, mut b, count)
+    let c = open_surely("cooperative-restart", [.CooperativeSticky])
+    defer c.close()
+    // The leader gives back its part, and "b" only hears that it must do this too.
+    let end = std.sys.Clock.now() + 30 * SECOND
+    let heard_at = std.u64.MAX
+    while std.sys.Clock.now() < heard_at {
+        assert std.sys.Clock.now() < end && poll_error(mut leader) is .None && poll_error(mut c) is .None
+        let kept: Result<(), kafka.Error> = try { .Ok(b.keep_alive()?) } catch { e => .Err(e) }
+        assert kept is .Ok(_)
+        if heard_at == std.u64.MAX && !c.partitions().is_empty() { heard_at = std.sys.Clock.now() + 2 * SECOND }
+    }
+    assert leader.partitions().len() + c.partitions().len() < count
+    b.close()
+    b = open_surely("cooperative-restart", [.CooperativeSticky], .Some("b"))
+    end = std.sys.Clock.now() + 30 * SECOND
+    while leader.partitions().len() + b.partitions().len() + c.partitions().len() != count || b.partitions().is_empty() {
+        assert std.sys.Clock.now() < end && poll_error(mut leader) is .None
+        assert poll_error(mut b) is .None && poll_error(mut c) is .None
+    }
     b.close()
 }
 

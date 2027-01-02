@@ -68,7 +68,8 @@ struct Member {
     /// Only for the old way: the group changes, so the next `poll` must join again. With `Range`, it gives back all
     /// partitions first.
     must_join: bool = false,
-    /// Only for `CooperativeSticky`: the partitions that this member had when it joined, as it said to the leader.
+    /// Only for `CooperativeSticky`: the partitions that this member had when it joined, as it said to the leader. It is
+    /// empty after the leader answered.
     claimed: Vec<MemberTopic> = [],
     /// Only for `CooperativeSticky`: the leader took some of `claimed` away. Nobody gets them before this member joins
     /// again without them.
@@ -164,11 +165,12 @@ fn Member.leave_generation(mut m: Member) {
 }
 
 /// Kafka can know this member, so it must leave the group at the end. In the old way, a member that comes back tells
-/// Kafka nothing.
+/// Kafka nothing. But if the leader took partitions away, or can have done it, a member with an instance ID must leave
+/// too. When it comes back, Kafka does not change the group, so nobody would get these partitions.
 fn Member.must_leave(m: Member, for_good: bool) -> bool {
     if !m.is_classic { return m.epoch != JOIN }
     // Without the member ID, Kafka removes the member that has the instance ID now.
-    (!m.id.is_empty() || m.is_joining) && (for_good || m.instance_id is .None)
+    (!m.id.is_empty() || m.is_joining) && (for_good || m.instance_id is .None || m.gives_back || !m.claimed.is_empty())
 }
 
 /// In the old way, Kafka gives a new member its ID at once, and the member joins again with it. But with an instance

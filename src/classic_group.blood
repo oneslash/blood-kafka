@@ -569,6 +569,7 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until:
     // It still has its partitions, and Kafka knows only the new generation now.
     if c.member.epoch > JOIN { c.member.epoch = joined.generation }
     c.sizes = []
+    c.holds_back = false
     let all: Vec<(str, Vec<MemberTopic>)> = []
     if !joined.members.is_empty() {
         // This member is the leader.
@@ -579,6 +580,7 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until:
                 .Range => assign_ranges(joined.members, c.sizes),
                 .CooperativeSticky => assign_sticky(joined.members, c.sizes),
             }
+            c.holds_back = count_shared(all) < count_all(c.sizes)
         } else if c.has_old_assignment(joined.members, until)? {
             // A join of the leader with its ID starts the change for all members.
             c.send_join(until)?
@@ -634,6 +636,7 @@ fn Consumer.use_sync(mut c: Consumer, frame: [u8], joining: Joining) fails { Err
             if !is_named { c.member.gives_back = true }
         }
     }
+    c.member.claimed = []
     c.member.must_join = false
     c.member.named = move named
     c.member.find_ids_at = 0
@@ -673,6 +676,20 @@ fn Consumer.look_at_sizes_later(mut c: Consumer) needs { std.sys.Clock } {
 }
 
 /// If a topic has more partitions now, the leader must join again. Then Kafka asks all members to join.
+priv fn count_shared(all: [(str, Vec<MemberTopic>)]) -> u64 {
+    let count: u64 = 0
+    for (_, topics) in all { for t in topics { count += t.partitions.len() } }
+    count
+}
+
+priv fn count_all(sizes: [TopicSize]) -> u64 {
+    let count: u64 = 0
+    for s in sizes { count += s.size }
+    count
+}
+
+/// The leader starts a change if a topic has more partitions now, or if nobody got the partitions that it held back.
+/// Their old member can have crashed, and with an instance ID, it comes back without a change of the group.
 fn Consumer.check_sizes(mut c: Consumer, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -680,6 +697,6 @@ fn Consumer.check_sizes(mut c: Consumer, until: u64)
     if std.sys.Clock.now() < c.sizes_valid_until { return }
     let names: Vec<str> = []
     for s in c.sizes { names.push(s.topic.clone()) }
-    if c.topic_sizes(names, until)? != c.sizes { c.member.must_join = true }
+    if c.topic_sizes(names, until)? != c.sizes || c.holds_back { c.member.must_join = true }
     c.look_at_sizes_later()
 }

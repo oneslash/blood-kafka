@@ -228,6 +228,8 @@ pub linear struct Consumer {
     priv joining: Option<Joining> = .None,
     /// Only for the leader of a group in the old way: the topics of all members when it shared the partitions.
     priv sizes: Vec<TopicSize> = [],
+    /// Only for the leader with `CooperativeSticky`: some partitions have no consumer until their old one gives them back.
+    priv holds_back: bool = false,
     /// When to look if `sizes` changed.
     priv sizes_valid_until: u64 = 0,
     /// Only for `share`. The partitions that the topics had when this consumer opened.
@@ -353,7 +355,8 @@ fn Consumer.start_reading(move c: Consumer) -> Consumer
 /// work, Kafka removes the consumer after some time, by default 45 seconds.
 ///
 /// With `instance_id`, the other consumers do not get the partitions before this time, because the consumer can come
-/// back. To leave at once, use `close_and_leave`.
+/// back. To leave at once, use `close_and_leave`. Only with `CooperativeSticky`, it can leave the group here too: if the
+/// group changes, and this consumer perhaps must give back partitions.
 pub fn Consumer.close(move c: Consumer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
@@ -379,8 +382,8 @@ fn Consumer.close_until(move c: Consumer, until: u64, for_good: bool)
     }
     let Consumer {
         save_all_at: _, max_records_bytes: _, isolation: _, share: _, member: _, first_partitions: _, group_fails_at: _,
-        has_slow_error: _, only_classic: _, session_ms: _, assignors: _, joining: _, sizes: _, sizes_valid_until: _,
-        group_try_at: _, removed: _, lost_progress: _,
+        has_slow_error: _, only_classic: _, session_ms: _, assignors: _, joining: _, sizes: _, holds_back: _,
+        sizes_valid_until: _, group_try_at: _, removed: _, lost_progress: _,
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
         retry: _, valid_until: _, stats: _,
     } = move c
@@ -1531,7 +1534,7 @@ priv fn Consumer.follow_once(mut c: Consumer, until: u64) -> bool
             // The group can change again before we did what the leader said in the last change. The join must not wait
             // if this fails, because all other members wait for it.
             if c.joins_again() && c.joining is .None {
-                c.move_partitions(until) catch { e => {
+                c.move_partitions(share(until, 2)) catch { e => {
                     c.stats.problems += 1
                     c.forget_group_state(e)
                 } }
@@ -1622,7 +1625,7 @@ fn Consumer.member_peer(mut c: Consumer, until: u64) -> u64
 }
 
 /// Stops to read the partitions that Kafka wants to move, or starts to read the new ones.
-priv fn Consumer.move_partitions(mut c: Consumer, until: u64)
+fn Consumer.move_partitions(mut c: Consumer, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
@@ -1634,7 +1637,6 @@ priv fn Consumer.move_partitions(mut c: Consumer, until: u64)
     if c.member.gives_back {
         // Another consumer waits for the next join, which says what this member reads then. So first start the new
         // partitions.
-        c.member.gives_back = false
         c.member.must_join = true
     }
     let can_find = c.member.misses_ids() && std.sys.Clock.now() >= c.member.find_ids_at

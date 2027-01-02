@@ -338,6 +338,8 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
   again, or go on with the next `poll`, use its records too, and then call `commit`.
 - Kafka does not remove a consumer that calls only `keep_alive` for a long time. But the partitions that it must give
   back have no consumer until its next `poll`.
+- If the group cannot use `CooperativeSticky` any more, `commit` and `keep_alive` can also fail with `Broker(23)`. Then the
+  consumer left the group, and the next `poll` joins it again, if possible.
 - The new way of Kafka 4 does not use this setting, because there, consumers always read on.
 
 ### Restart a consumer without a change of the group
@@ -360,6 +362,9 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
   partitions, and the others do not notice it. Until then, nobody reads these partitions.
 - The time is 45 seconds by default. In the new way of Kafka 4, it is the setting `consumer.session.timeout.ms` of the
   group, see "Settings of a group". In the old way, it is `session_timeout_ms` in the config of the consumer.
+- With `CooperativeSticky`, `close` leaves the group if the group changes and this consumer perhaps must give back
+  partitions. If the consumer crashes at such a moment and comes back in time, a few partitions can have no consumer for
+  some minutes. If the consumer that shares the partitions is a Java one, this can take until the next change of the group.
 - If the consumer does not come back soon, use `close_and_leave`. Then the others get the partitions at once. Use it
   also before you open the consumer again with other `topics`: in the old way, Kafka does not see this change.
 - After a crash, the new way of Kafka 4 needs the same time until the ID is free. Until then, `open` tries again, and
