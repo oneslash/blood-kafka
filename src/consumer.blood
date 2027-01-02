@@ -781,7 +781,8 @@ pub fn Consumer.seek(mut c: Consumer, topic: str, partition: i32, offset: i64) f
 /// partitions are paused, `poll` waits for `limits.max_wait_ms` and returns no records.
 ///
 /// The position does not change, and `commit`, `seek` and `seek_all` work as before. If you did not use the last records of
-/// the partition, first `seek` to the first one of them.
+/// the partition, first `seek` to the first one of them. `poll` can return a partition two times. Then `seek` to the first
+/// record of the two, and do not use the second one.
 ///
 /// `poll` also does not fail because of a problem with a paused partition, for example a damaged batch. So you can pause it
 /// and read the others.
@@ -804,6 +805,8 @@ pub fn Consumer.pause(mut c: Consumer, topic: str, partition: i32) fails { Error
 /// `pause`.
 pub fn Consumer.resume(mut c: Consumer, topic: str, partition: i32) fails { Error } {
     let .Some(i) = position_of(c.positions, topic, partition) else { fail .InvalidInput }
+    // While it was paused, `poll` did not look for its new leader.
+    if c.positions[i].is_paused && c.positions[i].refused { c.valid_until = 0 }
     c.positions[i].is_paused = false
 }
 

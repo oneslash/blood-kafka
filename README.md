@@ -267,13 +267,18 @@ If you cannot take more records of one partition now, for example because its wo
 go on, and the consumer stays in its group:
 
 ```blood
+let paused: Vec<(str, i32)> = []
 for p in consumer.poll()? {
+    // `poll` can return a partition two times. These are the later records of a partition that we paused here.
+    let key = (p.topic.clone(), p.partition)
+    if paused.contains(key) { continue }
     if has_space(p.partition) {
         work_on(p)
     } else {
         // `poll` returns these records again after `resume`.
         consumer.seek(p.topic, p.partition, p.records.record(0).offset)?
         consumer.pause(p.topic, p.partition)?
+        paused.push(key)
     }
 }
 consumer.commit()?

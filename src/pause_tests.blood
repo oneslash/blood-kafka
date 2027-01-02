@@ -119,6 +119,32 @@ test "poll does not ask for new leaders again and again because of a paused part
     }
 }
 
+test "resume looks for the new leader of a partition at once" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (is_paused, refused) in [(true, true), (true, false), (false, true)] {
+            let c = consumer(.Fail, .None)
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut c.cluster, 2)?
+            defer two.close()
+            // The old leader does not read requests now.
+            c.cluster.peers[1].conn.be_quiet(60_000)
+            if is_paused { c.pause("t", 1)? }
+            c.positions[1].refused = refused
+            c.resume("t", 1)?
+            one.answer(fetched([(0, 0, [])]))
+            if is_paused && refused {
+                one.answer(metadata_with(TOPIC_ID, [1, 1]))
+                one.answer(fetched([(0, 0, []), (1, 0, records_from(20, 1)?)]))
+                assert poll_summary(mut c) == .Ok([(1, 20, 1)]) && keys_of(one)? == [FETCH, METADATA, FETCH]
+            } else {
+                assert poll_summary(mut c) == .Ok([]) && keys_of(one)? == [FETCH]
+            }
+        }
+    }
+}
+
 test "seek_all also asks a leader that has only paused partitions" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let c = consumer(.Fail, .None)
