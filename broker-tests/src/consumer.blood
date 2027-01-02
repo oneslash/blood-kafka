@@ -218,8 +218,10 @@ priv fn partitions_take_turns(mut c: kafka.Connection)
             turns.push(p.partition)
         }
     }
-    // The metadata has the partitions in any order, so each of them can be the first one.
-    assert turns == [0, 1, 0, 1, 0, 1] || turns == [1, 0, 1, 0, 1, 0]
+    // The metadata has the partitions in any order, so each of them can be the first one. It can have a second turn,
+    // because Kafka changes the order only from the second fetch of a session. Then the partitions take turns until one
+    // of them has no more records.
+    assert turns == [0, 0, 1, 0, 1, 1] || turns == [1, 1, 0, 1, 0, 0]
 }
 
 /// The topic of `partitions_take_turns`, with 3 records in each partition.

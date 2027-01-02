@@ -3,6 +3,9 @@
 ///
 /// A session does not belong to a connection, so it can continue after the consumer connects again. Kafka has only a
 /// limited number of them (1000 by default), and can end one at any time. Then the consumer sends all partitions again.
+///
+/// In a session, the broker selects the order of the partitions: one that had records goes to the end. Only after the
+/// first answer of a session, it does not do this, so a partition can have two turns then.
 namespace kafka
 
 priv const FETCH_SESSION_ID_NOT_FOUND: i16 = 70
