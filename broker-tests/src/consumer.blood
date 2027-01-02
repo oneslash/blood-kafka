@@ -361,8 +361,9 @@ priv fn fetch_sessions()
 
     // Broker 2 closes the connection, but it still knows the session.
     std.sys.Clock.sleep(std.time.millis(6000))
+    let connections = c.stats().network.connections
     let again = bytes_of_poll(mut c)?
-    assert again < 500
+    assert again < 500 && c.stats().network.connections > connections
     send_to_all(mut p, 81)?
     assert read(mut c, 40)? == numbers(81, 120)
     for p in c.partitions() { assert p.lag() == .Some(0) }

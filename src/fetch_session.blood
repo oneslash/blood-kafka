@@ -88,7 +88,7 @@ priv fn FetchSession.remember(mut s: FetchSession, key: GroupPartition, p: Fetch
 /// For a request without a session. It ends this one.
 fn FetchSession.end(mut s: FetchSession) -> SessionStep {
     s.epoch = NEW_SESSION
-    s.sent = NEW_SESSION
+    s.sent = NO_SESSION
     SessionStep { id: s.id }
 }
 
@@ -113,13 +113,15 @@ fn FetchSession.use_answer(mut s: FetchSession, f: FetchResponse, isolation: Iso
 /// The last answer left out this partition, because nothing changed since an earlier answer. This is its end, or
 /// `NO_OFFSET` if it is not known.
 fn FetchSession.unchanged_end(s: FetchSession, key: GroupPartition) -> Option<i64> {
-    if s.sent == NEW_SESSION { return .None }
+    if s.sent <= NEW_SESSION { return .None }
     let .Some(r) = s.partitions.lookup(key) else { return .None }
     if r.answered_in == s.round { .None } else { .Some(r.end) }
 }
 
-/// If the broker ended the session. It did not use the request then.
-fn FetchSession.is_lost(s: FetchSession, e: Error) -> bool {
-    s.sent != NEW_SESSION
-        && e is .Broker(FETCH_SESSION_ID_NOT_FOUND | INVALID_FETCH_SESSION_EPOCH | FETCH_SESSION_TOPIC_ID_ERROR)
+/// Call this after an error. True if the broker ended the session. It did not use the request then.
+fn FetchSession.is_lost(mut s: FetchSession, e: Error) -> bool {
+    if s.sent <= NEW_SESSION { return false }
+    // Another client can get this ID now, so the next request must not end its session.
+    if e == .Broker(FETCH_SESSION_ID_NOT_FOUND) { s.id = 0 }
+    e is .Broker(FETCH_SESSION_ID_NOT_FOUND | INVALID_FETCH_SESSION_EPOCH | FETCH_SESSION_TOPIC_ID_ERROR)
 }

@@ -175,8 +175,10 @@ test "Kafka ended the session" {
             assert poll_summary(mut c) == .Ok([(1, 20, 1)])
             one.answer(in_session(no_news(), 8))
             assert poll_summary(mut c) == .Ok([])
+            // If the broker does not know the ID, another client can have it soon.
+            let old_id = if code == FETCH_SESSION_ID_NOT_FOUND { 0 } else { 7 }
             assert one.requests()? == [
-                all_three(0, NEW_SESSION), step_of([], 7, 1), all_three(7, NEW_SESSION), step_of([(1, 21)], 8, 1),
+                all_three(0, NEW_SESSION), step_of([], 7, 1), all_three(old_id, NEW_SESSION), step_of([(1, 21)], 8, 1),
             ]
             assert c.stats().problems == 0
         }
@@ -325,13 +327,53 @@ test "the partitions that an answer leaves out" {
     assert ends == [
         (.None, .None), (.Some(50), .None), (.Some(50), .Some(NO_OFFSET)), (.Some(50), .None), (.Some(50), .Some(51)),
     ]
-    assert s.is_lost(.Broker(FETCH_SESSION_ID_NOT_FOUND))
+    assert s.is_lost(.Broker(INVALID_FETCH_SESSION_EPOCH)) && !s.is_lost(.Broker(29)) && !s.is_lost(.TimedOut)
 
     // A request without a session. If it has no answer, the next one ends the session too.
     for _ in 0..2 {
         let step = s.end()
         assert step.id == 7 && step.epoch == NO_SESSION && step.forgotten.is_empty() && s.epoch == NEW_SESSION
         assert s.unchanged_end(part(0)) is .None && !s.is_lost(.Broker(FETCH_SESSION_ID_NOT_FOUND))
+    }
+}
+
+test "over a limit, there is no session yet" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = three_partitions()
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(throttled(no_news(), 1))
+        assert poll_summary(mut c) == .Ok([]) && three_ends(c) == [NO_OFFSET; 3]
+        std.sim.Env.advance(std.time.millis(1))
+        one.answer(in_session(all_at_50(), 7))
+        assert poll_summary(mut c) == .Ok([]) && three_ends(c) == [50; 3]
+        assert one.requests()? == [all_three(0, NEW_SESSION), all_three(0, NEW_SESSION)]
+    }
+}
+
+test "one of two brokers ends its session" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = three_partitions()
+        defer c.close()
+        c.positions[2].leader = 2
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        one.answer(in_session(fetched([(0, 0, []), (1, 0, [])]), 7))
+        two.answer(in_session(fetched([(2, 0, [])]), 8))
+        assert poll_summary(mut c) == .Ok([])
+        // The records of the other broker come at once, and the next `poll` asks for everything again.
+        one.answer(in_session(fetched([(0, 0, records_from(10, 1)?)]), 7))
+        two.answer(in_session(no_news(), 0, FETCH_SESSION_ID_NOT_FOUND))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+        one.answer(in_session(no_news(), 7))
+        two.answer(in_session(fetched([(2, 0, records_from(30, 1)?)]), 9))
+        assert poll_summary(mut c) == .Ok([(2, 30, 1)]) && c.stats().problems == 0
+        assert one.requests()? == [step_of([(0, 10), (1, 20)], 0, NEW_SESSION), step_of([], 7, 1), step_of([(0, 11)], 7, 2)]
+        let all = step_of([(2, 30)], 0, NEW_SESSION)
+        assert two.requests()? == [all.clone(), step_of([], 8, 1), move all]
     }
 }
 
