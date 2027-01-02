@@ -168,7 +168,7 @@ priv fn count_members(mut admin: kafka.Admin, group: str) -> Option<u64>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let all = admin.describe_groups([group.clone()]) ?? []
-    if all.is_empty() { .None } else { .Some(all[0].members.len()) }
+    if all.is_empty() || all[0].error is .Some(_) { .None } else { .Some(all[0].members.len()) }
 }
 
 /// A consumer closes and does not come back, and an admin removes it.
@@ -180,7 +180,7 @@ priv fn test_remove_members(mut admin: kafka.Admin, name: str)
     until_shared(mut a, mut b, 6)
     a.close()
     assert removed_by(mut admin, name, ["nobody", "one"]) == [25, 0]
-    // Kafka itself removes it after 10 seconds in the old way, and after 45 seconds in the new way.
+    // Kafka itself removes it after 10 seconds in the old way, and after 8 seconds in the new way.
     let end = std.sys.Clock.now() + 7 * SECOND
     while b.partitions().len() != 6 {
         assert std.sys.Clock.now() < end

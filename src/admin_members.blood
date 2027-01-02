@@ -14,8 +14,9 @@ pub struct MemberResult {
 /// their partitions at once. Use it if such a consumer does not come back after a crash or after `close`. Without this
 /// call, its partitions have no consumer until the session timeout ends. `describe_groups` shows the IDs.
 ///
-/// First stop the consumer. If it still works, it gets `Broker(25)`, and then it joins the group again with its next
-/// `poll`. Other consumers can get the records since its last commit again.
+/// First stop the consumer. If it still works, its `commit`, `keep_alive` and `Producer.commit_with_offsets` fail with
+/// `Broker(25)`, and its next `poll` joins the group again, without an error. Other consumers can get the records since its
+/// last commit again. And do not start another consumer with the same ID while it still works.
 ///
 /// Returns one result for each ID, in the order of `instance_ids`. Fails with `InvalidInput` if an ID is empty.
 ///
@@ -80,11 +81,10 @@ priv fn decode_remove_members(ids: [str], frame: [u8]) -> Vec<MemberResult> fail
     let r = std.bytes.Reader.new(frame)
     skip_header(mut r)?
     let error_code = read_i16(mut r)?
-    if error_code != 0 { fail .Broker(error_code) }
     let all: Vec<MemberResult> = []
     let answered: Vec<str> = []
     for _ in 0..read_len(mut r)? {
-        skip_nullable(mut r)? // the member ID
+        let _ = read_span(mut r, read_len(mut r)?)? // the member ID
         let instance_id = read_string(frame, mut r)?
         let code = read_i16(mut r)?
         skip_tags(mut r)?
@@ -93,6 +93,8 @@ priv fn decode_remove_members(ids: [str], frame: [u8]) -> Vec<MemberResult> fail
     }
     skip_tags(mut r)?
     if !r.is_empty() { fail .Malformed }
+    // After this, there can be a new try, so the answer must be right.
+    if error_code != 0 { fail .Broker(error_code) }
     check_names(ids, answered)?
     all
 }

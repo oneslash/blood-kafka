@@ -76,21 +76,24 @@ test "errors when members are removed" {
             removed(0, [("x", 0), ("z", 0)]),
             removed(0, [("x", 0), ("y", 0), ("z", 0)]),
             long,
-            // Without an instance ID.
+            // Without a member ID, and without an instance ID.
+            b"\x00\x00\x00\x00\x00\x00\x00\x03\x00\x02x\x00\x00\x00\x01\x02y\x00\x00\x00\x00".to_vec(),
             b"\x00\x00\x00\x00\x00\x00\x00\x03\x01\x00\x00\x00\x00\x01\x02y\x00\x00\x00\x00".to_vec(),
         ] {
             one.answer(coordinators([("g", 1, 0)]))
             one.answer(answer)
             assert remove_error(mut a, ["x", "y"]) == .Some(.Malformed)
         }
-        let whole = removed(0, [("x", 0)])
-        for n in 0..whole.len() {
-            let frame = response(1, whole[0..n])[4..].to_vec()
-            let error: Option<Error> = try {
-                let _ = decode_remove_members(["x"], frame)?
-                .None
-            } catch { e => .Some(e) }
-            assert error == .Some(.UnexpectedEof) || error == .Some(.Malformed)
+        // Also with an error for the group, a part of an answer is not an answer.
+        for whole in [removed(0, [("x", 0)]), removed(COORDINATOR_LOAD_IN_PROGRESS, [])] {
+            for n in 0..whole.len() {
+                let frame = response(1, whole[0..n])[4..].to_vec()
+                let error: Option<Error> = try {
+                    let _ = decode_remove_members(["x"], frame)?
+                    .None
+                } catch { e => .Some(e) }
+                assert error == .Some(.UnexpectedEof) || error == .Some(.Malformed)
+            }
         }
     }
 }
