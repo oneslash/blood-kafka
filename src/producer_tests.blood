@@ -268,8 +268,8 @@ test "a new topic that not all brokers know yet" {
         let p = producer([1, 1])
         defer p.close()
         p.topics = []
-        // A try of `prepare` has half of the time.
-        p.cluster.config.timeout_ms = 20_000
+        // A broker that does not answer gets only half of this time, but a new topic gets its 5 seconds.
+        p.cluster.config.timeout_ms = 6000
         let one = fake_broker(mut p.cluster, 1)?
         defer one.close()
         let missing: Error = .Broker(UNKNOWN_TOPIC_OR_PARTITION)
@@ -355,11 +355,33 @@ test "a problem while we wait for a new topic" {
             if last != 0 { one.answer(metadata_with_error(last)) }
             let before = std.sys.Clock.now()
             let got: Option<Error> = try {
-                let _ = c.topics(["t"], deadline_after(20_000))?
+                let _ = c.topics(["t"], deadline_after(20_000), deadline_after(20_000))?
                 .None
             } catch { e => .Some(e) }
             assert got == .Some(.Broker(want)) && ms_since(before) <= limit
         }
+    }
+}
+
+test "a lasting problem while we wait for a new topic" {
+    assert is_no_answer(.TimedOut) && is_no_answer(.Closed)
+    assert !is_no_answer(.Malformed) && !is_no_answer(.Broker(SASL_AUTHENTICATION_FAILED))
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = two_brokers()
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let two = fake_broker(mut c, 2)?
+        defer two.close()
+        one.answer(metadata_without_topic())
+        one.answer([])
+        two.answer([])
+        let before = std.sys.Clock.now()
+        let got: Option<Error> = try {
+            let _ = c.topics(["t"], deadline_after(20_000), deadline_after(20_000))?
+            .None
+        } catch { e => .Some(e) }
+        assert got == .Some(.UnexpectedEof) && ms_since(before) == 100
     }
 }
 

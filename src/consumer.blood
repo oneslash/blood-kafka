@@ -958,7 +958,7 @@ fn Consumer.prepare(mut c: Consumer)
 {
     let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
     let names = c.topic_names()
-    let m = c.cluster.topics(names, until)?
+    let m = c.cluster.topics(names, until, until)?
     c.valid_until = deadline_after(METADATA_MAX_AGE_MS)
     let positions = first_positions(c.topics, m)?
     if c.share {

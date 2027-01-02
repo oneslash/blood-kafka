@@ -323,6 +323,83 @@ test "the queue waits for a topic each time that it is missing" {
     }
 }
 
+test "no broker answers while the queue waits for a new topic" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        // The last try can start just before the end.
+        for (timeout_ms, from_ms, to_ms) in [(30_000u32, 5000u64, 7600u64), (3000, 3000, 3300)] {
+            let p = producer([1, 1])
+            p.topics = []
+            p.cluster.config.timeout_ms = timeout_ms
+            let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+            defer one.close()
+            for _ in 0..2 { one.answer(metadata_without_topic()) }
+            let q = SendQueue.new(move p, SendQueueConfig {})?
+            defer q.close()
+            push_all(q, values(["a"]))?
+            let before = std.sys.Clock.now()
+            assert run_all(q) == [("a", Error.Broker(UNKNOWN_TOPIC_OR_PARTITION))]
+            assert ms_since(before) >= from_ms && ms_since(before) <= to_ms
+        }
+    }
+}
+
+test "a lasting problem while the queue waits for a new topic" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        p.topics = []
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2) catch { e => { p.close(); fail e } }
+        defer two.close()
+        one.answer(metadata_without_topic())
+        one.answer([])
+        two.answer([])
+        let q = SendQueue.new(move p, SendQueueConfig {})?
+        defer q.close()
+        push_all(q, values(["a"]))?
+        let before = std.sys.Clock.now()
+        assert run_all(q) == [("a", Error.UnexpectedEof)] && ms_since(before) == 100
+    }
+}
+
+test "the queue gives each new record the full time for a new topic" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let q = SendQueue.new(producer([1, 1]), SendQueueConfig {})?
+        defer q.close()
+        let p = producer([1, 1])
+        defer p.close()
+        p.topics = []
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let s = Sending {
+            next: 0, topics: [], batches: [], records: [], replies: Vec.new_linear(), free_replies: [],
+            flushes: Vec.new_linear(), push_error: .None, progress: false, dropped: 0,
+        }
+        s.topics.push(TopicLanes { name: "t", new: std.VecDeque.new(), lanes: [], problem: .None })
+        let failed: u64 = 0
+        for n in 0..2u64 {
+            let record = ProducerRecord.new("t", .None, .Some("a"), [])
+            let deadline = deadline_after(2000)
+            s.topics[0].new.push_back(Waiting { number: 0, record, bytes: 0, reply: .None, deadline })
+            one.answer(metadata_without_topic())
+            s.load(q, mut p, deadline) { move _, _ => failed += 1 }
+            assert failed == n && s.topics[0].missing_until == deadline_after(5000)
+            // The record has less time than the topic.
+            std.sim.Env.advance(std.time.millis(2000))
+            s.end_old(q) { move _, e => {
+                assert e == .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+                failed += 1
+            } }
+            assert failed == n + 1
+            std.sim.Env.advance(std.time.millis(8000))
+        }
+        let Sending { replies, flushes, .. } = move s
+        std.Vec.drain_with(move replies) { move r => answer_and_release(move r, .Err(.Closed)) }
+        std.Vec.drain_with(move flushes) { move f => f.answer() }
+    }
+}
+
 test "a missing topic does not slow down the others" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = producer([1, 1])

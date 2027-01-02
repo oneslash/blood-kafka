@@ -381,7 +381,7 @@ fn ShareConsumer.join(mut c: ShareConsumer, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let m = c.cluster.topics(c.topics, until)?
+    let m = c.cluster.topics(c.topics, until, until)?
     for t in c.topics { let _ = topic_metadata(m, t)? }
     c.remember(m)
     let last: Option<Error> = .None

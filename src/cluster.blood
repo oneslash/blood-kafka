@@ -167,13 +167,13 @@ fn Cluster.metadata(mut c: Cluster, names: [str], until: u64, only_brokers: bool
 }
 
 /// Like `metadata`, but it fails if one of the topics has an error. If Kafka says that a topic does not exist, it can
-/// be new, so this asks again for `NEW_TOPIC_MS`.
-fn Cluster.topics(mut c: Cluster, names: [str], until: u64) -> Metadata
+/// be new, so this asks again for `NEW_TOPIC_MS`. The first answer must come before `first_until`.
+fn Cluster.topics(mut c: Cluster, names: [str], first_until: u64, until: u64) -> Metadata
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     let missing: Error = .Broker(UNKNOWN_TOPIC_OR_PARTITION)
-    let m = c.metadata(names, until)?
+    let m = c.metadata(names, first_until)?
     // The time for all new tries.
     let end = std.num.min(until, deadline_after(NEW_TOPIC_MS))
     loop {
@@ -182,11 +182,13 @@ fn Cluster.topics(mut c: Cluster, names: [str], until: u64) -> Metadata
         if std.tasks.scope_cancelled() { fail .Closed }
         if !can_wait(end) { fail e }
         std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
-        // If no broker answers now, the last answer is still the best one. But a new try does not help after a problem
-        // with the login, which is a `Broker`.
-        try { m = c.metadata(names, end_of_try(end))? } catch { e => if e is .Broker(_) || !can_retry(e) { fail e } }
+        try { m = c.metadata(names, end_of_try(end))? } catch { e => if !is_no_answer(e) { fail e } }
     }
 }
+
+/// If no broker answers, an earlier answer that the topic does not exist is still the best one. But a problem with the
+/// login, which is a `Broker`, says more.
+fn is_no_answer(e: Error) -> bool { !(e is .Broker(_)) && can_retry(e) }
 
 /// The most important error of these topics. A new try can help with `LEADER_NOT_AVAILABLE`, and for some time with
 /// `UNKNOWN_TOPIC_OR_PARTITION`, but not with the others.

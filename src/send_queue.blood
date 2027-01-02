@@ -554,26 +554,33 @@ fn Sending.load(
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let now = std.sys.Clock.now()
-    let missing: Vec<u64> = []
+    // And if Kafka said that the topic does not exist.
+    let missing: Vec<(u64, bool)> = []
     let names: Vec<str> = []
+    let limit = until
     for t in 0..s.topics.len() {
         if now < s.topics[t].try_at { continue }
+        let did_not_exist = s.topics[t].problem == .Some(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
         s.topics[t].problem = .None
         if !s.topics[t].has_waiting() { continue }
         // `refresh` gets the metadata for a topic with a batch, because it changes the batch too.
         if s.topics[t].lanes.find_index({ l => l.has_batch }) is .Some(_) { continue }
         if p.topic_index(s.topics[t].name) is .Some(i) && now < p.topics[i].valid_until
             && s.topics[t].partitions_exist(p.topics[i].metadata) { continue }
-        missing.push(t)
+        missing.push((t, did_not_exist))
+        if did_not_exist { limit = std.num.min(until, deadline_after(NEW_TOPIC_MS)) }
         names.push(s.topics[t].name.clone())
     }
     if !names.is_empty() {
         try {
-            let m = p.cluster.metadata(names, end_of_try(until))?
-            for t in missing {
+            let m = p.cluster.metadata(names, end_of_try(limit))?
+            for (t, _) in missing {
                 try { p.use_metadata(topic_metadata(m, s.topics[t].name)?) } catch { e => s.topics[t].problem = .Some(e) }
             }
-        } catch { e => for t in missing { s.topics[t].problem = .Some(e) } }
+        } catch { e => for (t, did_not_exist) in missing {
+            let keep = did_not_exist && is_no_answer(e)
+            s.topics[t].problem = .Some(if keep { .Broker(UNKNOWN_TOPIC_OR_PARTITION) } else { e })
+        } }
     }
     p.load_producer_id(end_of_try(until)) catch { e => {
         for t in 0..s.topics.len() { if s.topics[t].problem is .None { s.topics[t].problem = .Some(e) } }
@@ -598,7 +605,7 @@ fn Sending.load(
 }
 
 /// Ends the records that waited too long for a batch.
-priv fn Sending.end_old(
+fn Sending.end_old(
     mut s: Sending,
     q: SendQueue,
     failed: |move ProducerRecord, Error| -> () from { failed },
@@ -610,6 +617,8 @@ priv fn Sending.end_old(
             while pop_old(mut s.topics[t].lanes[l].waiting, now) is .Some(w) { s.drop(q, move w, e, failed) }
         }
         while pop_old(mut s.topics[t].new, now) is .Some(w) { s.drop(q, move w, e, failed) }
+        // The next record gets the full time again.
+        if !s.topics[t].has_waiting() { s.topics[t].missing_until = 0 }
     }
 }
 

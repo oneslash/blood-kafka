@@ -370,7 +370,7 @@ priv fn Producer.prepare(mut p: Producer, records: [ProducerRecord], until: u64)
     while true {
         let ready: Result<(), Error> = try {
             // The metadata comes first, because it can have more brokers.
-            p.load_topics(records, end_of_try(until))?
+            p.load_topics(records, until)?
             // An older code is not the reason if only the producer ID is missing.
             if !has_topics { last = .None }
             has_topics = true
@@ -441,7 +441,7 @@ priv fn Producer.load_topics(mut p: Producer, records: [ProducerRecord], until: 
         names.push(r.topic.clone())
     }
     if names.is_empty() { return }
-    let m = p.cluster.topics(names, until)?
+    let m = p.cluster.topics(names, end_of_try(until), until)?
     for name in names { p.use_metadata(topic_metadata(m, name)?) }
 }
 
