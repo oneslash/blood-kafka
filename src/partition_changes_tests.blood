@@ -19,6 +19,7 @@ test "each partition has at most two changes" {
         ([back].to_vec(), [back].to_vec()),
         ([back, added].to_vec(), [back, added].to_vec()),
         ([back, added, back].to_vec(), [back].to_vec()),
+        ([added, lost].to_vec(), Vec.new<PartitionChangeKind>()),
         ([back, added, lost].to_vec(), [lost].to_vec()),
         ([lost, added, back].to_vec(), [lost].to_vec()),
         ([lost, added, back, added, lost, added].to_vec(), [lost, added].to_vec()),
@@ -171,35 +172,200 @@ test "a lost place is found after the partitions are given back" {
     }
 }
 
+/// "t" after somebody deleted it and created it again.
+priv fn new_topic() -> Topic { Topic { name: "t", id: b"fedcba9876543210" } }
+
+/// The same answer for another topic. `name` is for Fetch v12, which has no topic IDs.
+priv fn for_topic(answer: [u8], id: [u8; 16], name: Option<str> = .None) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    // After the tags, the throttle time, the error, the session and the number of topics.
+    w.push_bytes(answer[0..12])
+    if name is .Some(n) { write_bytes(mut w, n) } else { w.push_bytes(id) }
+    w.push_bytes(answer[28..])
+    w.into_vec()
+}
+
 test "poll returns the records before the change that their partition is gone" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        let new: [u8; 16] = b"fedcba9876543210"
-        for shares in [true, false] {
+        for (shares, has_ids) in [(true, true), (false, true), (false, false)] {
             let c = if shares { classic(2, [0]) } else { one_partition(.None) }
             defer c.close()
             c.limits.max_wait_ms = 0
             c.positions[0].offset = 10
             let one = fake_broker(mut c.cluster, 1)?
             defer one.close()
+            let name: Option<str> = if has_ids { .None } else { .Some("t") }
+            if !has_ids { for api in mut c.cluster.peers[0].conn.apis { if api.api_key == FETCH { api.max_version = 12 } } }
             c.valid_until = 0
-            one.answer(fetched([(0, 0, records_from(10, 2)?)]))
-            one.answer(metadata_with(new, [1]))
+            one.answer(for_topic(fetched([(0, 0, records_from(10, 2)?)]), TOPIC_ID, name))
+            one.answer(metadata_with(new_topic().id, [1]))
             assert poll_summary(mut c) == .Ok([(0, 10, 2)])
             assert changes_of(mut c) == [] && c.positions[0].offset == 12 && c.positions[0].topic.id == TOPIC_ID
             assert keys_of(one)? == [FETCH, METADATA]
-            // The next one hears it.
-            one.answer(fetched([(0, UNKNOWN_TOPIC_ID, [])]))
-            one.answer(metadata_with(new, [1]))
-            let _ = poll_error(mut c)
-            let changes = changes_of(mut c)
+            // The next one hears it, before it asks for more records.
             if shares {
-                assert changes == [(0, .Lost)] && positions_of(c).is_empty()
+                one.answer(metadata_with(new_topic().id, [1]))
+                let _ = poll_error(mut c)
+                assert changes_of(mut c) == [(0, .Lost)] && positions_of(c).is_empty()
             } else {
-                // It reads the new topic at once.
-                assert changes == [(0, .Lost), (0, .Added)] && c.positions[0].topic.id == new
+                // It reads the new topic at once. Without topic IDs, its records look like the ones of the old topic.
+                one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 0)]))
+                one.answer(for_topic(fetched([(0, 0, records_from(0, 1)?)]), new_topic().id, name))
+                one.answer(metadata_with(new_topic().id, [1]))
+                one.answer(for_topic(fetched([(0, 0, [])]), new_topic().id, name))
+                assert poll_summary(mut c) == .Ok([(0, 0, 1)])
+                assert keys_of(one)? == [LIST_OFFSETS, FETCH, METADATA, FETCH]
+                assert changes_of(mut c) == [(0, .Lost), (0, .Added)] && c.positions[0].topic.id == new_topic().id
+                assert c.valid_until > std.sys.Clock.now()
             }
             c.member.id = ""
         }
+    }
+}
+
+test "a topic that was created again does not hide the problems of another one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let other = Topic { name: "u", id: b"0123456789uuuuuu" }
+        for (problem, is_quiet, shares) in [
+            ("damaged", false, false), ("damaged", true, false), ("damaged", true, true), ("no permission", true, false),
+            ("moved", false, false), ("out of range", false, false),
+        ] {
+            let c = if shares { classic(2, [0, 1]) } else { consumer(.Earliest, .None) }
+            defer c.close()
+            if shares {
+                c.member.owned = [part(0), GroupPartition { topic_id: other.id, partition: 0 }]
+                c.member.assigned = c.member.owned.clone()
+                c.positions[0].offset = 10
+                c.positions[1].offset = 20
+                c.positions[1].leader = 2
+            }
+            c.limits.max_wait_ms = 0
+            c.topics.push(ConsumerTopic { name: "u" })
+            c.positions[1].topic = other.clone()
+            c.positions[1].partition = 0
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut c.cluster, 2)?
+            defer two.close()
+            let new_leader = if problem == "moved" { 1i32 } else { 2 }
+            let metadata = metadata_of_topics([(new_topic(), [1]), (other.clone(), [new_leader])])
+            c.valid_until = 0
+            one.answer(fetched([(0, 0, records_from(10, 1)?)]))
+            let answer = match problem {
+                "damaged" => fetched([(0, 0, damaged(20)?)]),
+                "moved" => fetched([(0, NOT_LEADER, [])]),
+                "out of range" => fetched([(0, OFFSET_OUT_OF_RANGE, [])]),
+                _ => fetched([(0, 29, [])]),
+            }
+            two.answer(throttled(for_topic(answer, other.id), if is_quiet { 60_000 } else { 0 }))
+            one.answer(metadata)
+            let records = c.poll()?
+            assert records.len() == 1 && records[0].topic == "t" && c.take_changes().is_empty()
+
+            if problem == "moved" {
+                one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 0)]))
+                one.answer(for_topic(fetched([(0, 0, records_from(20, 1)?)]), other.id))
+                one.answer(metadata)
+                one.answer(for_topic(fetched([(0, 0, [])]), other.id))
+                let next = c.poll()?
+                assert next.len() == 1 && next[0].topic == "u"
+            } else if problem == "out of range" {
+                // It is not an error, because the consumer has a `start`.
+                assert c.problem is .None
+                c.use_next_metadata()
+            } else {
+                // It comes before everything else, also if this broker does not answer for a long time.
+                let error: Error = if problem == "damaged" { .BadCrc } else { .Broker(29) }
+                let place = PartitionPosition { topic: "u", partition: 0, offset: 20 }
+                assert poll_error(mut c) == .Some(PollError { error, partition: .Some(place) })
+            }
+            let changes = changes_of(mut c)
+            if shares { assert changes == [(0, .Lost)] } else { assert changes == [(0, .Lost), (0, .Added)] }
+            c.member.id = ""
+        }
+    }
+}
+
+test "a problem with the old topic is not one of the new topic" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for shares in [false, true] {
+            let c = if shares { classic(2, [0, 1]) } else { consumer(.Earliest, .None) }
+            defer c.close()
+            c.limits.max_wait_ms = 0
+            for p in mut c.positions {
+                p.leader = 1
+                p.offset = 10
+            }
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            c.valid_until = 0
+            one.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, damaged(10)?)]))
+            one.answer(metadata_with(new_topic().id, [1, 1]))
+            assert poll_summary(mut c) == .Ok([(0, 10, 1)]) && c.problem is .Some(_)
+            c.use_next_metadata()
+            assert c.problem is .None && c.next_metadata is .None
+            assert changes_of(mut c).len() == (if shares { 2 } else { 4 })
+            c.member.id = ""
+        }
+    }
+}
+
+test "after the last records of a topic that was created again, other calls work too" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for call in ["commit", "transaction", "seek_all"] {
+            for shares in [true, false] {
+                let c = if shares { classic(2, [0]) } else { one_partition(.Some("g")) }
+                defer c.close()
+                c.limits.max_wait_ms = 0
+                c.positions[0].offset = 10
+                let one = fake_broker(mut c.cluster, 1)?
+                defer one.close()
+                c.valid_until = 0
+                one.answer(fetched([(0, 0, records_from(10, 2)?)]))
+                one.answer(metadata_with(new_topic().id, [1]))
+                assert poll_summary(mut c) == .Ok([(0, 10, 2)]) && keys_of(one)? == [FETCH, METADATA]
+                if call == "seek_all" {
+                    // This one already moves the new partition.
+                    if !shares { one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 50)])) }
+                    c.seek_all(.Latest)?
+                    assert shares || (c.positions[0].topic.id == new_topic().id && c.positions[0].offset == 50)
+                    c.use_next_metadata()
+                    assert shares || c.positions[0].offset == 50
+                } else {
+                    one.answer(metadata_with(new_topic().id, [1]))
+                    if call == "commit" {
+                        c.commit()?
+                    } else {
+                        let error: Option<Error> = try {
+                            let _ = c.offsets_for_transaction(deadline_after(1_000))?
+                            .None
+                        } catch { e => .Some(e) }
+                        // Without a group that shares, nobody else can read the old records again.
+                        assert error == if shares { .Some(.Broker(ILLEGAL_GENERATION)) } else { .None }
+                    }
+                    // The old offset is not for the new topic.
+                    assert keys_of(one)? == [METADATA]
+                }
+                assert c.next_metadata is .None
+                assert changes_of(mut c) == (if shares { [(0i32, PartitionChangeKind.Lost)].to_vec() } else { [(0i32, PartitionChangeKind.Lost), (0, .Added)].to_vec() })
+                c.member.id = ""
+            }
+        }
+    }
+}
+
+test "the first partitions are changes too" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Latest, .None)
+        defer c.close()
+        c.positions = []
+        c.order = []
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 40), (1, 0, 50)]))
+        c.prepare()?
+        assert changes_of(mut c) == [(0, .Added), (1, .Added)]
     }
 }
 
@@ -232,7 +398,10 @@ test "records of one topic do not hide that another one was created again" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let m = topic_with([1])?
         for (name, id, expected) in [("t", TOPIC_ID, false), ("t", b"fedcba9876543210", true), ("u", b"fedcba9876543210", false)] {
-            assert is_replaced(Topic { name: name.clone(), id }, m) == expected
+            let c = one_partition(.None)
+            defer c.close()
+            c.positions[0].topic = Topic { name: name.clone(), id }
+            assert c.replaced_topics(m).is_empty() != expected
         }
         for name in ["t", "u"] {
             let c = one_partition(.None)

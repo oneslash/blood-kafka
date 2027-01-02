@@ -339,24 +339,29 @@ while true {
 ```
 
 - Call it after each `poll`, and before you use the records. The first call returns the partitions from `open`.
-- If `poll`, `commit` or `keep_alive` fails, the changes are not lost: the next `take_changes` returns them.
+- If `poll`, `commit` or `keep_alive` fails, the changes are not lost: the next `take_changes` returns them. These calls
+  can also change the partitions if they do not fail.
 - `GivenBack` means that the consumer gave the partition back in time, as far as it knows. `Lost` means that another
   consumer can already have read it before, for example after a long time without `poll`. Then other consumers usually get
   the records since the last `commit` again.
 - If somebody deleted a topic and created it again, its partitions are gone too, and then they can come back. Most of the
-  time, this is `Lost`. In the new way of Kafka 4, it can also be `GivenBack`.
+  time, this is `Lost`. But it can also be `GivenBack`, if the group gives the partitions back at the same time.
 - In the old way, without `CooperativeSticky`, each change of the group gives back all partitions. The ones that come
   back are two times in the list: first `GivenBack`, then `Added`. Begin again with them, because another consumer can have
   had them in the meantime.
 
-Be careful if you save such a state outside of your program, so that the next owner of the partition can go on with it:
+Be careful if you save such a state outside of your program, for example in a database, so that the next owner of the
+partition can go on with it:
 
-- Save it before each `commit`. When you see `GivenBack` or `Lost`, it is too late, because another consumer can already
-  work with the partition.
-- After a crash or a failed `commit`, some records come again. So save the next offset together with the state, and do not
-  count records before this offset again.
-- A consumer that lost its place can be slow, and save an old state over a newer one. So replace a saved state only if its
-  offset is lower.
+- Save the state and the next offset together in one atomic write, before each `commit`. When you see `GivenBack` or
+  `Lost`, it is too late, because another consumer can already work with the partition.
+- For `Added`, load both, and do not use records before the saved offset. After a crash or a failed `commit`, they come
+  again, and would count two times.
+- A consumer that lost its place can be slow, and save an old state over a newer one. So let the database check this in
+  the same write, for example with a version that each write increases: write only if the version is still the one that
+  you loaded. If it is not, stop the work with this partition, and load the state again.
+- It is not enough to compare the offsets, because they can go back after `seek` or `LostRecords`. And if somebody deletes
+  a topic and creates it again, they start again at 0. Then delete the saved states of this topic too.
 - If the results go to Kafka, a transaction does all this for you, see "Read, process and write exactly once".
 
 ### Read on while the group changes
