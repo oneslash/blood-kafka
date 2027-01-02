@@ -450,7 +450,7 @@ fn Consumer.join(mut c: Consumer, until: u64, wait_here_until: u64 = 0) -> bool
 }
 
 /// The member has no partitions any more, and it must join again.
-priv fn Consumer.leave_generation(mut c: Consumer, why: ChangeKind) {
+priv fn Consumer.leave_generation(mut c: Consumer, why: PartitionChangeKind) {
     c.member.leave_generation()
     c.drop_positions(why)
 }
@@ -564,6 +564,7 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until:
         c.only_classic = false
         c.member.id = ""
         c.leave_generation(.Lost)
+        c.changes.lose()
     }
     c.forgive_wait(joining, joined.error_code == 0)
     if joined.error_code != 0 { fail .Broker(joined.error_code) }

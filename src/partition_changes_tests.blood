@@ -1,19 +1,19 @@
 /// What a program hears about the partitions of a `Consumer`. Topic "t", as in `sharing_tests.blood`.
 namespace kafka
 
-priv fn short_changes(all: [PartitionChange]) -> Vec<(i32, ChangeKind)> {
-    let short: Vec<(i32, ChangeKind)> = []
+priv fn short_changes(all: [PartitionChange]) -> Vec<(i32, PartitionChangeKind)> {
+    let short: Vec<(i32, PartitionChangeKind)> = []
     for c in all { short.push((c.partition, c.kind)) }
     short
 }
 
-priv fn changes_of(mut c: Consumer) -> Vec<(i32, ChangeKind)> { short_changes(c.take_changes()) }
+priv fn changes_of(mut c: Consumer) -> Vec<(i32, PartitionChangeKind)> { short_changes(c.take_changes()) }
 
 test "each partition has at most two changes" {
-    let (added, back, lost) = (ChangeKind.Added, ChangeKind.GivenBack, ChangeKind.Lost)
+    let (added, back, lost) = (PartitionChangeKind.Added, PartitionChangeKind.GivenBack, PartitionChangeKind.Lost)
     for (events, expected) in [
         ([added].to_vec(), [added].to_vec()),
-        ([added, back].to_vec(), Vec.new<ChangeKind>()),
+        ([added, back].to_vec(), Vec.new<PartitionChangeKind>()),
         ([added, lost, added].to_vec(), [added].to_vec()),
         // The program knows that the consumer has it.
         ([back].to_vec(), [back].to_vec()),
@@ -23,19 +23,31 @@ test "each partition has at most two changes" {
         ([lost, added, back].to_vec(), [lost].to_vec()),
         ([lost, added, back, added, lost, added].to_vec(), [lost, added].to_vec()),
     ] {
-        let all: Vec<PartitionChange> = []
+        let c = Changes.new()
         // Changes of other partitions do not count.
-        note_change(mut all, "t", 1, .Lost)
-        note_change(mut all, "u", 0, .Added)
-        note_change(mut all, "t", 2, .Added)
-        for e in events { note_change(mut all, "t", 0, e) }
-        let kinds: Vec<ChangeKind> = []
-        for c in all { if c.topic == "t" && c.partition == 0 { kinds.push(c.kind) } }
+        c.remove("t", 1, .GivenBack)
+        c.add("t", 2)
+        c.remove("u", 0, .GivenBack)
+        c.add("u", 0)
+        for e in events { if e == .Added { c.add("t", 0) } else { c.remove("t", 0, e) } }
+        let all = c.take()
+        assert c.take().is_empty()
+        let others = all.clone()
+        others.retain { x => x.topic != "t" || x.partition != 0 }
+        assert others.len() == 4 && short_changes(others) == [(1, .GivenBack), (0, .GivenBack), (2, .Added), (0, .Added)]
+        all.retain { x => x.topic == "t" && x.partition == 0 }
+        let kinds: Vec<PartitionChangeKind> = []
+        for x in all { kinds.push(x.kind) }
         assert kinds == expected
-        let u = PartitionChange { topic: "u", partition: 0, kind: .Added }
-        let other = PartitionChange { topic: "t", partition: 2, kind: .Added }
-        assert all.len() == expected.len() + 3 && all[0].kind == .Lost && all[1] == u && all[2] == other
     }
+}
+
+test "after a lost place, no partition was given back in time" {
+    let c = Changes.new()
+    c.remove("t", 0, .GivenBack)
+    c.add("t", 1)
+    c.lose()
+    assert short_changes(c.take()) == [(0, .Lost), (1, .Added)]
 }
 
 test "with Range, all partitions are given back, and come again" {
@@ -72,7 +84,7 @@ test "a consumer that lost its place lost its partitions" {
             // 27 in a heartbeat only says that the group changes, and Kafka still takes the offsets.
             let keeps_place = code == REBALANCE_IN_PROGRESS
             assert error == (if keeps_place { .None } else { .Some(.Broker(code)) })
-            assert changes_of(mut c) == (if keeps_place { Vec.new<(i32, ChangeKind)>() } else { [(0i32, ChangeKind.Lost)].to_vec() })
+            assert changes_of(mut c) == (if keeps_place { Vec.new<(i32, PartitionChangeKind)>() } else { [(0i32, PartitionChangeKind.Lost)].to_vec() })
             c.member.id = ""
         }
     }
@@ -130,5 +142,108 @@ test "a partition of a topic that was created again is lost" {
         assert poll_summary(mut c) == .Ok([])
         assert changes_of(mut c) == [(0, .Lost), (1, .Lost)]
         c.member.id = ""
+    }
+}
+
+test "a lost place is found after the partitions are given back" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (code, refused_at) in [(UNKNOWN_MEMBER_ID, "range"), (INCONSISTENT_GROUP_PROTOCOL, "range"), (UNKNOWN_MEMBER_ID, "new way")] {
+            let c = if refused_at == "range" { classic(2, [0, 1]) } else { sharing(.Earliest, [0, 1]) }
+            defer c.close()
+            c.limits.max_wait_ms = 0
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            if refused_at == "range" {
+                // `commit` heard that the group changes, and then nothing happened for a long time.
+                c.member.must_join = true
+                one.answer(join_refused(code))
+                one.answer(classic_code(0, LEAVE_GROUP))
+            } else {
+                // `keep_alive` heard that Kafka wants partition 1, and then it took too long.
+                c.member.assigned = [part(0)]
+                one.answer(refused(code))
+            }
+            let _ = poll_error(mut c)
+            assert positions_of(c).is_empty() && changes_of(mut c) == [(0, .Lost), (1, .Lost)]
+            c.member.id = ""
+            c.member.epoch = JOIN
+        }
+    }
+}
+
+test "poll returns the records before the change that their partition is gone" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let new: [u8; 16] = b"fedcba9876543210"
+        for shares in [true, false] {
+            let c = if shares { classic(2, [0]) } else { one_partition(.None) }
+            defer c.close()
+            c.limits.max_wait_ms = 0
+            c.positions[0].offset = 10
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            c.valid_until = 0
+            one.answer(fetched([(0, 0, records_from(10, 2)?)]))
+            one.answer(metadata_with(new, [1]))
+            assert poll_summary(mut c) == .Ok([(0, 10, 2)])
+            assert changes_of(mut c) == [] && c.positions[0].offset == 12 && c.positions[0].topic.id == TOPIC_ID
+            assert keys_of(one)? == [FETCH, METADATA]
+            // The next one hears it.
+            one.answer(fetched([(0, UNKNOWN_TOPIC_ID, [])]))
+            one.answer(metadata_with(new, [1]))
+            let _ = poll_error(mut c)
+            let changes = changes_of(mut c)
+            if shares {
+                assert changes == [(0, .Lost)] && positions_of(c).is_empty()
+            } else {
+                // It reads the new topic at once.
+                assert changes == [(0, .Lost), (0, .Added)] && c.positions[0].topic.id == new
+            }
+            c.member.id = ""
+        }
+    }
+}
+
+test "a topic gets a partition, and a consumer without a group hears it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = one_partition(.None)
+        defer c.close()
+        c.limits.max_wait_ms = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        c.valid_until = 0
+        one.answer(nothing_new())
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        let _ = poll_error(mut c)
+        // Also after an error, `take_changes` returns it.
+        assert changes_of(mut c) == [(1, .Added)] && c.partitions().len() == 2
+    }
+}
+
+test "many partitions do not need long, also if the program never asks" {
+    let c = Changes.new()
+    for _ in 0..3 {
+        for p in 0i32..20_000 { c.add("t", p) }
+        for p in 0i32..20_000 { c.remove("t", p, .GivenBack) }
+    }
+    assert c.take().is_empty()
+}
+
+test "records of one topic do not hide that another one was created again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let m = topic_with([1])?
+        for (name, id, expected) in [("t", TOPIC_ID, false), ("t", b"fedcba9876543210", true), ("u", b"fedcba9876543210", false)] {
+            assert is_replaced(Topic { name: name.clone(), id }, m) == expected
+        }
+        for name in ["t", "u"] {
+            let c = one_partition(.None)
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(fetched([(0, 0, records_from(10, 1)?)]))
+            let records = c.poll()?
+            for r in mut records { r.topic = name.clone() }
+            one.answer(metadata_with(b"fedcba9876543210", [1]))
+            assert c.refresh(deadline_after(1_000), records)? == (name == "u")
+        }
     }
 }

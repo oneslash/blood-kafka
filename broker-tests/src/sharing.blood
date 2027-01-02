@@ -171,6 +171,7 @@ priv fn one_freezes(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Ve
     let b = open_shared("shared")?
     defer b.close()
     until_both_work(mut p, mut a, mut b, mut copies)?
+    until_shared(mut a, mut b, 6)
     assert follow(mut a, mut of_a).is_empty() && follow(mut b, mut of_b).is_empty()
     assert !of_b.is_empty() && of_a.len() + of_b.len() == 6
     let first = copies.len()
@@ -191,10 +192,12 @@ priv fn one_freezes(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Ve
         assert refused == .Some(.Broker(UNKNOWN_MEMBER_ID))
     }
     let before = of_b.clone()
+    before.sort()
     assert follow(mut b, mut of_b) == before && of_b.is_empty()
     // The next `poll` joins again.
     until_both_work(mut p, mut a, mut b, mut copies)?
     for n in copies { assert n == 1 }
+    until_shared(mut a, mut b, 6)
     assert follow(mut a, mut of_a).is_empty() && follow(mut b, mut of_b).is_empty()
     assert !of_b.is_empty() && of_a.len() + of_b.len() == 6
 }

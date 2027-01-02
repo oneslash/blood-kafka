@@ -317,14 +317,14 @@ If your program keeps something for each partition, for example a count or a cac
 change. `take_changes` returns what changed since the last call:
 
 ```blood
-// How many records this program got from each partition.
+// How many records came from each partition since this consumer has it.
 let counts = Map.new<(str, i32), u64>()
 while true {
     let records = consumer.poll()?
     for change in consumer.take_changes() {
         let key = (change.topic.clone(), change.partition)
         match change.kind {
-            .Added => { let _ = counts.insert(key.clone(), load_count(key)) }
+            .Added => { let _ = counts.insert(key, 0) }
             // Another consumer can have it now.
             .GivenBack | .Lost => { let _ = counts.remove(key) }
         }
@@ -332,7 +332,6 @@ while true {
     for p in records {
         let key = (p.topic.clone(), p.partition)
         let count = (counts.lookup(key) ?? 0) + p.records.len()
-        save_count(key, count)
         let _ = counts.insert(key, count)
     }
     consumer.commit()?
@@ -340,15 +339,25 @@ while true {
 ```
 
 - Call it after each `poll`, and before you use the records. The first call returns the partitions from `open`.
-- Save your results before each `commit`, as in the example. When you see `GivenBack` or `Lost`, it is too late: another
-  consumer can already work with the partition.
-- `GivenBack` means that nobody else read the partition before this consumer gave it back. `Lost` means that this is
-  possible, for example after a long time without `poll`. Then other consumers usually get the records since the last
-  `commit` again. You also get `Lost` if somebody deleted the topic and created it again.
-- In the old way, without `CooperativeSticky`, each change of the group gives back all partitions. The ones that come back
-  are two times in the list: first `GivenBack`, then `Added`. Load them again, because another consumer can have had them
-  in the meantime.
-- If `poll` fails, the next call returns these changes too.
+- If `poll`, `commit` or `keep_alive` fails, the changes are not lost: the next `take_changes` returns them.
+- `GivenBack` means that the consumer gave the partition back in time, as far as it knows. `Lost` means that another
+  consumer can already have read it before, for example after a long time without `poll`. Then other consumers usually get
+  the records since the last `commit` again.
+- If somebody deleted a topic and created it again, its partitions are gone too, and then they can come back. Most of the
+  time, this is `Lost`. In the new way of Kafka 4, it can also be `GivenBack`.
+- In the old way, without `CooperativeSticky`, each change of the group gives back all partitions. The ones that come
+  back are two times in the list: first `GivenBack`, then `Added`. Begin again with them, because another consumer can have
+  had them in the meantime.
+
+Be careful if you save such a state outside of your program, so that the next owner of the partition can go on with it:
+
+- Save it before each `commit`. When you see `GivenBack` or `Lost`, it is too late, because another consumer can already
+  work with the partition.
+- After a crash or a failed `commit`, some records come again. So save the next offset together with the state, and do not
+  count records before this offset again.
+- A consumer that lost its place can be slow, and save an old state over a newer one. So replace a saved state only if its
+  offset is lower.
+- If the results go to Kafka, a transaction does all this for you, see "Read, process and write exactly once".
 
 ### Read on while the group changes
 
