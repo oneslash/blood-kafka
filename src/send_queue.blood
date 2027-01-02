@@ -378,7 +378,7 @@ priv fn Sending.take(mut s: Sending, q: SendQueue, timeout_ms: u64) -> bool need
     true
 }
 
-priv fn Sending.add(mut s: Sending, move item: QueueItem, deadline: u64) {
+fn Sending.add(mut s: Sending, move item: QueueItem, deadline: u64) {
     let QueueItem { record, bytes, reply } = move item
     let number = s.next
     s.next += 1
@@ -406,6 +406,12 @@ priv fn Sending.add(mut s: Sending, move item: QueueItem, deadline: u64) {
             s.topics.push(TopicLanes { name: record.topic.clone(), new: std.VecDeque.new(), lanes: [], problem: .None })
             s.topics.len() - 1
         }
+    }
+    if !s.topics[t].has_waiting() {
+        // A problem of earlier records is not a problem of this one.
+        s.topics[t].problem = .None
+        s.topics[t].missing_until = 0
+        s.topics[t].try_at = 0
     }
     s.topics[t].new.push_back(Waiting { number, record: move record, bytes, reply: place, deadline })
 }
@@ -557,7 +563,7 @@ fn Sending.load(
     // And if Kafka said that the topic does not exist.
     let missing: Vec<(u64, bool)> = []
     let names: Vec<str> = []
-    let limit = until
+    let all_did_not_exist = true
     for t in 0..s.topics.len() {
         if now < s.topics[t].try_at { continue }
         let did_not_exist = s.topics[t].problem == .Some(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
@@ -568,10 +574,12 @@ fn Sending.load(
         if p.topic_index(s.topics[t].name) is .Some(i) && now < p.topics[i].valid_until
             && s.topics[t].partitions_exist(p.topics[i].metadata) { continue }
         missing.push((t, did_not_exist))
-        if did_not_exist { limit = std.num.min(until, deadline_after(NEW_TOPIC_MS)) }
+        all_did_not_exist = all_did_not_exist && did_not_exist
         names.push(s.topics[t].name.clone())
     }
     if !names.is_empty() {
+        // The other topics get the normal time.
+        let limit = if all_did_not_exist { std.num.min(until, deadline_after(NEW_TOPIC_MS)) } else { until }
         try {
             let m = p.cluster.metadata(names, end_of_try(limit))?
             for (t, _) in missing {
@@ -582,9 +590,11 @@ fn Sending.load(
             s.topics[t].problem = .Some(if keep { .Broker(UNKNOWN_TOPIC_OR_PARTITION) } else { e })
         } }
     }
-    p.load_producer_id(end_of_try(until)) catch { e => {
-        for t in 0..s.topics.len() { if s.topics[t].problem is .None { s.topics[t].problem = .Some(e) } }
-    } }
+    if s.topics.find_index({ t => t.has_waiting() && t.problem is .None }) is .Some(_) {
+        p.load_producer_id(end_of_try(until)) catch { e => {
+            for t in 0..s.topics.len() { if s.topics[t].problem is .None { s.topics[t].problem = .Some(e) } }
+        } }
+    }
     for t in 0..s.topics.len() {
         if now < s.topics[t].try_at { continue }
         let .Some(e) = s.topics[t].problem else {
@@ -596,7 +606,6 @@ fn Sending.load(
         if can_prepare_later(e) || (is_missing && can_be_new(mut s.topics[t].missing_until)) {
             s.topics[t].try_at = deadline_after(TRY_AGAIN_MS)
         } else {
-            s.topics[t].missing_until = 0
             s.end_topic(q, t, e, failed)
         }
     }
@@ -617,8 +626,6 @@ fn Sending.end_old(
             while pop_old(mut s.topics[t].lanes[l].waiting, now) is .Some(w) { s.drop(q, move w, e, failed) }
         }
         while pop_old(mut s.topics[t].new, now) is .Some(w) { s.drop(q, move w, e, failed) }
-        // The next record gets the full time again.
-        if !s.topics[t].has_waiting() { s.topics[t].missing_until = 0 }
     }
 }
 
