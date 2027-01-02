@@ -144,8 +144,8 @@ pub fn main()
   restart. A new producer aborts the open transaction of the old one. The old one then fails with
   `Broker(47)`, `Broker(49)` or `Broker(90)`, also in `abort`, and you can only close it.
 - Kafka aborts a transaction that is open for longer than `transaction_timeout_ms`, by default 1 minute.
-  Then the producer gets the same errors or `Broker(48)`, and usually you need a new one. With newer versions of
-  Kafka 4, `abort` can work, and then you can go on with the same producer.
+  Then the producer gets the same errors, and you need a new one. Since Kafka 4.0.1, `commit` can fail with `Broker(48)`
+  then, `abort` works, and you can go on with the same producer.
 - While a transaction is open, consumers wait with all later records of its partitions. So keep it short.
   `close` aborts an open transaction.
 - Each `commit` needs some requests and writes to all partitions of the transaction. For many records, use
@@ -153,7 +153,8 @@ pub fn main()
 - **Kafka 4 has a newer way for transactions** (KIP-890), and the producer uses it if the brokers have it. Each
   transaction gets its own number, so a late request can never come into the next one, and there are fewer requests.
   Your code is the same. New clusters have it. After an update from Kafka 3, turn it on:
-  `admin.upgrade_feature("transaction.version", 2)`. Open producers use it after they connect again and call `abort`.
+  `admin.upgrade_feature("transaction.version", 2)`. A producer that is already open uses it only after it connects again
+  and aborts a transaction, so it is easier to open a new one.
 - In the old way, `abort` fails in rare cases with `Broker(47)` or `Broker(90)` because a broker stops at the same time.
   Then close the producer, and open a new one if no other program uses the ID.
 

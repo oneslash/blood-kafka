@@ -73,8 +73,11 @@ fn Transaction.is_used(t: Transaction) -> bool { !t.id.is_empty() }
 /// Fails with the error that ended the transaction.
 fn Transaction.check(t: Transaction) fails { Error } { if t.problem is .Some(e) { fail e } }
 
-/// After this, only `abort` works. The first error is the cause.
-fn Transaction.failed(mut t: Transaction, e: Error) { if t.is_used() && t.problem is .None { t.problem = .Some(e) } }
+/// After this, only `abort` works. The first error is the cause, but one code only says that there is another error.
+fn Transaction.failed(mut t: Transaction, e: Error) {
+    let is_open = t.problem is .None || t.problem == .Some(.Broker(OPERATION_NOT_ATTEMPTED))
+    if t.is_used() && is_open { t.problem = .Some(e) }
+}
 
 /// Ends the transaction: consumers with `ReadCommitted` get all records since the last `commit` or `abort`.
 /// If there are none, it does nothing.
@@ -86,14 +89,14 @@ fn Transaction.failed(mut t: Transaction, e: Error) { if t.is_used() && t.proble
 ///
 /// After an error that is not `Broker`, for example `Closed` or `TimedOut`, Kafka can have done the commit. In rare
 /// cases, this is also true for the codes -1, 14, 15, 16, 48, 49, 51 and 90. Call `commit` again, or `abort`: if it
-/// works, Kafka did not do the commit, and never will. But `abort` can fail too, and before Kafka 4 it always does
-/// then. If nothing works, close the producer.
+/// works, Kafka did not do the commit, and never will. But `abort` can fail too, and in the old way of transactions
+/// (Kafka 3, or `transaction.version` below 2) it always does then. If nothing works, close the producer.
 ///
 /// `Broker(47)`, `Broker(49)` and `Broker(90)` mean that a newer producer has the same `transactional_id`,
 /// that the transaction was open for longer than `transaction_timeout_ms`, or that Kafka forgot the ID because
 /// nobody used it for some days. Then this producer cannot work any more. Close it, and open a new one if no other
-/// program uses the ID. With Kafka 4, `Broker(48)` can also mean that the transaction was open for too long, and with
-/// newer versions, `abort` helps then.
+/// program uses the ID. Since Kafka 4.0.1, `Broker(48)` can also mean that the transaction was open for too long. Then
+/// `abort` works, and this producer can go on.
 ///
 /// Fails with `InvalidInput` if the producer has no `transactional_id`, or after an unknown result of
 /// `commit_with_offsets`. Then call `commit_with_offsets` again.
@@ -114,7 +117,8 @@ pub fn Producer.commit(mut p: Producer)
 ///
 /// Call it after you used all records from `poll`. After an error, call `abort` and then
 /// `Consumer.seek_to_last_commit`, so that `poll` returns the same records again. If you cannot know if Kafka
-/// did the commit, see `commit`: call `commit_with_offsets` again, or close both.
+/// did the commit, see `commit`: call `commit_with_offsets` again, or `abort`. Only if `abort` works, call
+/// `seek_to_last_commit`. If nothing works, close both.
 ///
 /// The consumer needs a `group` and `ReadCommitted`, or it fails with `InvalidInput`. With
 /// `share_partitions`, the errors `Broker(22)`, `Broker(25)`, `Broker(27)`, `Broker(69)` and `Broker(110)` mean that
@@ -175,9 +179,9 @@ priv fn Producer.end_with_commit(mut p: Producer, until: u64)
 ///
 /// It has the same time limit as `commit`. After an error, you can call it again. But after `Broker(47)`,
 /// `Broker(49)` or `Broker(90)`, this producer cannot work any more, see `commit`. If you cannot know if Kafka
-/// did the last `commit`, `abort` can fail with the error of this `commit`, and before Kafka 4 it always does.
+/// did the last `commit`, `abort` can fail with the error of this `commit`, and in the old way it always does.
 ///
-/// Before Kafka 4, in rare cases, `abort` also fails with `Broker(47)` or `Broker(90)` if a broker stops at the same
+/// In the old way, in rare cases, `abort` also fails with `Broker(47)` or `Broker(90)` if a broker stops at the same
 /// time, and there is no newer producer. Kafka did the abort then.
 pub fn Producer.abort(mut p: Producer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }

@@ -648,12 +648,15 @@ priv fn Batch.failed(mut b: Batch, e: Error, unknown: bool) {
         .Broker(NOT_ENOUGH_REPLICAS | NOT_ENOUGH_REPLICAS_AFTER_APPEND | REQUEST_TIMED_OUT | KAFKA_STORAGE_ERROR) => true,
         // Kafka still ends the last transaction. The leader already waited some time for it.
         .Broker(CONCURRENT_TRANSACTIONS) => true,
+        // Kafka could not add another partition of the request to the transaction, for example of a new topic. So it
+        // added none of them.
+        .Broker(OPERATION_NOT_ATTEMPTED) => true,
         .Broker(_) => false,
         _ => can_retry(e),
     }
     b.done = !temporary || (b.unknown && b.sequence == NO_SEQUENCE)
     // The leader is right, so there is no need for new metadata.
-    if e == .Broker(CONCURRENT_TRANSACTIONS) { b.ask_at = NO_LIMIT }
+    if e is .Broker(CONCURRENT_TRANSACTIONS | OPERATION_NOT_ATTEMPTED) { b.ask_at = NO_LIMIT }
 }
 
 /// Sends the batches that are not done, with one request to each leader.

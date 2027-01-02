@@ -165,6 +165,39 @@ test "in the new way, send waits for the end of the last transaction" {
     }
 }
 
+test "in the new way, the coordinator does not know a new topic yet" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = modern()
+        defer p.close()
+        let one = with_level(mut p.cluster, 2)?
+        defer one.close()
+        // Partition 1 has the reason, and partition 0 is only in the same request.
+        one.answer(produced(TOPIC_ID, [(0, OPERATION_NOT_ATTEMPTED, -1), (1, UNKNOWN_TOPIC_OR_PARTITION, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(0, 0, 100), (1, 0, 200)]))
+        assert send(mut p, values(["a", "b"])) == .Ok([(0, [0], .Ok(100)), (1, [1], .Ok(200))])
+        let asked = one.requests()?
+        assert asked.len() == 3 && asked[1] == metadata_request()
+        for n in [0u64, 2] { assert transactional_sets(asked[n], true)? == [(0, 0, 0), (1, 0, 0)] }
+        // Alone, this code is no reason for new metadata.
+        one.answer(produced(TOPIC_ID, [(0, OPERATION_NOT_ATTEMPTED, -1)]))
+        one.answer(produced(TOPIC_ID, [(0, 0, 101)]))
+        assert send(mut p, values(["c"])) is .Ok(_) && one.requests()?.len() == 2
+
+        // No time for a new try. The transaction has the real error.
+        p.cluster.config.timeout_ms = 50
+        one.answer(produced(TOPIC_ID, [(0, OPERATION_NOT_ATTEMPTED, -1), (1, UNKNOWN_TOPIC_OR_PARTITION, -1)]))
+        assert send(mut p, values(["d", "e"])) == .Ok([
+            (1, [0], .Err(.Broker(UNKNOWN_TOPIC_OR_PARTITION))), (0, [1], .Err(.Broker(OPERATION_NOT_ATTEMPTED))),
+        ])
+        assert commit_of_producer(mut p) == .Some(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
+        // The same if the other code comes first.
+        let t = Transaction { id: "tx" }
+        for code in [OPERATION_NOT_ATTEMPTED, 29i16, 53] { t.failed(.Broker(code)) }
+        assert t.problem == .Some(.Broker(29))
+    }
+}
+
 test "in the new way, abort needs one request" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = modern()
@@ -266,6 +299,89 @@ test "in the new way, abort solves a commit with an unknown result" {
                 assert one.requests()? == [ends(0, true)]
             }
         }
+    }
+}
+
+test "in the new way, a commit without a good answer is unknown" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // No producer ID, or no epoch.
+        for (id, epoch) in [(-1i64, 1i16), (7000, -1)] {
+            let p = modern()
+            let one = with_level(mut p.cluster, 2) catch { e => { p.close(); fail e } }
+            defer one.close()
+            p.transaction.open = true
+            let w = std.bytes.Bytes.new()
+            w.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00")
+            write_i64(mut w, id)
+            write_i16(mut w, epoch)
+            write_no_tags(mut w)
+            one.answer(w.into_vec())
+            let e = commit_of_producer(mut p)
+            let is_unknown = p.transaction.unknown && p.first_sequence == .Some(FIRST)
+            // `close` must not abort a commit that Kafka can have.
+            p.close()
+            assert e == .Some(.Malformed) && is_unknown
+            assert one.requests()? == [ends(0, true)]
+        }
+    }
+}
+
+test "after an unknown commit with offsets, abort goes back to the same records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for works in [true, false] {
+            let p = modern()
+            defer p.close()
+            let to = with_level(mut p.cluster, 2)?
+            defer to.close()
+            let c = source()
+            defer c.close()
+            let from = fake_broker(mut c.cluster, 1)?
+            defer from.close()
+            c.positions[0].offset = 15
+            from.answer(metadata_with(TOPIC_ID, [1, 1]))
+            from.answer(added([(0, 0)]))
+            // On a newer Kafka 4, this is also the code of a transaction that was open for too long.
+            to.answer(new_producer_id(INVALID_TXN_STATE, -1))
+            assert commit_both(mut p, mut c) == .Some(.Broker(INVALID_TXN_STATE)) && p.transaction.unknown
+            to.answer(if works { epoch_is(1) } else { new_producer_id(INVALID_TXN_STATE, -1) })
+            assert abort_of_producer(mut p) == (if works { .None } else { .Some(.Broker(INVALID_TXN_STATE)) })
+            assert saved_offsets(c) == [(10, 10), (20, 20)]
+            let _ = from.requests()?
+            if works {
+                assert !p.transaction.unknown && p.transaction.offsets.is_empty()
+                c.seek_to_last_commit()
+                assert next_offsets(c) == (10, 20)
+            } else {
+                // Kafka did the commit, and the next call says it.
+                to.answer(epoch_is(1))
+                assert commit_both(mut p, mut c) is .None && from.requests()?.is_empty()
+                assert saved_offsets(c) == [(15, 15), (20, 20)]
+            }
+        }
+    }
+}
+
+test "after an update of the cluster, a producer goes to the new way" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = sink()
+        defer p.close()
+        let one = with_level(mut p.cluster, 2)?
+        defer one.close()
+        // Kafka 4.0 has Produce v12, with the names of the topics.
+        for api in mut p.cluster.peers[0].conn.apis { if api.api_key == PRODUCE { api.max_version = 12 } }
+        one.answer(added([(0, 0)]))
+        one.answer(stored([(0, 0, 100)]))
+        one.answer(ended_with(0))
+        one.answer(epoch_is(1))
+        assert send(mut p, values(["a"])) is .Ok(_)
+        assert abort_of_producer(mut p) is .None
+        one.answer(stored([(1, 0, 200)]))
+        one.answer(epoch_is(2))
+        assert send(mut p, values(["b"])) is .Ok(_)
+        assert commit_of_producer(mut p) is .None
+        assert versions_of(one)? == [
+            (ADD_PARTITIONS_TO_TXN, 3), (PRODUCE, 11), (END_TXN, 3), (INIT_PRODUCER_ID, 4), (PRODUCE, 12), (END_TXN, 5),
+        ]
     }
 }
 
