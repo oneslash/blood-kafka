@@ -285,13 +285,14 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
   partitions, it waits only 5 minutes for the next `poll`, and then it removes the consumer.
 - If `commit` or `keep_alive` fails with `Broker(22)`, `Broker(25)`, `Broker(27)`, `Broker(69)` or `Broker(110)`, the
   consumer lost its place in the group. Other consumers usually get the records since the last `commit` again. Both
-  functions fail until you call `poll`, which joins the group again.
+  functions fail until you call `poll`, which joins the group again. Only with `CooperativeSticky`, `Broker(27)` means
+  something else, see below.
 - `close` leaves the group, and the other consumers get the partitions soon. After a crash, this takes
   as long as Kafka waits for a silent consumer.
 - With `instance_id`, a consumer keeps its partitions during a restart, see below.
 - Consumers with and without `share_partitions` cannot use the same group at the same time. Java consumers can be in
-  the group, also with their default settings. But if somebody changed their `partition.assignment.strategy` and it does
-  not have the `RangeAssignor`, `open` or `poll` can fail with `Broker(23)`.
+  the group, also with their default settings. But if somebody changed their `partition.assignment.strategy`, it must
+  have one of the `assignors` of our consumer, see below. If not, `open` or `poll` can fail with `Broker(23)`.
 
 Kafka 4.0 has a new way to share partitions (KIP-848), and the consumer uses it if the cluster has it. With older
 versions, and if the feature `group.version` is 0, it uses the old way, which Java calls `classic`. Your code is the same,
@@ -299,7 +300,7 @@ but the old way has some differences:
 
 - If a consumer comes or goes, all consumers of the group give back all partitions, and get new ones after all of them
   called `poll`. So one slow consumer stops the others, for at most 5 minutes. In the new way, only the partitions that
-  move stop.
+  move stop. The old way can do this too, see the next section.
 - `open` returns before the consumer has partitions. Then `poll` returns nothing until they come. For the first consumer
   of a group, this takes 3 seconds by default.
 - If a topic gets more partitions, the group finds them after at most 5 minutes.
@@ -309,6 +310,32 @@ but the old way has some differences:
 - On Kafka 4, somebody can forbid groups with both ways (`group.consumer.migration.policy` of the brokers). Then a
   consumer also uses the old way while the group has consumers in the old way. If the group already has the new way, a
   consumer that is still in the old way gets `Broker(23)` one time, and then `poll` joins in the new way.
+
+### Read on while the group changes
+
+In the old way, the consumers can keep their partitions while the group changes (`CooperativeStickyAssignor` in Java,
+KIP-429). Then only the partitions that move stop for a moment:
+
+```blood
+let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
+    hosts: ["localhost:9092"],
+    topics: [kafka.ConsumerTopic { name: "events" }],
+    start: .Earliest,
+    group: .Some("my-group"),
+    share_partitions: true,
+    assignors: [.CooperativeSticky],
+})?
+```
+
+- All consumers of a group need the same setting. To change a group that runs with the default `[.Range]`, restart all
+  consumers two times, one after the other: first with `[.CooperativeSticky, .Range]`, and then with
+  `[.CooperativeSticky]`. Java consumers can be in the group, and need the same two restarts.
+- Until all consumers have only `CooperativeSticky`, the ones that also have `Range` still give back all partitions.
+- A partition that moves has no consumer until the old one called `poll`.
+- `commit` works during the change. But it can wait for the consumer that shares the partitions, until this one calls
+  `poll`, `commit` or `keep_alive`. If this takes too long, or if the connection broke, it fails, for example with
+  `Broker(27)` or `TimedOut`. Then the consumer can still have its partitions: call `poll`, and then `commit` again.
+- The new way of Kafka 4 does not use this setting, because there, consumers always read on.
 
 ### Restart a consumer without a change of the group
 

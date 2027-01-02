@@ -1,0 +1,139 @@
+/// Shares partitions so that the members keep what they have, like the `CooperativeStickyAssignor` of Java. Only the
+/// leader of the group decides, so the result does not have to be the same as in Java.
+namespace kafka
+
+/// No member has the partition.
+priv const NOBODY: u64 = std.u64.MAX
+
+/// A partition: the indexes of its topic and its own number.
+@derive(Copy, Eq)
+struct Slot {
+    topic: u64,
+    partition: u64,
+}
+
+/// The work of the leader. Members and topics are indexes.
+struct Sharing {
+    /// Which topics each member reads.
+    reads: Vec<Vec<bool>>,
+    /// For each topic and partition: the members that say that they read it now. It can be more than one, if a member
+    /// did not hear of a change.
+    claims: Vec<Vec<Vec<u64>>>,
+    /// The new partitions of each member.
+    all: Vec<Vec<Slot>>,
+}
+
+/// For each topic, the members that read it get all its partitions. First, each partition stays at its member. Then
+/// partitions move only from a member that has at least two more than another one.
+///
+/// A partition that must move is in no list, because its member still reads it. The member sees this, gives it back,
+/// and joins again. Then it is free.
+priv fn assign_sticky(members: [Subscription], topics: [TopicSize]) -> Vec<(str, Vec<MemberTopic>)> {
+    let sorted = members.to_vec()
+    sorted.sort_by { a, b => compare_members(a, b) }
+    let s = Sharing.new(sorted, topics)
+    let free = s.keep(sorted)
+    s.fill(free)
+    while s.next_move() is .Some((from, to, i)) {
+        let slot = s.all[from][i]
+        let _ = s.all[from].remove(i) ?? slot
+        s.all[to].push(slot)
+    }
+    let result: Vec<(str, Vec<MemberTopic>)> = []
+    for m in 0..sorted.len() { result.push((sorted[m].id.clone(), s.ready(m, topics))) }
+    result
+}
+
+priv fn Sharing.new(members: [Subscription], topics: [TopicSize]) -> Sharing {
+    let s = Sharing { reads: [], claims: [], all: [] }
+    for t in topics {
+        let claims: Vec<Vec<u64>> = []
+        for _ in 0..t.size { claims.push([]) }
+        s.claims.push(move claims)
+    }
+    for m in 0..members.len() {
+        let reads: Vec<bool> = []
+        for t in topics { reads.push(members[m].topics.contains(t.topic)) }
+        s.reads.push(move reads)
+        s.all.push([])
+        for o in members[m].owned {
+            let .Some(t) = topics.find_index({ t => t.topic == o.topic }) else { continue }
+            for p in o.partitions {
+                if p < 0 || p.to_u64() >= topics[t].size { continue }
+                if !s.claims[t][p.to_u64()].contains(m) { s.claims[t][p.to_u64()].push(m) }
+            }
+        }
+    }
+    s
+}
+
+/// Each partition stays at the member that says so with the newest generation. If two members say it with the same one,
+/// we cannot know who is right. Returns the partitions without a member.
+priv fn Sharing.keep(mut s: Sharing, members: [Subscription]) -> Vec<Slot> {
+    let free: Vec<Slot> = []
+    for t in 0..s.claims.len() {
+        for p in 0..s.claims[t].len() {
+            let (owner, newest) = (NOBODY, std.i32.MIN)
+            for m in s.claims[t][p] {
+                if !s.reads[m][t] || members[m].generation < newest { continue }
+                owner = if members[m].generation == newest { NOBODY } else { m }
+                newest = members[m].generation
+            }
+            let slot = Slot { topic: t, partition: p }
+            if owner == NOBODY { free.push(slot) } else { s.all[owner].push(slot) }
+        }
+    }
+    free
+}
+
+/// Each free partition goes to the member with the fewest ones.
+priv fn Sharing.fill(mut s: Sharing, free: [Slot]) {
+    for slot in free {
+        let best = NOBODY
+        for m in 0..s.all.len() {
+            if s.reads[m][slot.topic] && (best == NOBODY || s.all[m].len() < s.all[best].len()) { best = m }
+        }
+        // All topics have a reader, or the leader would not know them.
+        if best != NOBODY { s.all[best].push(slot) }
+    }
+}
+
+/// The next partition that must move: from a member, to another one, and the index in the list of the first one.
+priv fn Sharing.next_move(s: Sharing) -> Option<(u64, u64, u64)> {
+    let order: Vec<u64> = []
+    for m in 0..s.all.len() { order.push(m) }
+    order.sort_by { a, b => s.all[a].len().cmp(s.all[b].len()) }
+    for n in 0..order.len() {
+        let from = order[order.len() - 1 - n]
+        for to in order {
+            if s.all[from].len() < s.all[to].len() + 2 { break }
+            if s.movable(from, to) is .Some(i) { return .Some((from, to, i)) }
+        }
+    }
+    .None
+}
+
+/// The index of the last partition of `from` that `to` can read. The ones that `from` already reads are first in its
+/// list, so they move only if there is no other one.
+priv fn Sharing.movable(s: Sharing, from: u64, to: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.all[from].len() { if s.reads[to][s.all[from][i].topic] { found = .Some(i) } }
+    found
+}
+
+/// The partitions that member `m` can read now, in order.
+priv fn Sharing.ready(s: Sharing, m: u64, topics: [TopicSize]) -> Vec<MemberTopic> {
+    let ready: Vec<MemberTopic> = []
+    for t in 0..topics.len() {
+        let partitions: Vec<i32> = []
+        for slot in s.all[m] {
+            if slot.topic != t { continue }
+            let claims = s.claims[t][slot.partition].clone()
+            if claims.is_empty() || claims.contains(m) { partitions.push(slot.partition.to_i32()) }
+        }
+        partitions.sort()
+        if partitions.is_empty() { continue }
+        ready.push(MemberTopic { topic: topics[t].topic.clone(), partitions: move partitions })
+    }
+    ready
+}

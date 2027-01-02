@@ -1,0 +1,160 @@
+/// The checks for `CooperativeSticky`, in the old way. They use topic "shared", like the checks in `sharing.blood`.
+namespace broker_tests
+
+/// The setting of Java consumers.
+priv const JAVA_COOPERATIVE: str = " --consumer-property partition.assignment.strategy=org.apache.kafka.clients.consumer.CooperativeStickyAssignor"
+
+priv fn test_cooperative(mut p: kafka.Producer, mut admin: kafka.Admin)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    two_restarts()?
+    let copies: Vec<u64> = []
+    {
+        let a = open_at_end("cooperative", [.CooperativeSticky])?
+        defer a.close()
+        reads_on(mut p, mut a, mut copies)?
+        start_java("cooperative", "classic", SERVER, .CooperativeSticky)?
+        together_with_java(mut p, mut a, mut copies)?
+    }
+    // Now the Java consumer is the leader.
+    open_at_end("java-cooperative", [.CooperativeSticky])?.close()
+    start_java("java-cooperative", "classic", SERVER, .CooperativeSticky)?
+    wait_for_java(mut admin, "java-cooperative")?
+    let a = open_shared("java-cooperative", [.CooperativeSticky])?
+    defer a.close()
+    together_with_java(mut p, mut a, mut copies)?
+}
+
+/// Opens the first consumer of a group. It has all partitions, and only new records count.
+priv fn open_at_end(group: str, assignors: [kafka.Assignor]) -> kafka.Consumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let c = open_shared(group, assignors)?
+    let end = std.sys.Clock.now() + 30 * SECOND
+    while c.partitions().is_empty() { assert std.sys.Clock.now() < end && poll_error(mut c) is .None }
+    let done: Result<(), kafka.Error> = try {
+        c.seek_all(.Latest)?
+        .Ok(c.commit()?)
+    } catch { e => .Err(e) }
+    if done is .Err(e) {
+        c.close()
+        fail e
+    }
+    c
+}
+
+/// Same as `open_shared`, without errors.
+priv fn open_surely(group: str, assignors: [kafka.Assignor]) -> kafka.Consumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let end = std.sys.Clock.now() + 30 * SECOND
+    loop {
+        try { return open_shared(group, assignors)? } catch { e => assert std.sys.Clock.now() < end && e != .InvalidInput }
+    }
+}
+
+/// A group changes from `Range` to `CooperativeSticky`, and always has a consumer.
+priv fn two_restarts()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let a = open_at_end("two-restarts", [.Range])?
+    let count = a.partitions().len()
+    let b = open_surely("two-restarts", [.Range])
+    until_shared(mut a, mut b, count)
+    for assignors in [[kafka.Assignor.CooperativeSticky, .Range].to_vec(), [kafka.Assignor.CooperativeSticky].to_vec()] {
+        a.close()
+        a = open_surely("two-restarts", assignors)
+        until_shared(mut b, mut a, count)
+        b.close()
+        b = open_surely("two-restarts", assignors)
+        until_shared(mut a, mut b, count)
+    }
+    a.close()
+    b.close()
+}
+
+/// Two consumers work, and a third one comes. One of the two is silent for some seconds, so the change of the group
+/// takes this long. The other one reads on.
+priv fn reads_on(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let count = a.partitions().len()
+    let b = open_shared("cooperative", [.CooperativeSticky])?
+    defer b.close()
+    let end = std.sys.Clock.now() + 60 * SECOND
+    while b.partitions().len() < count / 2 || a.partitions().len() + b.partitions().len() != count || copies.contains(0) {
+        assert std.sys.Clock.now() < end
+        send_next(mut p, mut copies, 20)?
+        // It never stops.
+        assert a.partitions().len() >= count / 2
+        let _ = take(mut a, mut copies)?
+        a.commit()?
+        let _ = take(mut b, mut copies)?
+        commit_after(mut a, mut b)?
+        if b.partitions().len() >= count / 2 { take_rest(mut a, mut b, mut copies)? }
+    }
+
+    let c = open_shared("cooperative", [.CooperativeSticky])?
+    defer c.close()
+    let half = a.partitions().len()
+    // `a` hears of the change after at most 3 seconds.
+    let silent_until = std.sys.Clock.now() + 5 * SECOND
+    while std.sys.Clock.now() < silent_until {
+        assert take(mut a, mut copies)? == 0
+        let _ = take(mut c, mut copies)?
+    }
+    send_next(mut p, mut copies, 60)?
+    let from_a: u64 = 0
+    silent_until = std.sys.Clock.now() + 2 * SECOND
+    while std.sys.Clock.now() < silent_until {
+        from_a += take(mut a, mut copies)?
+        a.commit()?
+        let _ = take(mut c, mut copies)?
+    }
+    assert from_a > 0 && a.partitions().len() == half && c.partitions().is_empty()
+
+    end = std.sys.Clock.now() + 60 * SECOND
+    while c.partitions().len() < count / 3 || copies.contains(0) {
+        assert std.sys.Clock.now() < end && !a.partitions().is_empty()
+        let _ = take(mut a, mut copies)?
+        a.commit()?
+        let _ = take(mut b, mut copies)?
+        commit_after(mut a, mut b)?
+        let _ = take(mut c, mut copies)?
+        commit_after(mut a, mut c)?
+    }
+    // Nobody got a record two times.
+    for n in copies { assert n == 1 }
+}
+
+/// The first consumer of the group shares the partitions. Both are in one thread, so the `commit` of the other one
+/// cannot wait for it.
+priv fn commit_after(mut first: kafka.Consumer, mut c: kafka.Consumer)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    first.keep_alive()?
+    c.commit() catch { _ => {
+        first.keep_alive()?
+        c.commit()?
+    } }
+}
+
+/// Until the two consumers have all numbers.
+priv fn take_rest(mut a: kafka.Consumer, mut b: kafka.Consumer, mut copies: Vec<u64>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let end = std.sys.Clock.now() + 30 * SECOND
+    while copies.contains(0) {
+        assert std.sys.Clock.now() < end
+        let _ = take(mut a, mut copies)?
+        a.commit()?
+        let _ = take(mut b, mut copies)?
+        commit_after(mut a, mut b)?
+    }
+}
