@@ -60,14 +60,47 @@ priv fn test_features(mut a: kafka.Admin)
         assert a.downgrade_feature("transaction.version", now - 1, .OnlyCheck)? is .None
         assert a.upgrade_feature("transaction.version", now - 1)? is .Some(e) && e.code == WRONG_LEVEL
         assert a.features()? == before
+        let new = open_transactional("ways-new", 60_000)?
+        defer new.close()
+        small_transactions(mut new, .Some(true))?
         assert a.downgrade_feature("transaction.version", now - 1)? is .None
         feature_after("transaction.version", now - 1)?
         assert a.downgrade_feature("transaction.version", now)? is .Some(e) && e.code == WRONG_LEVEL
+        let old = open_transactional("ways-old", 60_000)?
+        defer old.close()
+        small_transactions(mut old, .Some(false))?
+        // A producer learns the level when it connects, so these can use both ways.
+        small_transactions(mut new, .None)?
         assert a.upgrade_feature("transaction.version", now)? is .None
         feature_after("transaction.version", now)?
+        small_transactions(mut old, .None)?
+        small_transactions(mut new, .None)?
+        let r = open_reader("transaction-ways")?
+        defer r.close()
+        assert read(mut r, 75)?.find_index({ v => v != "yes" }) is .None
+        passed("transactions in the new way and in the old way, also while the level of the feature changes")
         without_new_groups(mut a)?
     }
     assert a.features()? == before
+}
+
+/// 20 transactions with one record. The new way has no request before the record, and none after an abort.
+priv fn small_transactions(mut p: kafka.Producer, is_new: Option<bool>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    // Now it has the metadata and both connections.
+    write(mut p, "transaction-ways", ["no", "no"])?
+    p.abort()?
+    let before = p.stats().network.requests
+    for n in 0..20u64 {
+        write(mut p, "transaction-ways", [if n % 4 == 0 { "no" } else { "yes" }])?
+        if n % 4 == 0 { p.abort()? } else { p.commit()? }
+    }
+    // A record can need a second request, if Kafka needs long for the end of the last transaction.
+    let count = p.stats().network.requests - before
+    assert count >= 40
+    if is_new is .Some(new) { assert (count < 55) == new && (new || count >= 65) }
 }
 
 /// Somebody turned off the new way to share partitions. Then our consumer uses the old one. After an update, it stays in

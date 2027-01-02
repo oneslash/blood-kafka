@@ -405,9 +405,10 @@ priv fn Producer.set_next_sequence(mut p: Producer, b: Batch) {
     // After an error, Kafka can still get an old request. With a new epoch, it does not matter if it
     // stored that request or not.
     let same_epoch = b.result is .Ok(_) && b.topic == p.topics[t].metadata.topic
-    // Only the coordinator gives a new epoch to a transaction, in `abort`.
+    // Only the coordinator gives a new epoch to a transaction, after `abort`.
     if !same_epoch && p.transaction.is_used() {
-        p.transaction.failed(.Broker(UNKNOWN_TOPIC_ID))
+        // The transaction already has the error of a batch that failed.
+        if b.result is .Ok(_) { p.transaction.failed(.Broker(UNKNOWN_TOPIC_ID)) }
         return
     }
     let next = if same_epoch { Option.Some(b.sequence.after(b.records.len())) } else { b.sequence.next_epoch() }
@@ -646,10 +647,17 @@ priv fn Batch.failed(mut b: Batch, e: Error, unknown: bool) {
     let temporary = match e {
         .Broker(UNKNOWN_TOPIC_OR_PARTITION | LEADER_NOT_AVAILABLE | NOT_LEADER | UNKNOWN_TOPIC_ID) => true,
         .Broker(NOT_ENOUGH_REPLICAS | NOT_ENOUGH_REPLICAS_AFTER_APPEND | REQUEST_TIMED_OUT | KAFKA_STORAGE_ERROR) => true,
+        // Kafka still ends the last transaction. The leader already waited some time for it.
+        .Broker(CONCURRENT_TRANSACTIONS) => true,
+        // Kafka could not add another partition of the request to the transaction, for example of a new topic. So it
+        // added none of them.
+        .Broker(OPERATION_NOT_ATTEMPTED) => true,
         .Broker(_) => false,
         _ => can_retry(e),
     }
     b.done = !temporary || (b.unknown && b.sequence == NO_SEQUENCE)
+    // The leader is right, so there is no need for new metadata.
+    if e is .Broker(CONCURRENT_TRANSACTIONS | OPERATION_NOT_ATTEMPTED) { b.ask_at = NO_LIMIT }
 }
 
 /// Sends the batches that are not done, with one request to each leader.
@@ -703,7 +711,7 @@ fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
         try {
             p.cluster.peers[i].conn.check_before_send()?
             let wait_ms = ms_until(p.answer_until(until))
-            let s = p.cluster.peers[i].conn.send_produce(p.transaction.id, p.acks, requests(batches, mine), wait_ms)?
+            let s = p.cluster.peers[i].conn.send_produce(p.transaction, p.acks, requests(batches, mine), wait_ms)?
             sent.push((move mine, i, s))
         } catch { e => for n in waiting_for(batches, id) { batches[n].failed(e, false) } }
     }
@@ -711,7 +719,7 @@ fn Producer.send_once(mut p: Producer, mut batches: Vec<Batch>, until: u64)
     let deadline = p.answer_until(until)
     for (mine, i, s) in sent {
         try {
-            let r = p.cluster.peers[i].conn.receive_produce(p.transaction.id, Sent { deadline, ..s })?
+            let r = p.cluster.peers[i].conn.receive_produce(p.transaction, Sent { deadline, ..s })?
             for n in mine { batches[n].use_answer(r) }
         } catch { e => for n in mine { batches[n].failed(e, true) } }
     }

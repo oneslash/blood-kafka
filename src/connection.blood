@@ -39,6 +39,8 @@ pub linear struct Connection {
     priv next_id: i32,
     priv usable: bool,
     priv apis: Vec<ApiRange>,
+    /// The level of the feature `transaction.version` when the connection opened. 0 if the cluster does not have it.
+    transaction_version: i16 = 0,
     /// `.None` if the connection does not use TLS.
     priv secure: Option<Secure>,
     /// The first bytes of an answer that is not complete. With TLS, they are in `secure`.
@@ -102,9 +104,9 @@ fn check_config(config: Config) fails { Error } {
 
 pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
     let Connection {
-        fd, poll, client_id: _, timeout_ms: _, next_id: _, usable, apis: _, secure, early: _, login: _,
-        secret: _, login_until: _, max_idle_ms: _, idle_until: _, busy_until: _, until: _, requests: _, sent_bytes: _,
-        received_bytes: _,
+        fd, poll, client_id: _, timeout_ms: _, next_id: _, usable, apis: _, transaction_version: _, secure,
+        early: _, login: _, secret: _, login_until: _, max_idle_ms: _, idle_until: _, busy_until: _, until: _,
+        requests: _, sent_bytes: _, received_bytes: _,
     } = move c
     if move secure is .Some(s) {
         let bye = s.close()
@@ -150,8 +152,8 @@ pub fn Connection.produce(mut c: Connection, acks: Acks, topics: [ProduceTopicRe
 {
     c.renew_login(1)?
     let wait_ms = c.timeout_ms
-    let sent = c.send_produce("", acks, topics, wait_ms)?
-    c.receive_produce("", sent)?
+    let sent = c.send_produce(Transaction {}, acks, topics, wait_ms)?
+    c.receive_produce(Transaction {}, sent)?
 }
 
 /// The first half of `produce`. Call `receive_produce` before any other request. The broker can use
@@ -159,10 +161,10 @@ pub fn Connection.produce(mut c: Connection, acks: Acks, topics: [ProduceTopicRe
 ///
 /// If this fails, the broker does not have the full request, so Kafka does not have the records.
 ///
-/// `transactional_id` is empty if the records are not in a transaction.
+/// The ID of `transaction` is empty if the records are not in a transaction.
 fn Connection.send_produce(
     mut c: Connection,
-    transactional_id: str,
+    transaction: Transaction,
     acks: Acks,
     topics: [ProduceTopicRequest],
     wait_ms: u32,
@@ -170,22 +172,23 @@ fn Connection.send_produce(
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let version = produce_version(c.apis, transactional_id)?
+    let version = produce_version(c.apis, transaction)?
     let w = c.request(PRODUCE, version)
-    write_produce(mut w, version, transactional_id, acks, wait_ms, topics)
+    write_produce(mut w, version, transaction.id, acks, wait_ms, topics)
     c.send_request(move w, wait_ms)?
 }
 
-/// From v12, a produce request for a transaction uses the newer protocol of Kafka 4.
-priv fn produce_version(apis: Vec<ApiRange>, transactional_id: str) -> i16 fails { Error } {
-    common_version(apis, PRODUCE, 9, if transactional_id.is_empty() { 13 } else { 11 })?
+/// From v12, a request adds its partitions to the transaction, so the version must fit the way that the producer uses.
+priv fn produce_version(apis: Vec<ApiRange>, transaction: Transaction) -> i16 fails { Error } {
+    if !transaction.is_used() { return common_version(apis, PRODUCE, 9, 13)? }
+    if transaction.is_new { common_version(apis, PRODUCE, 12, 13)? } else { common_version(apis, PRODUCE, 9, 11)? }
 }
 
-fn Connection.receive_produce(mut c: Connection, transactional_id: str, sent: Sent) -> ProduceResponse
+fn Connection.receive_produce(mut c: Connection, transaction: Transaction, sent: Sent) -> ProduceResponse
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let version = produce_version(c.apis, transactional_id)?
+    let version = produce_version(c.apis, transaction)?
     let r = ProduceResponse.decode(version, c.receive_response(sent)?)?
     c.be_quiet(r.throttle_time_ms)
     r
@@ -226,10 +229,10 @@ fn Connection.add_offsets(mut c: Connection, transactional_id: str, current: Seq
 }
 
 /// Saves offsets of the group if the transaction commits. This broker must be the coordinator of the group.
-/// `member` is the same as in `offset_fetch`.
+/// `member` is the same as in `offset_fetch`. From v5, this adds the group to the transaction too.
 fn Connection.transaction_offset_commit(
     mut c: Connection,
-    transactional_id: str,
+    transaction: Transaction,
     current: Sequence,
     group: str,
     member: Option<Member>,
@@ -238,14 +241,15 @@ fn Connection.transaction_offset_commit(
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
-    let version = common_version(c.apis, TXN_OFFSET_COMMIT, 3, 3)?
+    let wanted: i16 = if transaction.is_new { 5 } else { 3 }
+    let version = common_version(c.apis, TXN_OFFSET_COMMIT, wanted, wanted)?
     let w = c.request(TXN_OFFSET_COMMIT, version)
-    write_transaction_offset_commit(mut w, transactional_id, current, group, member, partitions)
+    write_transaction_offset_commit(mut w, transaction.id, current, group, member, partitions)
     // The answer is the same as of OffsetCommit with topic names.
     decode_offset_commit(FIRST_MEMBER_VERSION, c.round_trip(move w, 0)?)?
 }
 
-/// Commits or aborts a transaction. This broker must be its coordinator.
+/// Commits or aborts a transaction in the old way. This broker must be its coordinator.
 fn Connection.end_transaction(mut c: Connection, transactional_id: str, current: Sequence, commit: bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
@@ -254,6 +258,18 @@ fn Connection.end_transaction(mut c: Connection, transactional_id: str, current:
     let w = c.request(END_TXN, version)
     write_end_transaction(mut w, transactional_id, current, commit)
     decode_end_transaction(c.round_trip(move w, 0)?)?
+}
+
+/// The same in the new way. Returns the new epoch, or a new producer ID if there is no next epoch.
+fn Connection.end_new_transaction(mut c: Connection, transactional_id: str, current: Sequence, commit: bool) -> Sequence
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let version = common_version(c.apis, END_TXN, 5, 5)?
+    let w = c.request(END_TXN, version)
+    write_end_transaction(mut w, transactional_id, current, commit)
+    // The answer is the same as of InitProducerId.
+    decode_init_producer_id(c.round_trip(move w, 0)?)?
 }
 
 /// Reads record batches. This broker must be the leader of all the partitions.
@@ -712,7 +728,9 @@ priv fn Connection.api_versions(mut c: Connection, version: i16) -> ApiVersions
 {
     let w = c.request(API_VERSIONS, version)
     write_api_versions(mut w)
-    let v = ApiVersions.decode(c.round_trip(move w, 0)?)?
+    let frame = c.round_trip(move w, 0)?
+    let v = ApiVersions.decode(frame)?
+    c.transaction_version = level_in(frame, "transaction.version")
     c.be_quiet(v.throttle_time_ms)
     v
 }

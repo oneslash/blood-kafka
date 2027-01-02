@@ -179,6 +179,13 @@ priv fn decode_features(frame: [u8]) -> Vec<Feature> fails { Error } {
     features
 }
 
+/// The level of one feature in the answer to ApiVersions. 0 if the answer does not say it. The client can work without
+/// the features, so a wrong list is not an error here.
+priv fn level_in(frame: [u8], name: str) -> i16 {
+    for f in decode_features(frame) ?? [] { if f.name == name { return f.level ?? 0 } }
+    0
+}
+
 /// Names with two numbers.
 priv fn read_features(value: [u8]) -> Vec<(str, i16, i16)> fails { Error } {
     let r = std.bytes.Reader.new(value)

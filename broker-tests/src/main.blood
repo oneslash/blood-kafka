@@ -33,7 +33,7 @@ pub fn broker_tests.main()
     create_topics("1,1", "records large large-tls from-java compressed java-gzip java-snappy java-lz4 java-zstd turns sizes")?
     // Each broker is the leader of one partition. Both brokers have both partitions.
     let names = "two-brokers one-is-quiet idle near ipv6 times our-transactions late-transactions time-transactions"
-    create_topics("1:2,2:1", "${names} open many-batches once-in once-out once-shared-out")?
+    create_topics("1:2,2:1", "${names} transaction-ways open many-batches once-in once-out once-shared-out")?
     // The same, but each partition is only on its leader.
     create_topics("1,2", "one-copy")?
     create_topics("1,2,1,2,1,2", "keys queue")?
