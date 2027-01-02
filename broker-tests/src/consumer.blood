@@ -17,6 +17,8 @@ priv fn test_consumer(mut c: kafka.Connection)
     passed("large batches in one partition do not stop the other partition")
     paused_partitions()?
     passed("the consumer does not read a paused partition, and resume loses no record")
+    reads_from_its_rack(mut c)?
+    passed("the consumer reads from the broker in its rack")
     quiet_broker(mut c)?
     passed("a broker without records does not slow down the other broker")
     idle_connection()?
@@ -240,6 +242,41 @@ priv fn paused_partitions()
     assert read(mut consumer, 3)? == ["0", "1", "2"]
 }
 
+priv fn open_in_rack(rack: str, partitions: [i32]) -> kafka.Consumer
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    kafka.Consumer.open(kafka.ConsumerConfig {
+        hosts: ["localhost:19093", "localhost:19092"],
+        topics: [kafka.ConsumerTopic { name: "near", partitions: partitions.to_vec() }],
+        start: .Earliest,
+        rack: .Some(rack.clone()),
+    })?
+}
+
+/// Each broker is the leader of one partition and has a copy of the other one.
+priv fn reads_from_its_rack(mut c: kafka.Connection)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    write_batches(mut c, "near", 0, 3)?
+    let p = open_producer()?
+    defer p.close()
+    let record = kafka.ProducerRecord.new("near", .None, .Some("3"), [])
+    record.partition = .Some(1)
+    assert p.send([move record])?[0].offset == .Ok(0)
+    // No broker is in the last one.
+    for (rack, first, second) in [("one", 1i32, 1i32), ("two", 2, 2), ("three", 1, 2)] {
+        let consumer = open_in_rack(rack, [0, 1])?
+        defer consumer.close()
+        assert read(mut consumer, 4)? == numbers(0, 3)
+        for found in consumer.partitions() {
+            assert found.reads_from == .Some(if found.partition == 0 { first } else { second })
+        }
+        assert consumer.stats().problems == 0
+    }
+}
+
 priv fn quiet_broker(mut c: kafka.Connection)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error, kafka.PollError }
@@ -410,6 +447,11 @@ priv fn leader_stops(mut writer: kafka.Connection)
     // Two messages, so that it has a connection to each broker.
     let _ = send_numbers(mut p, "idle", 21, 22)?
 
+    // Broker 1 is the leader, but this one reads from broker 2.
+    let near = open_in_rack("two", [0])?
+    defer near.close()
+    assert read(mut near, 3)? == numbers(0, 2) && near.partitions()[0].reads_from == .Some(2)
+
     let problems = c.stats().problems
     let _ = docker(["compose", "kill", "kafka2"])?
     let end = std.sys.Clock.now() + 20 * SECOND
@@ -428,6 +470,10 @@ priv fn leader_stops(mut writer: kafka.Connection)
     assert c.stats().problems > problems
     c.commit()?
     broker_2_is_down()?
+
+    // No `poll` fails.
+    write_batches(mut writer, "near", 0, 3)?
+    assert read(mut near, 3)? == numbers(0, 2) && near.partitions()[0].reads_from == .Some(1)
 
     java_writes("two-brokers", 1011, 1020)?
     assert read(mut c, 10)? == numbers(1011, 1020)

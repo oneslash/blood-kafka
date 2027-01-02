@@ -77,6 +77,9 @@ pub struct FetchPartition {
     /// Kafka does not have the record with `last_epoch` before the offset of the request any more. This is the last epoch
     /// that can still be the same, and its end. Then there are no records in this answer.
     pub diverging: Option<EpochEnd>,
+    /// The `node_id` of a broker that is nearer to the client, or -1. The leader sends it if the request has a rack. Then
+    /// there are no records in this answer.
+    pub preferred_replica: i32,
     /// Position in the frame. `.None` is null.
     priv records: Option<Span>,
     /// Range in `FetchResponse.aborted`.
@@ -148,12 +151,14 @@ priv fn read_fetch_partition(mut r: std.bytes.Reader, mut aborted: Vec<Aborted>)
         aborted.push(Aborted { producer_id: read_i64(mut r)?, first_offset: read_i64(mut r)? })
         skip_tags(mut r)?
     }
-    let _preferred_read_replica = read_i32(mut r)?
+    let preferred_replica = read_i32(mut r)?
     let records: Option<Span> = .None
     if read_compact_len(mut r)? is .Some(n) { records = .Some(read_span(mut r, n)?) }
     let diverging = read_diverging(mut r)?
     let range = Span { from: first_aborted, to: aborted.len() }
-    FetchPartition { partition, error_code, high_watermark, last_stable_offset, diverging, records, aborted: range }
+    FetchPartition {
+        partition, error_code, high_watermark, last_stable_offset, diverging, preferred_replica, records, aborted: range,
+    }
 }
 
 /// The tags of a partition. Only the one with the number 0 is important here.
@@ -182,6 +187,7 @@ priv fn write_fetch(
     topics: [FetchTopicRequest],
     limits: FetchLimits,
     isolation: Isolation,
+    rack: str = "",
 ) {
     if version < 15 { write_i32(mut w, -1) } // replica ID: a client
     w.push_u32_be(limits.max_wait_ms)
@@ -206,6 +212,6 @@ priv fn write_fetch(
         write_no_tags(mut w)
     }
     write_len(mut w, 0) // forgotten topics
-    write_bytes(mut w, "") // rack ID
+    write_bytes(mut w, rack)
     write_no_tags(mut w)
 }

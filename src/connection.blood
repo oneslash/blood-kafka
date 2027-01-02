@@ -275,13 +275,14 @@ fn Connection.send_fetch(
     topics: [FetchTopicRequest],
     limits: FetchLimits,
     isolation: Isolation,
+    rack: str = "",
 ) -> Sent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
     let version = common_version(c.apis, FETCH, 12, 18)?
     let w = c.request(FETCH, version)
-    write_fetch(mut w, version, topics, limits, isolation)
+    write_fetch(mut w, version, topics, limits, isolation, rack)
     c.send_request(move w, limits.max_wait_ms)?
 }
 
@@ -423,13 +424,20 @@ fn Connection.receive_delete_groups(mut c: Connection, sent: Sent) -> Vec<GroupR
 
 /// Joins the group, or tells Kafka that the member still reads its partitions. This broker must be the
 /// coordinator of the group. Each member can have its own topics.
-fn Connection.heartbeat(mut c: Connection, group: str, member: Member, topics: [str]) -> Heartbeat
+/// Kafka can use `rack` to share the partitions.
+fn Connection.heartbeat(
+    mut c: Connection,
+    group: str,
+    member: Member,
+    topics: [str],
+    rack: Option<str> = .None,
+) -> Heartbeat
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
     let version = common_version(c.apis, CONSUMER_GROUP_HEARTBEAT, 1, 1)?
     let w = c.request(CONSUMER_GROUP_HEARTBEAT, version)
-    write_heartbeat(mut w, group, member.id, member.epoch, topics, member.owned, member.instance_id)
+    write_heartbeat(mut w, group, member.id, member.epoch, topics, member.owned, member.instance_id, rack)
     decode_heartbeat(c.round_trip(move w, 0)?)?
 }
 

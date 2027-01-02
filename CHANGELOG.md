@@ -17,6 +17,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 - **See which partitions a consumer got, gave back or lost:** `Consumer.take_changes` returns what changed since the last call, so a program can keep something for each partition, for example a count. Java has a `ConsumerRebalanceListener` for this. See "Keep something for each partition" in the README.
 - **Remove a consumer with an `instance_id` from its group:** `Admin.remove_members` gives its partitions to the other consumers at once, if it does not come back after a crash or after `close`. Without this, they wait until the session timeout ends.
 - **Pause a partition:** after `Consumer.pause`, `poll` does not read this partition until `Consumer.resume`. The other partitions go on, and the consumer stays in its group. `ConsumerPartition` has the new field `is_paused`. See "Pause a partition" in the README.
+- **Read from a broker near you:** with `ConsumerConfig.rack` (`client.rack` in Java), a consumer reads from a broker in the same data center and not from the leader. `ConsumerPartition` has the new field `reads_from`, and `FetchPartition` has `preferred_replica`. See "Read from a broker near you" in the README.
 
 ### Changed
 

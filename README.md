@@ -16,7 +16,7 @@ without C libraries. It has a producer, a consumer and an admin client.
 - **Exactly once**: a program can read records, write its results, and save its position in one
   transaction.
 - **Consumer**: reads from all brokers and saves the offsets of a group in Kafka. Kafka can share the
-  partitions between the consumers of a group, or you choose them.
+  partitions between the consumers of a group, or you choose them. It can read from a broker in the same data center.
 - **Share groups**: Kafka gives single records to the consumers of a group, as in a queue of jobs (Kafka 4.2 or newer).
 - **Admin client**: creates and deletes topics, adds partitions, reads and changes the settings of topics and brokers,
   deletes old records, and lists, describes and deletes groups. It also changes the offsets of groups, the access
@@ -260,6 +260,29 @@ pub fn main()
   use `isolation: .ReadUncommitted`.
 - If one batch needs more than 64 MiB after decompression, `poll` fails with `TooLarge`. Then use a
   higher `max_records_bytes`.
+
+### Read from a broker near you
+
+By default, a consumer reads each partition from its leader. In the cloud, traffic between data centers costs money. With
+`rack`, the consumer reads from a broker in its own data center, if this broker has a copy of the partition:
+
+```blood
+let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
+    hosts: ["localhost:9092"],
+    topics: [kafka.ConsumerTopic { name: "events" }],
+    start: .Earliest,
+    group: .Some("my-group"),
+    rack: .Some("europe-west1-b"),
+})?
+```
+
+- The brokers need two settings: `broker.rack`, with the same names, and
+  `replica.selector.class=org.apache.kafka.common.replica.RackAwareReplicaSelector`. Without them, the consumer reads from
+  the leaders, and there is no error.
+- `consumer.partitions()` shows in `reads_from` which broker the consumer uses for each partition.
+- New records come a little later, because the leader has them first.
+- If there is a problem with this broker, the consumer reads from the leader for one minute. `poll` does not fail because of
+  it, but `stats().problems` counts it.
 
 ### Pause a partition
 
