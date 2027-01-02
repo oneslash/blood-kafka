@@ -78,8 +78,10 @@ pub fn main()
 }
 ```
 
-- The topic must exist. `send` returns one result for each batch, and `r.records` has the positions of its
-  records in your list. Most calls need one batch for each partition.
+- The topic must exist. After `create_topics`, the brokers need a moment to know it, so `send` and `open` of a consumer
+  try again for up to 5 seconds before they fail with `Broker(3)`.
+- `send` returns one result for each batch, and `r.records` has the positions of its records in your list. Most calls
+  need one batch for each partition.
 - To choose the partition or the time of a record, set its `partition` or `timestamp`:
 
   ```blood

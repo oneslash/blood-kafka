@@ -142,7 +142,8 @@ pub linear struct ShareConsumer {
 }
 
 /// Connects and joins the group. It takes at most `connection.timeout_ms`, and only a DNS lookup can take longer. In
-/// this time, it tries again after a temporary problem. If a topic does not exist, it fails at once.
+/// this time, it tries again after a temporary problem. If a topic does not exist, it fails after up to 5 seconds,
+/// because the brokers need some time to know a new topic.
 ///
 /// This needs Kafka 4.1 or newer, and fails with `UnsupportedVersion` or `Broker(35)` if the cluster has no share
 /// groups. They are on by default from Kafka 4.2. In 4.1, they are a preview that you must turn on.
@@ -380,7 +381,7 @@ fn ShareConsumer.join(mut c: ShareConsumer, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    let m = c.cluster.metadata(c.topics, until)?
+    let m = c.cluster.topics(c.topics, until)?
     for t in c.topics { let _ = topic_metadata(m, t)? }
     c.remember(m)
     let last: Option<Error> = .None

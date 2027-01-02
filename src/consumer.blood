@@ -306,8 +306,8 @@ pub linear struct Consumer {
 
 /// Connects, and finds the first offset of each partition. It takes at most `connection.timeout_ms`.
 /// Only a DNS lookup can take longer. In this time, it tries again after a temporary problem, for
-/// example if a broker still creates the partitions of a new topic. If a topic does not exist, it fails
-/// at once.
+/// example if a broker still creates the partitions of a new topic. If a topic does not exist, it fails after up
+/// to 5 seconds, because the brokers need some time to know a new topic.
 ///
 /// With `share_partitions`, it joins the group. If all partitions belong to other consumers, `poll`
 /// gets some of them later. In the old way of Kafka 3, this is always so. There, all other consumers of the group must
@@ -957,7 +957,8 @@ fn Consumer.prepare(mut c: Consumer)
     fails { Error }
 {
     let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
-    let m = c.load_metadata(until)?
+    let names = c.topic_names()
+    let m = c.cluster.topics(names, until)?
     c.valid_until = deadline_after(METADATA_MAX_AGE_MS)
     let positions = first_positions(c.topics, m)?
     if c.share {

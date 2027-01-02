@@ -31,6 +31,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 
 ### Fixed
 
+- **A topic that is only some moments old:** `Producer.send`, `SendQueue` and `open` of `Consumer` and `ShareConsumer` try again for up to 5 seconds if Kafka says that a topic does not exist. Before, they failed at once with `Broker(3)` if they asked a broker that did not know the new topic yet. So for a wrong name, the error comes later now.
 - **`Producer.commit` and `commit_with_offsets`:** if Kafka can have done the commit, a later error like `Broker(53)` does not hide this any more: you get the error after which Kafka can have the commit, and `abort` fails. This is now also so after the codes 48, 49 and 90, which Kafka can send after it saved the commit. The docs of `commit` list all these codes.
 - **`ShareConsumer.commit` and `release`:** if they fail and Kafka can have the results of a first try, you get the error of this try. Before, a later try could replace it with `Broker(121)`, which says that Kafka did not take the results.
 - `Producer.send` in a transaction and the functions of `Admin` that change topics fail with `Malformed` if an answer of Kafka has a partition two times, or two different results for a topic. Before, they did not see this.

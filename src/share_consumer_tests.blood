@@ -1348,6 +1348,8 @@ test "open joins the share group" {
         c.coordinator = .None
         let one = fake_broker(mut c.cluster, 1)?
         defer one.close()
+        // The topic is new.
+        one.answer(metadata_without_topic())
         one.answer(metadata_with(TOPIC_ID, [1, 1]))
         one.answer(coordinator_is(1))
         one.answer(refused(COORDINATOR_LOAD_IN_PROGRESS))
@@ -1355,7 +1357,7 @@ test "open joins the share group" {
         one.answer(assigned(1, [1]))
         c.join(deadline_after(1000))?
         let sent = one.requests()?
-        assert sent.len() == 5 && sent[0] == metadata_request() && sent[2] == share_heartbeat_of(JOIN)
+        assert sent.len() == 6 && sent[1] == metadata_request() && sent[3] == share_heartbeat_of(JOIN)
         assert c.member.epoch == 1
 
         // The user lost the permission for the topic after this. Kafka sends only its name.

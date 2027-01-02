@@ -96,6 +96,8 @@ priv struct ProducerTopic {
     turn: u64,
     /// When to get new metadata.
     valid_until: u64,
+    /// See `is_new`.
+    new_until: u64 = 0,
     /// For the next batch of each partition that we used.
     sequences: Vec<(i32, Sequence)>,
 }
@@ -209,7 +211,8 @@ pub fn Producer.close(move p: Producer)
 /// It takes at most `connection.timeout_ms`, with all connections and all new tries. Only a DNS lookup
 /// can take longer.
 ///
-/// It fails only if it did not send anything, for example if a topic or a partition does not exist.
+/// It fails only if it did not send anything, for example if a topic or a partition does not exist. The brokers
+/// need some time to know a new topic. So if a topic does not exist, it tries again for up to 5 seconds.
 ///
 /// After a temporary problem, for example if a broker stops, it tries again. With `acks: .All`, Kafka
 /// does not store the records two times. With `.Leader`, it tries again only if Kafka surely does not
@@ -438,7 +441,7 @@ priv fn Producer.load_topics(mut p: Producer, records: [ProducerRecord], until: 
         names.push(r.topic.clone())
     }
     if names.is_empty() { return }
-    let m = p.cluster.metadata(names, until)?
+    let m = p.cluster.topics(names, until)?
     for name in names { p.use_metadata(topic_metadata(m, name)?) }
 }
 
@@ -454,6 +457,7 @@ fn Producer.topic_index(p: Producer, name: str) -> Option<u64> {
 
 fn Producer.use_metadata(mut p: Producer, t: TopicMetadata) needs { std.sys.Clock } {
     let valid_until = deadline_after(METADATA_MAX_AGE_MS)
+    let new_until = deadline_after(NEW_TOPIC_MS)
     match p.topic_index(t.topic.name) {
         .Some(i) => {
             if p.topics[i].metadata.topic != t.topic && p.transaction.is_used() {
@@ -464,11 +468,17 @@ fn Producer.use_metadata(mut p: Producer, t: TopicMetadata) needs { std.sys.Cloc
                 // broker that still knows only the old topic: after it, we can come back to this topic.
                 for (partition, s) in p.topics[i].sequences.clone() { p.set_sequence(i, partition, s.next_epoch()) }
             }
+            if p.topics[i].metadata.topic != t.topic { p.topics[i].new_until = new_until }
             p.topics[i].metadata = t.clone()
             p.topics[i].valid_until = valid_until
         }
-        .None => p.topics.push(ProducerTopic { metadata: t.clone(), turn: 0, valid_until, sequences: [] }),
+        .None => p.topics.push(ProducerTopic { metadata: t.clone(), turn: 0, valid_until, new_until, sequences: [] }),
     }
+}
+
+/// We know the topic only for a short time, so there can be brokers that do not know it.
+priv fn Producer.is_new(p: Producer, name: str) -> bool needs { std.sys.Clock } {
+    p.topic_index(name) is .Some(i) && std.sys.Clock.now() < p.topics[i].new_until
 }
 
 /// The next `send` gets new metadata for this topic.
@@ -610,8 +620,8 @@ fn Producer.refresh(mut p: Producer, mut batches: Vec<Batch>, until: u64)
             p.use_metadata(t)
         } catch { e => {
             batches[i].failed(e, false)
-            // Someone deleted the topic.
-            if e == .Broker(UNKNOWN_TOPIC_OR_PARTITION) { batches[i].done = true }
+            // Someone deleted the topic, or this broker does not know it yet.
+            if e == .Broker(UNKNOWN_TOPIC_OR_PARTITION) && !p.is_new(batches[i].topic.name) { batches[i].done = true }
         } }
     }
 }

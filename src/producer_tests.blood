@@ -263,6 +263,48 @@ test "send tries again if the topic has no leader for a short time" {
     }
 }
 
+test "a new topic that not all brokers know yet" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        p.topics = []
+        // A try of `prepare` has half of the time.
+        p.cluster.config.timeout_ms = 20_000
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let missing: Error = .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+        // Nobody knows it, and after some seconds it is a mistake.
+        for _ in 0..60 { one.answer(metadata_without_topic()) }
+        let before = std.sys.Clock.now()
+        assert send(mut p, values(["a"])) == .Err(missing)
+        assert ms_since(before) == 5000
+        // The last answers are for the next `send`. Then a broker knows the topic.
+        let asked = one.requests()?.len()
+        assert asked == 51
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        // The leader does not know it, and then the metadata comes from a broker that does not know it.
+        one.answer(produced(TOPIC_ID, [(1, UNKNOWN_TOPIC_OR_PARTITION, -1)]))
+        one.answer(metadata_without_topic())
+        one.answer(produced(TOPIC_ID, [(1, UNKNOWN_TOPIC_OR_PARTITION, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(1, 0, 10)]))
+        before = std.sys.Clock.now()
+        assert send(mut p, values(["a"])) == .Ok([(1, [0], .Ok(10))])
+        assert ms_since(before) >= 900 && ms_since(before) < 1500
+        let _ = one.requests()?
+
+        // After some seconds, all brokers know it. So now someone deleted it.
+        for (later_ms, is_deleted) in [(3000i64, false), (2000, true)] {
+            std.sim.Env.advance(std.time.millis(later_ms))
+            p.topics[0].turn = 0
+            one.answer(produced(TOPIC_ID, [(1, NOT_LEADER, -1)]))
+            one.answer(metadata_without_topic())
+            if !is_deleted { one.answer(produced(TOPIC_ID, [(1, 0, 11)])) }
+            assert send(mut p, values(["b"])) == .Ok([(1, [0], if is_deleted { .Err(missing) } else { .Ok(11) })])
+        }
+    }
+}
+
 test "a topic that is created again gets the records" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = producer([1, 2])
@@ -296,11 +338,22 @@ test "a topic that is created again gets the records" {
         assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(0))])
         assert sequence_in(sets_in(one.requests()?[1], -1, new_id)?[0].1) == (7000, 3, 0)
 
-        // It was deleted, and nobody created it again.
+        // The topic is new again, and one broker does not know it yet.
+        p.topics[0].turn = 1
+        one.answer(produced(new_id, [(0, NOT_LEADER, -1)]))
+        one.answer(metadata_without_topic())
+        one.answer(produced(new_id, [(0, 0, 1)]))
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(1))])
+        let _ = one.requests()?
+
+        // It was deleted, and nobody created it again. All brokers know a topic after some seconds, so this is no
+        // broker that does not know it yet.
+        std.sim.Env.advance(std.time.millis(5000))
         one.answer(produced(new_id, [(0, UNKNOWN_TOPIC_ID, -1)]))
         one.answer(metadata_without_topic())
         p.topics[0].turn = 1
         assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Broker(UNKNOWN_TOPIC_OR_PARTITION)))])
+        p.cluster.config.timeout_ms = 50
         one.answer(metadata_without_topic())
         assert send(mut p, values(["a"])) == .Err(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
         assert one.requests()?.len() == 3
@@ -1168,6 +1221,7 @@ test "new and old topics need metadata" {
         assert one.requests()?.len() == 2
 
         // Nothing is sent if one topic does not exist.
+        p.cluster.config.timeout_ms = 50
         one.answer(metadata_without_topic())
         let both = [ProducerRecord.new("t", .None, .None, []), ProducerRecord.new("u", .None, .None, [])]
         assert send(mut p, both) is .Err(_)

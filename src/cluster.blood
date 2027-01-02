@@ -11,6 +11,10 @@ priv const METADATA_MAX_AGE_MS: u64 = 300_000
 /// The time between two tries.
 priv const TRY_AGAIN_MS: u64 = 100
 
+/// After `Admin.create_topics`, each broker needs some time to know the topic. Until then, it says that the topic does
+/// not exist. Kafka says that this can take several seconds.
+priv const NEW_TOPIC_MS: u64 = 5000
+
 /// A broker of the cluster.
 priv struct Node {
     id: i32,
@@ -160,6 +164,27 @@ fn Cluster.metadata(mut c: Cluster, names: [str], until: u64, only_brokers: bool
         } catch { e => last = .Some(clearer(last, e)) }
     }
     fail last ?? .InvalidInput // no hosts
+}
+
+/// Like `metadata`, but if a topic does not exist, it first waits some seconds for it. See `can_be_new`.
+fn Cluster.topics(mut c: Cluster, names: [str], until: u64) -> Metadata
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let missing_until: u64 = 0
+    loop {
+        let m = c.metadata(names, until)?
+        let all_exist = m.topics.find_index({ t => t.error_code == UNKNOWN_TOPIC_OR_PARTITION }) is .None
+        if all_exist || !can_be_new(mut missing_until) || !can_wait(until) { return m }
+        std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
+    }
+}
+
+/// Call this after each answer that a topic does not exist. It is true for `NEW_TOPIC_MS` after the first one. Until
+/// then, the topic can be new. `missing_until` is 0 before the first call.
+priv fn can_be_new(mut missing_until: u64) -> bool needs { std.sys.Clock } {
+    if missing_until == 0 { missing_until = deadline_after(NEW_TOPIC_MS) }
+    std.sys.Clock.now() < missing_until
 }
 
 /// Gets a new producer ID from any broker.
