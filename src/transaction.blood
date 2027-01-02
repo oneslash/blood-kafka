@@ -105,8 +105,9 @@ pub fn Producer.commit(mut p: Producer)
 /// The consumer needs a `group` and `ReadCommitted`, or it fails with `InvalidInput`. With
 /// `share_partitions`, the errors `Broker(22)`, `Broker(25)`, `Broker(27)`, `Broker(69)` and `Broker(110)` mean that
 /// another consumer has some of the partitions now, and gets the records since the last commit again. `Broker(82)`
-/// means this too, and this consumer cannot work any more, see `Consumer.poll`. `NoOffset` means that Kafka does not
-/// have the next offset of a partition any more, and `poll` found no new one yet.
+/// means this too, and this consumer cannot work any more, see `Consumer.poll`. With `assignors: [.CooperativeSticky]`,
+/// `Broker(27)` only means that the change of the group is not done, but do the same. `NoOffset` means that Kafka does
+/// not have the next offset of a partition any more, and `poll` found no new one yet.
 ///
 /// It takes at most `connection.timeout_ms` of the producer, and only a DNS lookup can take longer.
 pub fn Producer.commit_with_offsets(mut p: Producer, mut c: Consumer)

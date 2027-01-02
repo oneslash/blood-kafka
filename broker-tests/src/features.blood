@@ -8,7 +8,7 @@ priv fn test_features(mut a: kafka.Admin)
     needs {
         std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio,
     }
-    fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
     let before = a.features()?
     let table = in_container("${TOOLS}/kafka-features.sh ${SERVER} describe")?
@@ -73,12 +73,19 @@ priv fn test_features(mut a: kafka.Admin)
 /// Somebody turned off the new way to share partitions. Then our consumer uses the old one. After an update, it stays in
 /// its group, together with new consumers.
 priv fn without_new_groups(mut a: kafka.Admin)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
-    fails { kafka.Error }
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio,
+    }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
 {
     assert a.downgrade_feature("group.version", 0)? is .None
     feature_after("group.version", 0)?
     test_static_members(mut a, "static-old", false)?
+    {
+        let p = open_producer()?
+        defer p.close()
+        test_cooperative(mut p, mut a)?
+    }
     let end = std.sys.Clock.now() + 90 * SECOND
     let new = {
         let old = open_shared("features")?

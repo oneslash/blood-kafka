@@ -1,0 +1,215 @@
+/// `assign_sticky`: how the leader shares the partitions with `CooperativeSticky`.
+namespace kafka
+
+/// A member with the partitions that it reads. An empty topic list means no topics.
+priv fn reader(id: str, topics: [str], owned: [(str, Vec<i32>)], generation: i32 = 5) -> Subscription {
+    let all: Vec<MemberTopic> = []
+    for (topic, partitions) in owned { all.push(MemberTopic { topic: topic.clone(), partitions: partitions.clone() }) }
+    Subscription { id: id.clone(), instance_id: .None, topics: topics.to_vec(), owned: move all, generation }
+}
+
+priv fn sizes_of(all: [(str, u64)]) -> Vec<TopicSize> {
+    let sizes: Vec<TopicSize> = []
+    for (topic, size) in all { sizes.push(TopicSize { topic: topic.clone(), size }) }
+    sizes
+}
+
+/// The result as text, for example "a:t0,1 b:t2".
+priv fn sticky(members: [Subscription], sizes: [(str, u64)]) -> str {
+    let out = ""
+    for (id, topics) in assign_sticky(members, sizes_of(sizes)) {
+        if !out.is_empty() { out = "${out} " }
+        out = "${out}${id}:"
+        for t in topics {
+            let numbers = ""
+            for p in t.partitions { numbers = if numbers.is_empty() { "${p}" } else { "${numbers},${p}" } }
+            out = "${out}${t.topic}${numbers}"
+        }
+    }
+    out
+}
+
+test "a new group shares all partitions" {
+    assert sticky([reader("b", ["t"], []), reader("a", ["t"], [])], [("t", 5)]) == "a:t0,2,4 b:t1,3"
+    assert sticky([reader("a", ["t", "u"], []), reader("b", ["u"], [])], [("t", 2), ("u", 3)]) == "a:t0,1u2 b:u0,1"
+    assert sticky([reader("a", ["t"], []), reader("b", ["t"], [])], [("t", 1)]) == "a:t0 b:"
+    assert sticky([reader("a", ["t"], [])], [("t", 0)]) == "a:"
+    assert assign_sticky([], []).is_empty()
+    // Members with an instance ID are first, as in `assign_ranges`.
+    let named = reader("z", ["t"], [])
+    named.instance_id = .Some("i")
+    assert sticky([reader("a", ["t"], []), named], [("t", 1)]) == "z:t0 a:"
+}
+
+test "a partition that moves is free only in the next round" {
+    let a = reader("a", ["t"], [("t", [0i32, 1, 2, 3].to_vec())])
+    // Nobody gets the two partitions that "a" still reads.
+    assert sticky([a, reader("b", ["t"], [])], [("t", 4)]) == "a:t0,1 b:"
+    let after = reader("a", ["t"], [("t", [0i32, 1].to_vec())])
+    assert sticky([after.clone(), reader("b", ["t"], [])], [("t", 4)]) == "a:t0,1 b:t2,3"
+    // A member that is gone: only its partitions are new.
+    let b = reader("b", ["t"], [("t", [2i32].to_vec())])
+    assert sticky([after.clone(), b.clone()], [("t", 4)]) == "a:t0,1 b:t2,3"
+    // A new partition goes to the member with the fewest ones, and nothing moves.
+    assert sticky([after, b], [("t", 6)]) == "a:t0,1,4 b:t2,3,5"
+}
+
+test "what a member says is not always right" {
+    // No such partition, or the same one two times.
+    let a = reader("a", ["t"], [("t", [-1i32, 5, 1, 1].to_vec()), ("x", [0i32].to_vec())])
+    assert sticky([reader("b", ["t"], []), a], [("t", 2)]) == "a:t1 b:t0"
+}
+
+test "best is to move a partition that nobody reads yet" {
+    // "b" cannot read "u", so "a" gets too many partitions, and one of "t" must move.
+    let a = reader("a", ["t", "u"], [("t", [0i32].to_vec())])
+    let b = reader("b", ["t"], [])
+    assert sticky([a, b], [("t", 4), ("u", 3)]) == "a:t0u0,1,2 b:t1,2,3"
+}
+
+test "a member that does not read the topic any more keeps nothing" {
+    let a = reader("a", ["u"], [("t", [0i32, 1].to_vec())])
+    // It still reads them until it hears of the change.
+    assert sticky([a, reader("b", ["t"], [])], [("t", 3), ("u", 1)]) == "a:u0 b:t2"
+}
+
+test "two members say that they read the same partition" {
+    let mine = [("t", [0i32, 1].to_vec())]
+    // After this change, both can save offsets. So both give back the partitions first.
+    assert sticky([reader("a", ["t"], mine, 4), reader("b", ["t"], mine, 5)], [("t", 2)]) == "a: b:"
+    // The newer one is right, so the older one gets another partition.
+    let one = [("t", [0i32].to_vec())]
+    assert sticky([reader("a", ["t"], one, 4), reader("b", ["t"], one, 5)], [("t", 2)]) == "a:t1 b:"
+    assert sticky([reader("a", ["t"], one, 5), reader("b", ["t"], one, 4)], [("t", 2)]) == "a: b:t1"
+    // Also if the newer one does not read the topic any more.
+    assert sticky([reader("a", ["u"], one, 5), reader("b", ["t"], one, 4)], [("t", 1), ("u", 1)]) == "a:u0 b:"
+    // Nobody is right, so a third one can get it, but only after both gave it back.
+    let c = reader("0", ["t"], [], 5)
+    assert sticky([reader("a", ["t"], one), reader("b", ["t"], one), c], [("t", 1)]) == "0: a: b:"
+}
+
+test "wrong partitions of a member have no effect" {
+    let a = reader("a", ["t"], [("t", [-1i32, 7, 0, 0].to_vec()), ("old", [3i32].to_vec())])
+    assert sticky([a, reader("b", ["t"], [])], [("t", 2)]) == "a:t0 b:t1"
+}
+
+/// The next number of a simple random sequence, less than `below`.
+priv fn next_random(mut seed: u64, below: u64) -> u64 {
+    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+    seed / 65_536 % below
+}
+
+/// Returns if the result of `assign_sticky` is right for these members, and if no partition has to move any more.
+priv fn check_round(members: [Subscription], sizes: [TopicSize], result: [(str, Vec<MemberTopic>)]) -> bool {
+    let is_done = true
+    let counts: Vec<u64> = []
+    for (_, topics) in result {
+        let n: u64 = 0
+        for t in topics { n += t.partitions.len() }
+        counts.push(n)
+    }
+    for s in sizes {
+        for p in 0..s.size {
+            let owners: Vec<u64> = []
+            for i in 0..result.len() {
+                let has = result[i].1.find_index({ t => t.topic == s.topic && t.partitions.contains(p.to_i32()) }) is .Some(_)
+                if has { owners.push(i) }
+            }
+            assert owners.len() <= 1
+            let claimed = false
+            for m in members {
+                let has = m.owned.find_index({ t => t.topic == s.topic && t.partitions.contains(p.to_i32()) }) is .Some(_)
+                if !has { continue }
+                claimed = true
+                // No member gets a partition that another one reads.
+                if owners.len() == 1 { assert result[owners[0]].0 == m.id } else { is_done = false }
+            }
+            let has_reader = members.find_index({ m => m.topics.contains(s.topic) }) is .Some(_)
+            if owners.is_empty() {
+                assert claimed || !has_reader
+                continue
+            }
+            let .Some(mine) = members.find_index({ m => m.id == result[owners[0]].0 }) else { continue }
+            assert members[mine].topics.contains(s.topic)
+        }
+    }
+    if is_done {
+        // No partition could go to a member that has two less.
+        for i in 0..result.len() {
+            for m in members {
+                let .Some(j) = result.find_index({ r => r.0 == m.id }) else { continue }
+                if counts[i] < counts[j] + 2 { continue }
+                for t in result[i].1 { assert !m.topics.contains(t.topic) }
+            }
+        }
+    }
+    is_done
+}
+
+test "random groups always find a balance, and never share a partition" {
+    let names = ["t", "u", "v"]
+    let seed: u64 = 7
+    for _ in 0..60 {
+        let same_topics = next_random(mut seed, 2) == 0
+        let sizes: Vec<TopicSize> = []
+        for n in names { sizes.push(TopicSize { topic: n.clone(), size: next_random(mut seed, 9) }) }
+        let members: Vec<Subscription> = []
+        let next_id: u64 = 0
+        for change in 0..6 {
+            // Members come and go, and topics grow.
+            let come = next_random(mut seed, 3) + (if members.is_empty() { 1 } else { 0 })
+            for _ in 0..come {
+                let topics: Vec<str> = []
+                for n in names { if same_topics || next_random(mut seed, 2) == 0 { topics.push(n.clone()) } }
+                members.push(Subscription { id: "m${next_id}", instance_id: .None, topics: move topics })
+                next_id += 1
+            }
+            if change > 0 && members.len() > 1 && next_random(mut seed, 2) == 0 {
+                let gone = members[next_random(mut seed, members.len())].id.clone()
+                members.retain { m => m.id != gone }
+            }
+            let grows = next_random(mut seed, 3)
+            sizes[grows].size += next_random(mut seed, 3)
+
+            let rounds: u64 = 0
+            loop {
+                let result = assign_sticky(members, sizes)
+                let is_done = check_round(members, sizes, result)
+                for m in mut members {
+                    for (id, topics) in result { if id == m.id { m.owned = topics.clone() } }
+                    m.generation += 1
+                }
+                rounds += 1
+                if is_done { break }
+                assert rounds < 4
+            }
+            // If nothing changes, nothing moves.
+            for (id, topics) in assign_sticky(members, sizes) {
+                assert members.find_index({ m => m.id == id && m.owned == topics }) is .Some(_)
+            }
+        }
+    }
+}
+
+test "a large group does not need long" {
+    let sizes: Vec<TopicSize> = []
+    for n in 0..100 { sizes.push(TopicSize { topic: "t${n}", size: 50 }) }
+    let names: Vec<str> = []
+    for s in sizes { names.push(s.topic.clone()) }
+    // One member reads everything, and 199 come.
+    let owned: Vec<MemberTopic> = []
+    for n in names {
+        let partitions: Vec<i32> = []
+        for p in 0..50i32 { partitions.push(p) }
+        owned.push(MemberTopic { topic: n.clone(), partitions: move partitions })
+    }
+    let members: Vec<Subscription> = [
+        Subscription { id: "m", instance_id: .None, topics: names.clone(), owned: move owned, generation: 1 },
+    ]
+    for n in 1..200 { members.push(Subscription { id: "m${n}", instance_id: .None, topics: names.clone() }) }
+    let all = assign_sticky(members, sizes)
+    let count: u64 = 0
+    for (_, topics) in all { for t in topics { count += t.partitions.len() } }
+    // The others get nothing before the first one gave it back.
+    assert all.len() == 200 && count == 25
+}

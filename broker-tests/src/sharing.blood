@@ -35,6 +35,10 @@ priv fn test_sharing(new_groups: bool)
     defer admin.close()
     test_static_members(mut admin, "static", new_groups)?
     passed("a consumer with an instance ID starts again, and keeps its partitions")
+    if !new_groups {
+        test_cooperative(mut p, mut admin)?
+        passed("with CooperativeSticky, consumers read on while the group changes, also together with a Java consumer")
+    }
 }
 
 /// ConsumerGroupHeartbeat v1 came with Kafka 4.0.
@@ -42,7 +46,9 @@ priv fn has_new_groups() -> bool needs { std.sys.Process } fails { std.sys.IoErr
     !std.text.starts_with(in_container("${TOOLS}/kafka-topics.sh --version 2>/dev/null")?, "3.")
 }
 
-priv fn open_shared(group: str) -> kafka.Consumer
+priv fn open_shared(
+    group: str, assignors: [kafka.Assignor] = [.Range], instance_id: Option<str> = .None,
+) -> kafka.Consumer
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error }
 {
@@ -52,6 +58,8 @@ priv fn open_shared(group: str) -> kafka.Consumer
         start: .Earliest,
         group: .Some(group.clone()),
         share_partitions: true,
+        instance_id: instance_id.clone(),
+        assignors: assignors.to_vec(),
         // One thread uses two consumers, so they must not wait long for each other.
         limits: kafka.FetchLimits { max_wait_ms: 100 },
     })?
@@ -214,11 +222,13 @@ priv fn more_partitions(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies
     for (offset, end) in saved { assert offset == end && offset != "0" }
 }
 
-priv fn start_java(group: str, protocol: str, server: str = SERVER)
+priv fn start_java(group: str, protocol: str, server: str = SERVER, assignor: kafka.Assignor = .Range)
     needs { std.sys.Process }
     fails { std.sys.IoError, std.sys.Nonzero }
 {
-    let settings = "--topic shared --group ${group} --consumer-property group.protocol=${protocol}"
+    // By default, they have both assignors, and use `Range` if all others have it.
+    let more = if assignor == .Range { "" } else { JAVA_COOPERATIVE }
+    let settings = "--topic shared --group ${group} --consumer-property group.protocol=${protocol}${more}"
     let consumer = "${TOOLS}/kafka-console-consumer.sh ${server} ${settings}"
     let _ = docker(["compose", "exec", "-d", "kafka", "sh", "-c", "echo $$$$ > /tmp/java.pid; exec ${consumer} > /tmp/java.out 2>/tmp/java.err"])?
 }

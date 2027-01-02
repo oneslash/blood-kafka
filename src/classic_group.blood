@@ -1,9 +1,11 @@
 /// The old way to share the partitions of a group, for Kafka before 4.0. Here, one of the members is the leader, and it
 /// chooses the partitions of all members: JoinGroup v9, SyncGroup v5, Heartbeat v4 and LeaveGroup v5.
 ///
-/// Each time a member comes or goes, all members give back all partitions and join again. Kafka answers a join only
-/// after all members sent it, and this can take minutes. So `poll` does not wait for this answer: the request stays
-/// open on its own connection, and each `poll` looks for the answer.
+/// Each time a member comes or goes, all members join again. With `Range`, they give back all partitions first. With
+/// `CooperativeSticky`, they read on, and join one more time if they must give back some partitions.
+///
+/// Kafka answers a join only after all members sent it, and this can take minutes. So `poll` does not wait for this
+/// answer: the request stays open on its own connection, and each `poll` looks for the answer.
 ///
 /// If anything breaks during these steps, the member joins again with the same ID. Kafka expects this.
 ///
@@ -20,15 +22,18 @@ priv const INCONSISTENT_GROUP_PROTOCOL: i16 = 23
 priv const REBALANCE_IN_PROGRESS: i16 = 27
 priv const MEMBER_ID_REQUIRED: i16 = 79
 
-/// Java consumers use the same type, and the same way to share the partitions by default. So both can be in one group.
+/// Java consumers use the same type, so both can be in one group.
 priv const GROUP_TYPE: str = "consumer"
-priv const RANGE: str = "range"
 
 /// Kafka removes a member that is silent for this time. The Java client uses the same times.
 priv const SESSION_MS: i32 = 45_000
 priv const HEARTBEAT_MS: u64 = 3_000
 /// Kafka answers a join after at most `GIVE_BACK_MS`.
 priv const JOIN_MS: u64 = 305_000
+/// For a member that is not in the group yet.
+priv const NO_GENERATION: i32 = -1
+/// While the group changes, a consumer that still reads looks this often for the answer.
+priv const LOOK_FOR_ANSWER_MS: u64 = 100
 /// The time between two looks for partitions that no broker knows.
 priv const FIND_IDS_MS: u64 = 1_000
 /// The leader looks this soon for a topic that did not exist.
@@ -48,6 +53,10 @@ struct Subscription {
     /// The name that stays the same after a restart.
     instance_id: Option<str>,
     topics: Vec<str>,
+    /// Only for `CooperativeSticky`: the partitions that it reads during the join.
+    owned: Vec<MemberTopic> = [],
+    /// The generation of `owned`.
+    generation: i32 = NO_GENERATION,
 }
 
 /// The answer to JoinGroup.
@@ -58,6 +67,8 @@ struct Joined {
     id: str,
     /// The leader came back after a restart, and the members keep their partitions.
     keeps_partitions: bool,
+    /// How the leader shares the partitions.
+    assignor: Assignor,
     /// All members if this one is the leader. If not, it is empty.
     members: Vec<Subscription>,
 }
@@ -82,6 +93,9 @@ priv fn write_join_group(
     topics: [str],
     instance_id: Option<str> = .None,
     session_ms: i32 = SESSION_MS,
+    assignors: [Assignor] = [.Range],
+    owned: [MemberTopic] = [],
+    generation: i32 = NO_GENERATION,
 ) {
     write_bytes(mut w, group)
     write_i32(mut w, session_ms)
@@ -89,10 +103,15 @@ priv fn write_join_group(
     write_bytes(mut w, member_id)
     write_nullable(mut w, instance_id)
     write_bytes(mut w, GROUP_TYPE)
-    write_len(mut w, 1)
-    write_bytes(mut w, RANGE)
-    write_bytes(mut w, subscription_of(topics))
-    write_no_tags(mut w)
+    write_len(mut w, assignors.len())
+    for a in assignors {
+        write_bytes(mut w, a.name())
+        write_bytes(mut w, match a {
+            .Range => subscription_of(topics),
+            .CooperativeSticky => subscription_with(topics, owned, generation),
+        })
+        write_no_tags(mut w)
+    }
     write_null(mut w) // reason
     write_no_tags(mut w)
 }
@@ -107,13 +126,49 @@ priv fn subscription_of(topics: [str]) -> Vec<u8> {
     w.into_vec()
 }
 
+/// ConsumerProtocolSubscription, v2.
+priv fn subscription_with(topics: [str], owned: [MemberTopic], generation: i32) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    write_i16(mut w, 2)
+    write_i32(mut w, topics.len().to_i32())
+    for t in topics { write_classic_string(mut w, t) }
+    // Older Java consumers read the generation only here.
+    write_i32(mut w, 4)
+    write_i32(mut w, generation)
+    write_member_topics(mut w, owned)
+    write_i32(mut w, generation)
+    w.into_vec()
+}
+
+priv fn write_member_topics(mut w: std.bytes.Bytes, topics: [MemberTopic]) {
+    write_i32(mut w, topics.len().to_i32())
+    for t in topics {
+        write_classic_string(mut w, t.topic)
+        write_i32(mut w, t.partitions.len().to_i32())
+        for p in t.partitions { write_i32(mut w, p) }
+    }
+}
+
+/// The name that Java consumers use too.
+priv fn Assignor.name(a: Assignor) -> str {
+    match a {
+        .Range => "range",
+        .CooperativeSticky => "cooperative-sticky",
+    }
+}
+
+priv fn assignor_of(name: Option<str>) -> Option<Assignor> {
+    for a in [Assignor.Range, .CooperativeSticky] { if name == .Some(a.name()) { return .Some(a) } }
+    .None
+}
+
 priv fn decode_join_group(frame: [u8]) -> Joined fails { Error } {
     let r = std.bytes.Reader.new(frame)
     skip_header(mut r)?
     let error_code = read_i16(mut r)?
     let generation = read_i32(mut r)?
     let _type = read_nullable_string(frame, mut r)?
-    let protocol = read_nullable_string(frame, mut r)?
+    let assignor = assignor_of(read_nullable_string(frame, mut r)?)
     let leader = read_string(frame, mut r)?
     let keeps_partitions = read_u8(mut r)? != 0
     let id = read_string(frame, mut r)?
@@ -123,27 +178,66 @@ priv fn decode_join_group(frame: [u8]) -> Joined fails { Error } {
         let instance_id = read_nullable_string(frame, mut r)?
         let span = read_span(mut r, read_len(mut r)?)?
         skip_tags(mut r)?
-        let topics = decode_subscription(frame[span.from..span.to])?
-        members.push(Subscription { id: move member_id, instance_id: move instance_id, topics: move topics })
+        let data = frame[span.from..span.to]
+        let topics = decode_subscription(data)?
+        let m = Subscription { id: move member_id, instance_id: move instance_id, topics: move topics }
+        if assignor == .Some(.CooperativeSticky) {
+            let (owned, generation) = decode_owned(data)?
+            m.owned = move owned
+            m.generation = generation
+        }
+        members.push(move m)
     }
     skip_tags(mut r)?
     if !r.is_empty() { fail .Malformed }
     if error_code == 0 {
-        if generation <= JOIN || id.is_empty() || protocol != .Some(RANGE) { fail .Malformed }
+        if generation <= JOIN || id.is_empty() || assignor is .None { fail .Malformed }
         // Only the leader gets the members, and it is one of them.
         let has_me = members.find_index({ m => m.id == id }) is .Some(_)
         if has_me != (leader == id) || (leader != id && !members.is_empty()) { fail .Malformed }
     }
-    Joined { error_code, generation, id: move id, keeps_partitions, members: move members }
+    let assignor = assignor ?? .Range
+    Joined { error_code, generation, id: move id, keeps_partitions, assignor, members: move members }
 }
 
-/// The topics in a ConsumerProtocolSubscription. All versions start with them, and the leader does not need the rest.
+/// The topics in a ConsumerProtocolSubscription. All versions start with them, and with `Range`, the leader does not
+/// need the rest.
 priv fn decode_subscription(data: [u8]) -> Vec<str> fails { Error } {
     let r = std.bytes.Reader.new(data)
     if read_i16(mut r)? < 0 { fail .Malformed }
     let topics: Vec<str> = []
     for _ in 0..read_count(mut r)? { topics.push(read_classic_string(data, mut r)?) }
     topics
+}
+
+/// The partitions that the member reads, and their generation. Version 1 does not have the generation, but Java and
+/// librdkafka write it into the user data.
+priv fn decode_owned(data: [u8]) -> (Vec<MemberTopic>, i32) fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    let version = read_i16(mut r)?
+    for _ in 0..read_count(mut r)? { let _ = read_classic_string(data, mut r)? }
+    let length = read_i32(mut r)?
+    if length < -1 { fail .Malformed }
+    let generation = NO_GENERATION
+    if length == 4 {
+        generation = read_i32(mut r)?
+    } else if length > 0 {
+        let _ = read_span(mut r, length.to_u64())?
+    }
+    let owned: Vec<MemberTopic> = []
+    if version < 1 { return (owned, generation) }
+    for _ in 0..read_count(mut r)? {
+        let topic = read_classic_string(data, mut r)?
+        let partitions: Vec<i32> = []
+        for _ in 0..read_count(mut r)? { partitions.push(read_i32(mut r)?) }
+        owned.push(MemberTopic { topic: move topic, partitions: move partitions })
+    }
+    if version >= 2 {
+        let newest = read_i32(mut r)?
+        // Same as in Java.
+        if newest >= 0 { generation = newest }
+    }
+    (owned, generation)
 }
 
 /// Request body of SyncGroup, v5. Only the leader sends assignments.
@@ -154,13 +248,14 @@ priv fn write_sync_group(
     member_id: str,
     all: [(str, Vec<MemberTopic>)],
     instance_id: Option<str> = .None,
+    assignor: Assignor = .Range,
 ) {
     write_bytes(mut w, group)
     write_i32(mut w, generation)
     write_bytes(mut w, member_id)
     write_nullable(mut w, instance_id)
     write_bytes(mut w, GROUP_TYPE)
-    write_bytes(mut w, RANGE)
+    write_bytes(mut w, assignor.name())
     write_len(mut w, all.len())
     for (id, topics) in all {
         write_bytes(mut w, id)
@@ -174,12 +269,7 @@ priv fn write_sync_group(
 priv fn assignment_of(topics: [MemberTopic]) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
     write_i16(mut w, 0)
-    write_i32(mut w, topics.len().to_i32())
-    for t in topics {
-        write_classic_string(mut w, t.topic)
-        write_i32(mut w, t.partitions.len().to_i32())
-        for p in t.partitions { write_i32(mut w, p) }
-    }
+    write_member_topics(mut w, topics)
     write_i32(mut w, -1) // no user data
     w.into_vec()
 }
@@ -312,20 +402,27 @@ fn Consumer.choose_way(mut c: Consumer, until: u64)
     c.member = if is_classic { Member.new_classic(instance_id) } else { Member.new(instance_id)? }
 }
 
-/// The next step to join the group in the old way. Returns if it must wait for the other members. Call it again later.
-fn Consumer.join(mut c: Consumer, until: u64) -> bool
+/// Only with `CooperativeSticky`, a member keeps its partitions while the group changes. If it can also use `Range`, it
+/// must give them back first, as Java consumers do, because the group can choose `Range`.
+fn Consumer.cooperates(c: Consumer) -> bool { c.member.is_classic && !c.assignors.contains(.Range) }
+
+/// The group changes, and this member is still in it and reads its partitions.
+fn Consumer.joins_again(c: Consumer) -> bool { c.cooperates() && c.member.must_join && c.member.epoch > JOIN }
+
+/// The next step to join the group in the old way. Returns if it must wait for the other members. Call it again later,
+/// or use `wait_here_until`.
+fn Consumer.join(mut c: Consumer, until: u64, wait_here_until: u64 = 0) -> bool
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     if c.joining is .None {
-        c.member.leave_generation()
-        c.drop_positions()
+        if !c.joins_again() { c.leave_generation() }
         c.send_join(until)?
     }
     let .Some(joining) = c.joining else { fail .Closed }
     let .Some(i) = c.cluster.waiting() else { fail .Closed }
     let is_new = c.member.waits_for_id()
-    let wait_until = if is_new { joining.sent.deadline } else { std.sys.Clock.now() }
+    let wait_until = if is_new { joining.sent.deadline } else { std.num.max(wait_here_until, std.sys.Clock.now()) }
     let end = if is_new { joining.sent.deadline } else { until }
     let answer: Result<Option<Vec<u8>>, Error> = try {
         .Ok(c.cluster.peers[i].conn.receive_until(joining.sent, wait_until, end)?)
@@ -352,6 +449,48 @@ fn Consumer.join(mut c: Consumer, until: u64) -> bool
     false
 }
 
+/// The member gives back all partitions, and it must join again.
+priv fn Consumer.leave_generation(mut c: Consumer) {
+    c.member.leave_generation()
+    c.drop_positions()
+}
+
+/// For a request of a member that must join again. Kafka takes its offsets while it waits for the other members. But after
+/// its answer, it needs the new generation, and the leader must share the partitions first. So this does the next steps
+/// of the join, also the first one, because the connection of a join can break. But it does not give partitions back:
+/// only `poll` does this.
+fn Consumer.continue_join(mut c: Consumer, until: u64, waits: bool)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    while c.joins_again() {
+        let is_sync = c.joining is .Some(joining) && joining.generation != JOIN
+        let wait_until = if waits && is_sync { until } else { 0 }
+        let must_wait = c.join(until, wait_until) catch { e => {
+            // The group changes one more time. Kafka takes offsets with the generation that we have now.
+            if e == .Broker(REBALANCE_IN_PROGRESS) { return }
+            // The group has another generation without this member.
+            if e == .Broker(ILLEGAL_GENERATION) { c.member.must_join = false }
+            // The member left the group. The next `commit` must not say that everything is saved.
+            if e == .Broker(INCONSISTENT_GROUP_PROTOCOL) { c.removed = .Some(e) }
+            fail e
+        } }
+        if must_wait { return }
+    }
+}
+
+/// The partitions that this consumer reads.
+priv fn Consumer.owned_topics(c: Consumer) -> Vec<MemberTopic> {
+    let all: Vec<MemberTopic> = []
+    for p in c.positions {
+        match all.find_index({ t => t.topic == p.topic.name }) {
+            .Some(i) => all[i].partitions.push(p.partition),
+            .None => all.push(MemberTopic { topic: p.topic.name.clone(), partitions: [p.partition] }),
+        }
+    }
+    all
+}
+
 /// The wait for other members is not a part of a problem with Kafka, so `poll` can report the problem later. If the
 /// wait ended with an error, this is so only one time, because Kafka can also be slow, and only if `poll` would fail
 /// now. So a fast error before the long wait does not count as this one time.
@@ -375,7 +514,15 @@ priv fn Consumer.send_join(mut c: Consumer, until: u64)
     fails { Error }
 {
     let w = std.bytes.Bytes.new()
-    write_join_group(mut w, c.group.clone() ?? "", c.member.id, c.topic_names(), c.member.instance_id, c.session_ms)
+    let generation = if c.member.epoch > JOIN { c.member.epoch } else { NO_GENERATION }
+    // The join before this one has no answer, and the leader can have taken a partition away that is gone now, for example
+    // because its topic was created again.
+    if !c.member.claimed.is_empty() { c.member.gives_back = true }
+    c.member.claimed = c.owned_topics()
+    write_join_group(
+        mut w, c.group.clone() ?? "", c.member.id, c.topic_names(), c.member.instance_id, c.session_ms, c.assignors,
+        c.member.claimed, generation,
+    )
     c.send_and_wait(JOIN_GROUP, 9, w, JOIN, until)?
     c.member.is_joining = c.member.id.is_empty() && c.member.instance_id is .Some(_)
 }
@@ -416,18 +563,27 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until:
         if !c.member.id.is_empty() { c.leave_once(end_of_try(until), true) ?? () }
         c.only_classic = false
         c.member.id = ""
+        c.leave_generation()
     }
     c.forgive_wait(joining, joined.error_code == 0)
     if joined.error_code != 0 { fail .Broker(joined.error_code) }
+    if !c.assignors.contains(joined.assignor) { fail .Malformed }
     c.member.id = joined.id.clone()
+    // It still has its partitions, and Kafka knows only the new generation now.
+    if c.member.epoch > JOIN { c.member.epoch = joined.generation }
     c.sizes = []
+    c.holds_back = false
     let all: Vec<(str, Vec<MemberTopic>)> = []
     if !joined.members.is_empty() {
         // This member is the leader.
         c.sizes = c.topic_sizes(topics_of(joined.members), until)?
         c.look_at_sizes_later()
         if !joined.keeps_partitions {
-            all = assign_ranges(joined.members, c.sizes)
+            all = match joined.assignor {
+                .Range => assign_ranges(joined.members, c.sizes),
+                .CooperativeSticky => assign_sticky(joined.members, c.sizes),
+            }
+            c.holds_back = count_shared(all) < count_all(c.sizes)
         } else if c.has_old_assignment(joined.members, until)? {
             // A join of the leader with its ID starts the change for all members.
             c.send_join(until)?
@@ -435,7 +591,9 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until:
         }
     }
     let w = std.bytes.Bytes.new()
-    write_sync_group(mut w, c.group.clone() ?? "", joined.generation, joined.id, all, c.member.instance_id)
+    write_sync_group(
+        mut w, c.group.clone() ?? "", joined.generation, joined.id, all, c.member.instance_id, joined.assignor,
+    )
     c.send_and_wait(SYNC_GROUP, 5, w, joined.generation, until)?
 }
 
@@ -466,6 +624,23 @@ fn Consumer.use_sync(mut c: Consumer, frame: [u8], joining: Joining) fails { Err
     let named = decode_sync_group(frame)?
     let topics = c.topic_names()
     named.retain { t => topics.contains(t.topic) }
+    // What it already reads, if the leader did not take it away. `find_ids` adds the new partitions.
+    c.member.assigned = []
+    for p in c.positions {
+        if named.find_index({ t => t.topic == p.topic.name && t.partitions.contains(p.partition) }) is .Some(_) {
+            c.member.assigned.push(key_of(p))
+        }
+    }
+    // The positions do not show it if the topic was created again in the meantime.
+    c.member.gives_back = false
+    for t in c.member.claimed {
+        for p in t.partitions {
+            let is_named = named.find_index({ n => n.topic == t.topic && n.partitions.contains(p) }) is .Some(_)
+            if !is_named { c.member.gives_back = true }
+        }
+    }
+    c.member.claimed = []
+    c.member.must_join = false
     c.member.named = move named
     c.member.find_ids_at = 0
     c.member.epoch = joining.generation
@@ -503,7 +678,20 @@ fn Consumer.look_at_sizes_later(mut c: Consumer) needs { std.sys.Clock } {
     c.sizes_valid_until = deadline_after(if is_missing { MISSING_TOPIC_MS } else { METADATA_MAX_AGE_MS })
 }
 
-/// If a topic has more partitions now, the leader must join again. Then Kafka asks all members to join.
+priv fn count_shared(all: [(str, Vec<MemberTopic>)]) -> u64 {
+    let count: u64 = 0
+    for (_, topics) in all { for t in topics { count += t.partitions.len() } }
+    count
+}
+
+priv fn count_all(sizes: [TopicSize]) -> u64 {
+    let count: u64 = 0
+    for s in sizes { count += s.size }
+    count
+}
+
+/// The leader starts a change if a topic has more partitions now, or if nobody got the partitions that it held back.
+/// Their old member can have crashed, and with an instance ID, it comes back without a change of the group.
 fn Consumer.check_sizes(mut c: Consumer, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -511,6 +699,6 @@ fn Consumer.check_sizes(mut c: Consumer, until: u64)
     if std.sys.Clock.now() < c.sizes_valid_until { return }
     let names: Vec<str> = []
     for s in c.sizes { names.push(s.topic.clone()) }
-    if c.topic_sizes(names, until)? != c.sizes { c.member.must_join = true }
+    if c.topic_sizes(names, until)? != c.sizes || c.holds_back { c.member.must_join = true }
     c.look_at_sizes_later()
 }

@@ -285,13 +285,14 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
   partitions, it waits only 5 minutes for the next `poll`, and then it removes the consumer.
 - If `commit` or `keep_alive` fails with `Broker(22)`, `Broker(25)`, `Broker(27)`, `Broker(69)` or `Broker(110)`, the
   consumer lost its place in the group. Other consumers usually get the records since the last `commit` again. Both
-  functions fail until you call `poll`, which joins the group again.
+  functions fail until you call `poll`, which joins the group again. Only with `CooperativeSticky`, `Broker(27)` means
+  something else, see below.
 - `close` leaves the group, and the other consumers get the partitions soon. After a crash, this takes
   as long as Kafka waits for a silent consumer.
 - With `instance_id`, a consumer keeps its partitions during a restart, see below.
 - Consumers with and without `share_partitions` cannot use the same group at the same time. Java consumers can be in
-  the group, also with their default settings. But if somebody changed their `partition.assignment.strategy` and it does
-  not have the `RangeAssignor`, `open` or `poll` can fail with `Broker(23)`.
+  the group, also with their default settings. But if somebody changed their `partition.assignment.strategy`, it must
+  have one of the `assignors` of our consumer, see below. If not, `open` or `poll` can fail with `Broker(23)`.
 
 Kafka 4.0 has a new way to share partitions (KIP-848), and the consumer uses it if the cluster has it. With older
 versions, and if the feature `group.version` is 0, it uses the old way, which Java calls `classic`. Your code is the same,
@@ -299,7 +300,7 @@ but the old way has some differences:
 
 - If a consumer comes or goes, all consumers of the group give back all partitions, and get new ones after all of them
   called `poll`. So one slow consumer stops the others, for at most 5 minutes. In the new way, only the partitions that
-  move stop.
+  move stop. The old way can do this too, see the next section.
 - `open` returns before the consumer has partitions. Then `poll` returns nothing until they come. For the first consumer
   of a group, this takes 3 seconds by default.
 - If a topic gets more partitions, the group finds them after at most 5 minutes.
@@ -309,6 +310,37 @@ but the old way has some differences:
 - On Kafka 4, somebody can forbid groups with both ways (`group.consumer.migration.policy` of the brokers). Then a
   consumer also uses the old way while the group has consumers in the old way. If the group already has the new way, a
   consumer that is still in the old way gets `Broker(23)` one time, and then `poll` joins in the new way.
+
+### Read on while the group changes
+
+In the old way, the consumers can keep their partitions while the group changes (`CooperativeStickyAssignor` in Java,
+KIP-429). Then only the partitions that move stop for a moment:
+
+```blood
+let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
+    hosts: ["localhost:9092"],
+    topics: [kafka.ConsumerTopic { name: "events" }],
+    start: .Earliest,
+    group: .Some("my-group"),
+    share_partitions: true,
+    assignors: [.CooperativeSticky],
+})?
+```
+
+- All consumers of a group need the same setting. To change a group that runs with the default `[.Range]`, restart all
+  consumers two times, one after the other: first with `[.CooperativeSticky, .Range]`, and then with
+  `[.CooperativeSticky]`. Java consumers can be in the group, and need the same two restarts.
+- Until all consumers have only `CooperativeSticky`, the ones that also have `Range` still give back all partitions.
+- A partition that moves has no consumer until the old one called `poll`.
+- `commit` works during the change. But it can wait for the consumer that shares the partitions, until this one calls
+  `poll`, `commit` or `keep_alive`. So do not use two consumers of one group in the same thread. If this takes too long,
+  it fails, for example with `Broker(27)` or `TimedOut`. Then the consumer can still have its partitions: call `commit`
+  again, or go on with the next `poll`, use its records too, and then call `commit`.
+- Kafka does not remove a consumer that calls only `keep_alive` for a long time. But the partitions that it must give
+  back have no consumer until its next `poll`.
+- If the group cannot use `CooperativeSticky` any more, `commit` and `keep_alive` can also fail with `Broker(23)`. Then the
+  consumer left the group, and the next `poll` joins it again, if possible.
+- The new way of Kafka 4 does not use this setting, because there, consumers always read on.
 
 ### Restart a consumer without a change of the group
 
@@ -330,6 +362,9 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
   partitions, and the others do not notice it. Until then, nobody reads these partitions.
 - The time is 45 seconds by default. In the new way of Kafka 4, it is the setting `consumer.session.timeout.ms` of the
   group, see "Settings of a group". In the old way, it is `session_timeout_ms` in the config of the consumer.
+- With `CooperativeSticky`, `close` leaves the group if the group changes and this consumer perhaps must give back
+  partitions. If the consumer crashes at such a moment and comes back in time, a few partitions can have no consumer for
+  some minutes. If the consumer that shares the partitions is a Java one, this can take until the next change of the group.
 - If the consumer does not come back soon, use `close_and_leave`. Then the others get the partitions at once. Use it
   also before you open the consumer again with other `topics`: in the old way, Kafka does not see this change.
 - After a crash, the new way of Kafka 4 needs the same time until the ID is free. Until then, `open` tries again, and
@@ -460,7 +495,8 @@ pub fn main()
 - Consumers of the results must read only committed records, as for all transactions.
 - With `share_partitions`, some programs can share the work. Each one needs its own `transactional_id`.
   `commit_with_offsets` fails with `Broker(22)`, `Broker(25)`, `Broker(27)`, `Broker(69)` or `Broker(110)` if another program
-  has some of the partitions now. Then `abort` and go on as in the example.
+  has some of the partitions now. Then `abort` and go on as in the example. With `CooperativeSticky`, `Broker(27)` means
+  that the change of the group is not done. Do the same.
 - If a program stops in the middle of `commit_with_offsets`, the next consumer of its partitions waits until
   the transaction ends. A new producer with the same `transactional_id` ends it at once. If there is none,
   Kafka does it after `transaction_timeout_ms`. If this takes longer than `connection.timeout_ms`, `open` or
