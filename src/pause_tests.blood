@@ -1,0 +1,306 @@
+/// `Consumer.pause` and `Consumer.resume`. Topic "t", as in `consumer_tests.blood`.
+namespace kafka
+
+priv fn paused_in(c: Consumer) -> Vec<i32> {
+    let all: Vec<i32> = []
+    for p in c.partitions() { if p.is_paused { all.push(p.partition) } }
+    all
+}
+
+priv fn pause_error(mut c: Consumer, topic: str, partition: i32, resumes: bool) -> Option<Error> {
+    try {
+        if resumes { c.resume(topic, partition)? } else { c.pause(topic, partition)? }
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "poll does not read a paused partition, and resume goes on at the same place" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        c.positions[1].leader = 1
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        c.pause("t", 1)?
+        assert paused_in(c) == [1]
+        one.answer(fetched([(0, 0, records_from(10, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+        assert one.requests()? == [(FETCH, fetch_of([(0, 10)], 500))]
+        // Two times is the same as one time.
+        c.pause("t", 1)?
+        c.resume("t", 1)?
+        c.resume("t", 1)?
+        assert paused_in(c) == []
+        one.answer(fetched([(1, 0, records_from(20, 1)?), (0, 0, [])]))
+        assert poll_summary(mut c) == .Ok([(1, 20, 1)])
+        assert one.requests()? == [(FETCH, fetch_of([(1, 20), (0, 11)], 500))]
+
+        for resumes in [true, false] {
+            assert pause_error(mut c, "t", 2, resumes) == .Some(.InvalidInput)
+            assert pause_error(mut c, "u", 0, resumes) == .Some(.InvalidInput)
+        }
+        // A broker that sends records without a question.
+        c.pause("t", 1)?
+        one.answer(fetched([(0, 0, []), (1, 0, records_from(21, 1)?)]))
+        assert poll_summary(mut c) == .Err(.Malformed) && c.positions[1].offset == 21
+    }
+}
+
+test "poll waits if all partitions are paused" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for shares in [false, true] {
+            let c = if shares { classic(2, [0, 1]) } else { consumer(.Fail, .None) }
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            for p in 0..2i32 { c.pause("t", p)? }
+            let start = std.sys.Clock.now()
+            if shares {
+                // It stays in the group.
+                c.member.heartbeat_at = 200_000_000
+                one.answer(classic_code(0))
+            } else {
+                // It still looks for new partitions.
+                c.valid_until = 200_000_000
+                one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            }
+            assert poll_summary(mut c) == .Ok([]) && ms_since(start) == 500
+            assert keys_of(one)? == [if shares { CLASSIC_HEARTBEAT } else { METADATA }] && paused_in(c) == [0, 1]
+            c.member.id = ""
+        }
+    }
+}
+
+test "the leader of a paused partition does not matter" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for problem in ["it is down", "it is not known", "it is free, and the other one not"] {
+            let c = consumer(.Fail, .None)
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            c.pause("t", 1)?
+            if problem == "it is not known" { c.positions[1].leader = -1 }
+            if problem == "it is free, and the other one not" {
+                let two = fake_broker(mut c.cluster, 2)?
+                defer two.close()
+                c.cluster.peers[0].conn.be_quiet(60_000)
+                let start = std.sys.Clock.now()
+                assert poll_summary(mut c) == .Ok([]) && ms_since(start) == 500
+                assert one.requests()?.is_empty() && two.requests()?.is_empty()
+            } else {
+                one.answer(fetched([(0, 0, records_from(10, 1)?)]))
+                assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+                assert c.stats.problems == 0 && keys_of(one)? == [FETCH]
+            }
+        }
+    }
+}
+
+test "poll does not ask for new leaders again and again because of a paused partition" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for is_paused in [false, true] {
+            let c = consumer(.Fail, .None)
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut c.cluster, 2)?
+            defer two.close()
+            // This leader refused the last request, and does not read requests now.
+            c.positions[1].refused = true
+            c.cluster.peers[1].conn.be_quiet(60_000)
+            if is_paused { c.pause("t", 1)? }
+            c.valid_until = 0
+            one.answer(fetched([(0, 0, records_from(10, 1)?)]))
+            one.answer(metadata_with(TOPIC_ID, [1, 2]))
+            one.answer(fetched([(0, 0, [])]))
+            assert poll_summary(mut c) == .Ok([(0, 10, 1)]) && keys_of(one)? == [FETCH, METADATA, FETCH]
+            assert (c.valid_until > deadline_after(60_000)) == is_paused
+        }
+    }
+}
+
+test "resume looks for the new leader of a partition at once" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (is_paused, refused) in [(true, true), (true, false), (false, true)] {
+            let c = consumer(.Fail, .None)
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut c.cluster, 2)?
+            defer two.close()
+            // The old leader does not read requests now.
+            c.cluster.peers[1].conn.be_quiet(60_000)
+            if is_paused { c.pause("t", 1)? }
+            c.positions[1].refused = refused
+            c.resume("t", 1)?
+            one.answer(fetched([(0, 0, [])]))
+            if is_paused && refused {
+                one.answer(metadata_with(TOPIC_ID, [1, 1]))
+                one.answer(fetched([(0, 0, []), (1, 0, records_from(20, 1)?)]))
+                assert poll_summary(mut c) == .Ok([(1, 20, 1)]) && keys_of(one)? == [FETCH, METADATA, FETCH]
+            } else {
+                assert poll_summary(mut c) == .Ok([]) && keys_of(one)? == [FETCH]
+            }
+        }
+    }
+}
+
+test "seek_all also asks a leader that has only paused partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        c.pause("t", 1)?
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 40)]))
+        two.answer(offsets_answer(LIST_OFFSETS, [(1, 0, 50)]))
+        assert seek_all_error(mut c, .Latest) is .None && next_offsets(c) == (40, 50)
+    }
+}
+
+test "after a problem with one partition, pause it and read the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for paused in [1i32, 0] {
+            let c = consumer(.Fail, .None)
+            defer c.close()
+            c.positions[1].leader = 1
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, damaged(20)?)]))
+            assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+            c.pause("t", paused)?
+            if paused == 1 {
+                one.answer(fetched([(0, 0, records_from(11, 1)?)]))
+                assert poll_summary(mut c) == .Ok([(0, 11, 1)])
+            } else {
+                // The problem is in the other one.
+                assert poll_error(mut c) == in_partition(.BadCrc, 1, 20)
+            }
+        }
+    }
+}
+
+test "a paused partition without an offset" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for start in [Start.Fail, .Earliest] {
+            let c = consumer(start, .None)
+            defer c.close()
+            for p in mut c.positions { p.leader = 1 }
+            c.positions[1].offset = NO_OFFSET
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            c.pause("t", 1)?
+            one.answer(fetched([(0, 0, records_from(10, 1)?)]))
+            assert poll_summary(mut c) == .Ok([(0, 10, 1)]) && keys_of(one)? == [FETCH] && c.problem is .None
+            // The same leader needs to find the other one.
+            c.positions[0].offset = NO_OFFSET
+            if start == .Earliest {
+                one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 3)]))
+                one.answer(fetched([(0, 0, [])]))
+                assert poll_summary(mut c) == .Ok([]) && next_offsets(c) == (3, NO_OFFSET)
+                assert one.requests()?[0] == (LIST_OFFSETS, list_of([(0, FIRST_OFFSET)]))
+            }
+            // `seek_all` is for all.
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 40), (1, 0, 50)]))
+            assert seek_all_error(mut c, .Latest) is .None && next_offsets(c) == (40, 50) && paused_in(c) == [1]
+        }
+    }
+}
+
+test "poll says after resume that records are lost" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = consumer(.Fail, .None)
+        defer c.close()
+        c.positions[1].leader = 1
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        c.positions[1].lost = .Some(EpochEnd { epoch: 1, offset: 15 })
+        c.pause("t", 1)?
+        one.answer(fetched([(0, 0, [])]))
+        assert poll_summary(mut c) == .Ok([]) && c.positions[1].offset == 20
+        c.resume("t", 1)?
+        one.answer(fetched([(0, 0, [])]))
+        assert poll_error(mut c) == in_partition(.LostRecords, 1, 15)
+    }
+}
+
+test "a pause does not end the time for a leader that can be an old one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = one_partition(.None)
+        defer c.close()
+        c.positions[0].leader_epoch = 5
+        c.positions[0].epoch = 6
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+        one.answer(metadata_epochs([(1, 5)]))
+        one.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])]))
+        assert poll_summary(mut c) == .Err(.Broker(UNKNOWN_LEADER_EPOCH))
+        c.pause("t", 0)?
+        std.sim.Env.advance(std.time.millis(5_000))
+        c.valid_until = 0
+        one.answer(metadata_epochs([(1, 5)]))
+        assert poll_summary(mut c) == .Ok([])
+        // Now this leader has the offset.
+        c.resume("t", 0)?
+        one.answer(fetched([(0, 0, in_epoch(6, records_from(10, 1)?))]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+    }
+}
+
+test "commit saves the position of a paused partition" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(2, [0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(fetched([(0, 0, records_from(10, 3)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 3)])
+        // The program used only the first record.
+        c.seek("t", 0, 11)?
+        c.pause("t", 0)?
+        one.answer(metadata_with(TOPIC_ID, [1]))
+        one.answer(offsets_answer(OFFSET_COMMIT, [(0, 0, 0)]))
+        assert commit_error(mut c) is .None && c.positions[0].saved == 11 && paused_in(c) == [0]
+        c.member.id = ""
+    }
+}
+
+test "only a partition that stays is still paused after a change of the group" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for cooperates in [false, true] {
+            let c = if cooperates { changing(2, [0, 1]) } else { classic(2, [0, 1]) }
+            defer c.close()
+            c.limits.max_wait_ms = 0
+            c.member.must_join = true
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let own = second_connection(mut c.cluster, 1)?
+            defer own.close()
+            for p in 0..2i32 { c.pause("t", p)? }
+            own.answer(if cooperates { ready(3) } else { follows(3) })
+            own.answer(sync_answer(0, [1]))
+            if !cooperates {
+                one.answer(metadata_with(TOPIC_ID, [1, 1]))
+                own.answer(offsets_answer(OFFSET_FETCH, [(1, 0, 30)]))
+                one.answer(fetched([(1, 0, records_from(30, 1)?)]))
+            }
+            assert poll_summary(mut c) == (if cooperates { .Ok([]) } else { .Ok([(1, 30, 1)]) })
+            assert c.partitions().len() == 1 && paused_in(c) == (if cooperates { [1i32].to_vec() } else { Vec.new<i32>() })
+            c.member.id = ""
+        }
+        // The topic is created again.
+        let c = one_partition(.None)
+        defer c.close()
+        c.pause("t", 0)?
+        c.next_metadata = .Some(topic_with([1])?)
+        if c.next_metadata.take() is .Some(m) {
+            m.topics[0].topic.id = b"fedcba9876543210"
+            c.next_metadata = .Some(move m)
+        }
+        c.use_next_metadata()
+        assert paused_in(c) == [] && changes_of(mut c) == [(0, .Lost), (0, .Added)]
+    }
+}

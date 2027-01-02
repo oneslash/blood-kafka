@@ -261,6 +261,40 @@ pub fn main()
 - If one batch needs more than 64 MiB after decompression, `poll` fails with `TooLarge`. Then use a
   higher `max_records_bytes`.
 
+### Pause a partition
+
+If you cannot take more records of one partition now, for example because its work is slow, pause it. The other partitions
+go on, and the consumer stays in its group:
+
+```blood
+let paused: Vec<(str, i32)> = []
+for p in consumer.poll()? {
+    // `poll` can return a partition two times. These are the later records of a partition that we paused here.
+    let key = (p.topic.clone(), p.partition)
+    if paused.contains(key) { continue }
+    if has_space(p.partition) {
+        work_on(p)
+    } else {
+        // `poll` returns these records again after `resume`.
+        consumer.seek(p.topic, p.partition, p.records.record(0).offset)?
+        consumer.pause(p.topic, p.partition)?
+        paused.push(key)
+    }
+}
+consumer.commit()?
+for p in consumer.partitions() {
+    if p.is_paused && has_space(p.partition) { consumer.resume(p.topic, p.partition)? }
+}
+```
+
+- Call `poll` again and again, also if all partitions are paused. Then it waits for `limits.max_wait_ms` and returns no
+  records, and the consumer stays in its group.
+- `commit` also saves the position of a paused partition.
+- You can also pause a partition that has a problem, for example a damaged batch. Then `poll` does not fail because of it,
+  and reads the others.
+- If the consumer gets a partition, it is not paused, also if the consumer had it before. In the old way, without
+  `CooperativeSticky`, this is so after each change of the group. `take_changes` shows it.
+
 ## Share the partitions of a group
 
 With `share_partitions: true`, Kafka shares all partitions of the topics between the consumers of the

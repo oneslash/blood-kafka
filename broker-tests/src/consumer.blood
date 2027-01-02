@@ -15,6 +15,8 @@ priv fn test_consumer(mut c: kafka.Connection)
     passed("the consumer uses offsets that Java saved")
     partitions_take_turns(mut c)?
     passed("large batches in one partition do not stop the other partition")
+    paused_partitions()?
+    passed("the consumer does not read a paused partition, and resume loses no record")
     quiet_broker(mut c)?
     passed("a broker without records does not slow down the other broker")
     idle_connection()?
@@ -214,6 +216,28 @@ priv fn partitions_take_turns(mut c: kafka.Connection)
     }
     // The metadata has the partitions in any order, so each of them can be the first one.
     assert turns == [0, 1, 0, 1, 0, 1] || turns == [1, 0, 1, 0, 1, 0]
+}
+
+/// The topic of `partitions_take_turns`, with 3 records in each partition.
+priv fn paused_partitions()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error, kafka.PollError }
+{
+    let consumer = open("turns", "paused", .Earliest, kafka.FetchLimits {})?
+    defer consumer.close()
+    consumer.pause("turns", 0)?
+    assert read(mut consumer, 3)? == ["0", "1", "2"]
+    for p in consumer.partitions() {
+        assert p.is_paused == (p.partition == 0) && p.offset == .Some(if p.partition == 0 { 0 } else { 3 })
+    }
+    consumer.pause("turns", 1)?
+    let before = std.sys.Clock.now()
+    for _ in 0..4 { assert consumer.poll()?.is_empty() }
+    // Each one waits for 0.5 seconds.
+    assert std.sys.Clock.now() - before > SECOND
+    consumer.commit()?
+    consumer.resume("turns", 0)?
+    assert read(mut consumer, 3)? == ["0", "1", "2"]
 }
 
 priv fn quiet_broker(mut c: kafka.Connection)
