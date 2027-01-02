@@ -431,20 +431,28 @@ test "poll does not read a topic that was created again before it has new metada
 test "a problem with a broker does not hide a lost place" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         for code in [FENCED_INSTANCE_ID, UNKNOWN_MEMBER_ID, INCONSISTENT_GROUP_PROTOCOL] {
-            let c = classic(2, [0])
+            // With `Range`, a consumer gives its partitions back before it hears about an inconsistent group.
+            let c = if code == INCONSISTENT_GROUP_PROTOCOL { changing(2, [0]) } else { classic(2, [0]) }
             defer c.close()
             let one = fake_broker(mut c.cluster, 1)?
             defer one.close()
+            let own = second_connection(mut c.cluster, 1)?
+            defer own.close()
+            if code == INCONSISTENT_GROUP_PROTOCOL {
+                // This sends the join.
+                one.answer(nothing_new())
+                assert poll_summary(mut c) == .Ok([])
+            }
             // `poll` returned records of another broker.
             c.problem = .Some(PollError { error: .TimedOut, partition: .None })
             if code == INCONSISTENT_GROUP_PROTOCOL {
-                c.member.must_join = true
-                one.answer(join_refused(code))
-                one.answer(classic_code(0, LEAVE_GROUP))
-                let _ = c.follow_group(deadline_after(1_000)) ?? .None
+                own.answer(join_refused(code))
+                own.answer(classic_code(0, LEAVE_GROUP))
+                c.positions[0].offset = 15
+                assert commit_error(mut c) == .Some(.Broker(code))
             } else {
                 c.member.heartbeat_at = 0
-                one.answer(classic_code(code))
+                own.answer(classic_code(code))
                 assert keep_alive_error(mut c) == .Some(.Broker(code))
             }
             assert c.problem is .None && changes_of(mut c) == [(0, .Lost)]

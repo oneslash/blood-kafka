@@ -1,0 +1,155 @@
+/// Removes members of a group with their instance ID.
+namespace kafka
+
+/// The answer to LeaveGroup, v5.
+priv fn removed(code: i16, members: [(str, i16)]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(b"\x00\x00\x00\x00\x00") // tags, throttle
+    write_i16(mut w, code)
+    write_len(mut w, members.len())
+    for (id, error_code) in members {
+        write_bytes(mut w, "")
+        write_bytes(mut w, id)
+        write_i16(mut w, error_code)
+        write_no_tags(mut w)
+    }
+    write_no_tags(mut w)
+    w.into_vec()
+}
+
+priv fn member_result(id: str, code: i16) -> MemberResult {
+    MemberResult { instance_id: id.clone(), error: if code == 0 { .None } else { .Some(.Broker(code)) } }
+}
+
+priv fn remove_error(mut a: Admin, ids: [str]) -> Option<Error>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    try {
+        let _ = a.remove_members("g", ids)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "remove members with their instance ID" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        one.answer(coordinators([("g", 2, 0)]))
+        // Kafka can send the results in another order.
+        two.answer(removed(0, [("y", 25), ("x", 0)]))
+        assert a.remove_members("g", ["x", "y", "x"])? == [member_result("x", 0), member_result("y", 25), member_result("x", 0)]
+        let reason = b"\x14removed by an admin\x00"
+        let body = b"\x02g\x03\x01\x02x".to_vec()
+        for b in reason { body.push(b) }
+        for b in b"\x01\x02y" { body.push(b) }
+        for b in reason { body.push(b) }
+        body.push(0)
+        assert one.requests()?.len() == 1 && two.requests_with_version()? == [(LEAVE_GROUP, 5, body)]
+
+        assert a.remove_members("g", [])?.is_empty() && remove_error(mut a, ["x", ""]) == .Some(.InvalidInput)
+        assert one.requests()?.is_empty() && two.requests()?.is_empty()
+    }
+}
+
+test "errors when members are removed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        // After -1, 7, 15 and 16, it can be done. So there is no new try.
+        for code in [30i16, 24, UNKNOWN_SERVER_ERROR, REQUEST_TIMED_OUT, COORDINATOR_NOT_AVAILABLE, NOT_COORDINATOR] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(removed(code, []))
+            assert remove_error(mut a, ["x"]) == .Some(.Broker(code)) && one.requests()?.len() == 2
+        }
+        let long = removed(0, [("x", 0), ("y", 0)])
+        long.push(0)
+        for answer in [
+            removed(0, []),
+            removed(0, [("x", 0)]),
+            removed(0, [("x", 0), ("x", 0)]),
+            removed(0, [("x", 0), ("z", 0)]),
+            removed(0, [("x", 0), ("y", 0), ("z", 0)]),
+            long,
+            // Without an instance ID.
+            b"\x00\x00\x00\x00\x00\x00\x00\x03\x01\x00\x00\x00\x00\x01\x02y\x00\x00\x00\x00".to_vec(),
+        ] {
+            one.answer(coordinators([("g", 1, 0)]))
+            one.answer(answer)
+            assert remove_error(mut a, ["x", "y"]) == .Some(.Malformed)
+        }
+        let whole = removed(0, [("x", 0)])
+        for n in 0..whole.len() {
+            let frame = response(1, whole[0..n])[4..].to_vec()
+            let error: Option<Error> = try {
+                let _ = decode_remove_members(["x"], frame)?
+                .None
+            } catch { e => .Some(e) }
+            assert error == .Some(.UnexpectedEof) || error == .Some(.Malformed)
+        }
+    }
+}
+
+test "new tries when members are removed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        // The coordinator is not known, and then it does not have the group yet.
+        let unknown = coordinators([("g", 0, COORDINATOR_NOT_AVAILABLE)])
+        one.answer(unknown)
+        two.answer(unknown)
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(removed(COORDINATOR_LOAD_IN_PROGRESS, []))
+        one.answer(coordinators([("g", 2, 0)]))
+        two.answer(removed(0, [("x", 0)]))
+        assert a.remove_members("g", ["x"])? == [member_result("x", 0)]
+        assert one.requests()?.len() == 4 && two.requests()?.len() == 2
+        // Without time for a new try, the error says why.
+        a.cluster.config.timeout_ms = 90
+        one.answer(coordinators([("g", 1, 0)]))
+        one.answer(removed(COORDINATOR_LOAD_IN_PROGRESS, []))
+        assert remove_error(mut a, ["x"]) == .Some(.Broker(COORDINATOR_LOAD_IN_PROGRESS)) && one.requests()?.len() == 2
+    }
+}
+
+test "a lost answer when members are removed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut a.cluster, 2)?
+        defer two.close()
+        a.cluster.peers[0].conn.timeout_ms = 200
+        one.answer(coordinators([("g", 1, 0)]))
+        two.answer(coordinators([("g", 2, 0)]))
+        two.answer(removed(0, [("x", 0)]))
+        // Kafka can have removed the member, and a new consumer can have its ID now. So there is no second request.
+        assert remove_error(mut a, ["x"]) == .Some(.TimedOut)
+        assert keys_of(one)? == [FIND_COORDINATOR, LEAVE_GROUP] && two.requests()?.is_empty()
+    }
+}
+
+test "a slow answer when members are removed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let a = admin()
+        defer a.close()
+        let one = fake_broker(mut a.cluster, 1)?
+        defer one.close()
+        one.answer(coordinators([("g", 1, 0)]))
+        // There is no second request, so this one can use all the time of the call, which is 1 second.
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 900_000_000 })
+        one.answer(removed(0, [("x", 0)]))
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        assert a.remove_members("g", ["x"])? == [member_result("x", 0)]
+    }
+}

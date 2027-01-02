@@ -1,0 +1,98 @@
+/// Removes members of a group.
+namespace kafka
+
+/// From `Admin.remove_members`.
+@derive(Eq, Show)
+pub struct MemberResult {
+    pub instance_id: str,
+    /// `.None` if Kafka removed the member. `Broker(25)` if the group has no member with this ID, or if there is no such
+    /// group.
+    pub error: Option<Error>,
+}
+
+/// Removes members with an `instance_id` from a group (see `ConsumerConfig.instance_id`), so that the other members get
+/// their partitions at once. Use it if such a consumer does not come back after a crash or after `close`. Without this
+/// call, its partitions have no consumer until the session timeout ends. `describe_groups` shows the IDs.
+///
+/// First stop the consumer. If it still works, it gets `Broker(25)`, and then it joins the group again with its next
+/// `poll`. Other consumers can get the records since its last commit again.
+///
+/// Returns one result for each ID, in the order of `instance_ids`. Fails with `InvalidInput` if an ID is empty.
+///
+/// If the call fails with an error that is not `Broker`, for example `TimedOut` or `Closed`, or with the code -1, 7, 15 or
+/// 16, Kafka can have removed the members, and this function does not send the request again. You can call it again if no
+/// consumer with such an ID started since then. Then `Broker(25)` means that the member is gone.
+pub fn Admin.remove_members(mut a: Admin, group: str, instance_ids: [str]) -> Vec<MemberResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    if instance_ids.find_index({ id => id.is_empty() }) is .Some(_) { fail .InvalidInput }
+    // For the second one, Kafka would say that there is no such member.
+    let ids = without_copies(instance_ids)
+    if ids.is_empty() { return [] }
+    let answers = a.remove_members_until(group, ids, a.until())?
+    let results: Vec<MemberResult> = []
+    for id in instance_ids { for r in answers { if r.instance_id == id { results.push(r.clone()) } } }
+    results
+}
+
+/// Each ID is in the answer one time.
+priv fn Admin.remove_members_until(mut a: Admin, group: str, ids: [str], until: u64) -> Vec<MemberResult>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let last: Option<Error> = .None
+    loop {
+        // All errors here come before the request, so they are safe for a new try.
+        let found: Result<u64, Error> = try { .Ok(a.coordinator_peer(group, until)?) } catch { e => .Err(e) }
+        let problem: Error = match found {
+            .Ok(i) => {
+                a.cluster.peers[i].conn.until = until
+                let done: Result<Vec<MemberResult>, Error> = try {
+                    .Ok(a.cluster.peers[i].conn.remove_members(group, ids)?)
+                } catch { e => .Err(e) }
+                match move done {
+                    .Ok(results) => return results,
+                    // Before the coordinator has all data of the group, it changes nothing.
+                    .Err(e) => if e == .Broker(COORDINATOR_LOAD_IN_PROGRESS) { e } else { fail e },
+                }
+            }
+            .Err(e) => e,
+        }
+        wait_after(mut last, problem, until)?
+    }
+}
+
+/// Request body of LeaveGroup, v5. Without a member ID, Kafka removes the member that has the instance ID now.
+priv fn write_remove_members(mut w: std.bytes.Bytes, group: str, ids: [str]) {
+    write_bytes(mut w, group)
+    write_len(mut w, ids.len())
+    for id in ids {
+        write_bytes(mut w, "")
+        write_bytes(mut w, id)
+        write_bytes(mut w, "removed by an admin") // reason, for the log of the broker
+        write_no_tags(mut w)
+    }
+    write_no_tags(mut w)
+}
+
+priv fn decode_remove_members(ids: [str], frame: [u8]) -> Vec<MemberResult> fails { Error } {
+    let r = std.bytes.Reader.new(frame)
+    skip_header(mut r)?
+    let error_code = read_i16(mut r)?
+    if error_code != 0 { fail .Broker(error_code) }
+    let all: Vec<MemberResult> = []
+    let answered: Vec<str> = []
+    for _ in 0..read_len(mut r)? {
+        skip_nullable(mut r)? // the member ID
+        let instance_id = read_string(frame, mut r)?
+        let code = read_i16(mut r)?
+        skip_tags(mut r)?
+        answered.push(instance_id.clone())
+        all.push(MemberResult { instance_id: move instance_id, error: if code == 0 { .None } else { .Some(.Broker(code)) } })
+    }
+    skip_tags(mut r)?
+    if !r.is_empty() { fail .Malformed }
+    check_names(ids, answered)?
+    all
+}
