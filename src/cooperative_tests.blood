@@ -717,7 +717,7 @@ test "a topic is created again during the change, and its partitions get a consu
 test "a consumer with an instance ID leaves if nobody would get its partitions" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         // What the leader said, and if the consumer waits for it.
-        for (partitions, step) in [([0i32, 1].to_vec(), "shared"), ([0i32].to_vec(), "shared"), ([0i32].to_vec(), "waits"), ([0i32].to_vec(), "broke")] {
+        for (partitions, step) in [([0i32, 1].to_vec(), "shared"), ([0i32].to_vec(), "shared"), (Vec.new<i32>(), "shared"), (Vec.new<i32>(), "broke")] {
             let c = changing(2, [0, 1])
             defer c.close()
             c.member.instance_id = instance()
@@ -734,17 +734,27 @@ test "a consumer with an instance ID leaves if nobody would get its partitions" 
                 c.joining = .None
                 c.cluster.stop_waiting()
                 assert c.joining is .None && c.member.must_leave(false)
+                // The partitions are gone, for example because the topic was created again.
+                c.positions = []
+                assert keep_alive_error(mut c) is .None && c.member.claimed.is_empty() && c.member.must_leave(false)
                 c.member.leave_generation()
                 assert !c.member.must_leave(false)
             }
             if step == "shared" {
                 own.answer(sync_answer(0, partitions))
                 assert keep_alive_error(mut c) is .None && c.joining is .None && c.member.epoch == 3
-                let takes = partitions.len() == 1
+                let takes = partitions.len() < 2
                 assert c.member.must_leave(false) == takes
                 // It must still leave after it gave the partition back, because nobody knows this before the next join.
                 let _ = c.move_partitions(deadline_after(1_000)) ?? ()
                 assert c.member.must_leave(false) == takes && c.member.must_join == takes
+                if partitions.is_empty() {
+                    // The next join says that it has nothing. Only the answer of the leader ends this.
+                    own.answer(ready(4))
+                    assert keep_alive_error(mut c) is .None && c.member.claimed.is_empty() && c.member.must_leave(false)
+                    own.answer(sync_answer(0, []))
+                    assert keep_alive_error(mut c) is .None && c.member.epoch == 4 && !c.member.must_leave(false)
+                }
                 // Kafka does not have it in the group any more.
                 c.member.leave_generation()
                 assert !c.member.must_leave(false)

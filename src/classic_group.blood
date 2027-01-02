@@ -515,6 +515,9 @@ priv fn Consumer.send_join(mut c: Consumer, until: u64)
 {
     let w = std.bytes.Bytes.new()
     let generation = if c.member.epoch > JOIN { c.member.epoch } else { NO_GENERATION }
+    // The join before this one has no answer, and the leader can have taken a partition away that is gone now, for example
+    // because its topic was created again.
+    if !c.member.claimed.is_empty() { c.member.gives_back = true }
     c.member.claimed = c.owned_topics()
     write_join_group(
         mut w, c.group.clone() ?? "", c.member.id, c.topic_names(), c.member.instance_id, c.session_ms, c.assignors,
@@ -675,7 +678,6 @@ fn Consumer.look_at_sizes_later(mut c: Consumer) needs { std.sys.Clock } {
     c.sizes_valid_until = deadline_after(if is_missing { MISSING_TOPIC_MS } else { METADATA_MAX_AGE_MS })
 }
 
-/// If a topic has more partitions now, the leader must join again. Then Kafka asks all members to join.
 priv fn count_shared(all: [(str, Vec<MemberTopic>)]) -> u64 {
     let count: u64 = 0
     for (_, topics) in all { for t in topics { count += t.partitions.len() } }

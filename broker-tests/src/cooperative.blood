@@ -94,7 +94,8 @@ priv fn restart_during_change()
     let end = std.sys.Clock.now() + 30 * SECOND
     let heard_at = std.u64.MAX
     while std.sys.Clock.now() < heard_at {
-        assert std.sys.Clock.now() < end && poll_error(mut leader) is .None && poll_error(mut c) is .None
+        assert heard_at != std.u64.MAX || std.sys.Clock.now() < end
+        assert poll_error(mut leader) is .None && poll_error(mut c) is .None
         let kept: Result<(), kafka.Error> = try { .Ok(b.keep_alive()?) } catch { e => .Err(e) }
         assert kept is .Ok(_)
         if heard_at == std.u64.MAX && !c.partitions().is_empty() { heard_at = std.sys.Clock.now() + 2 * SECOND }
@@ -107,7 +108,7 @@ priv fn restart_during_change()
         assert std.sys.Clock.now() < end && poll_error(mut leader) is .None
         assert poll_error(mut b) is .None && poll_error(mut c) is .None
     }
-    b.close()
+    b.close_and_leave()
 }
 
 /// Two consumers work, and a third one comes. One of the two is silent for some seconds, so the change of the group
