@@ -407,7 +407,8 @@ priv fn Producer.set_next_sequence(mut p: Producer, b: Batch) {
     let same_epoch = b.result is .Ok(_) && b.topic == p.topics[t].metadata.topic
     // Only the coordinator gives a new epoch to a transaction, after `abort`.
     if !same_epoch && p.transaction.is_used() {
-        p.transaction.failed(.Broker(UNKNOWN_TOPIC_ID))
+        // The transaction already has the error of a batch that failed.
+        if b.result is .Ok(_) { p.transaction.failed(.Broker(UNKNOWN_TOPIC_ID)) }
         return
     }
     let next = if same_epoch { Option.Some(b.sequence.after(b.records.len())) } else { b.sequence.next_epoch() }
