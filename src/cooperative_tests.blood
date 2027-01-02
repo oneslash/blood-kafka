@@ -836,6 +836,7 @@ test "after error 23, commit never says that the offsets are saved" {
             assert keep_alive_error(mut c) == .Some(.Broker(INCONSISTENT_GROUP_PROTOCOL))
         }
         assert positions_of(c).is_empty() && own.requests()? == [join_with("member-a", [0], 2), leave_request()]
+        assert changes_of(mut c) == [(0, .Lost)]
     }
 }
 

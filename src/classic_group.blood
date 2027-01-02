@@ -416,7 +416,7 @@ fn Consumer.join(mut c: Consumer, until: u64, wait_here_until: u64 = 0) -> bool
     fails { Error }
 {
     if c.joining is .None {
-        if !c.joins_again() { c.leave_generation() }
+        if !c.joins_again() { c.leave_generation(.GivenBack) }
         c.send_join(until)?
     }
     let .Some(joining) = c.joining else { fail .Closed }
@@ -449,10 +449,10 @@ fn Consumer.join(mut c: Consumer, until: u64, wait_here_until: u64 = 0) -> bool
     false
 }
 
-/// The member gives back all partitions, and it must join again.
-priv fn Consumer.leave_generation(mut c: Consumer) {
+/// The member has no partitions any more, and it must join again.
+priv fn Consumer.leave_generation(mut c: Consumer, why: ChangeKind) {
     c.member.leave_generation()
-    c.drop_positions()
+    c.drop_positions(why)
 }
 
 /// For a request of a member that must join again. Kafka takes its offsets while it waits for the other members. But after
@@ -563,7 +563,7 @@ priv fn Consumer.use_join(mut c: Consumer, frame: [u8], joining: Joining, until:
         if !c.member.id.is_empty() { c.leave_once(end_of_try(until), true) ?? () }
         c.only_classic = false
         c.member.id = ""
-        c.leave_generation()
+        c.leave_generation(.Lost)
     }
     c.forgive_wait(joining, joined.error_code == 0)
     if joined.error_code != 0 { fail .Broker(joined.error_code) }

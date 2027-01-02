@@ -1,0 +1,39 @@
+/// Which partitions a `Consumer` got, gave back or lost.
+namespace kafka
+
+@derive(Copy, Eq, Show)
+pub enum ChangeKind {
+    /// The consumer reads this partition now.
+    Added,
+    /// The consumer gave this partition back, because the group wanted it, or because all consumers must do this when the
+    /// group changes. Nobody else read it before that, but now another consumer can have it.
+    GivenBack,
+    /// Another consumer can already have read this partition before this one stopped, for example because this one was
+    /// silent for too long. Or somebody deleted the topic and created it again.
+    Lost,
+}
+
+/// See `Consumer.take_changes`.
+@derive(Eq, Show)
+pub struct PartitionChange {
+    pub topic: str,
+    pub partition: i32,
+    pub kind: ChangeKind,
+}
+
+/// Adds a change that the program did not see yet. There are at most two for each partition, also if the program never
+/// takes them: one that it is gone, and then one that it is there again.
+priv fn note_change(mut all: Vec<PartitionChange>, topic: str, partition: i32, kind: ChangeKind) {
+    if kind != .Added {
+        let added = all.find_index { c => c.kind == .Added && c.partition == partition && c.topic == topic }
+        if added is .Some(i) {
+            // The program did not know that the partition was there again.
+            let change = all[i].clone()
+            let _ = all.remove(i) ?? change
+            let gone = all.find_index { c => c.partition == partition && c.topic == topic }
+            if gone is .Some(j) && kind == .Lost { all[j].kind = .Lost }
+            return
+        }
+    }
+    all.push(PartitionChange { topic: topic.clone(), partition, kind })
+}

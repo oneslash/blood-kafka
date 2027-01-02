@@ -599,11 +599,11 @@ test "a partition that goes without new records does not stop the transaction" {
         two.answer(fetched([(1, 0, [])]))
         assert poll_summary(mut d) == .Ok([(1, 10, 1)])
         d.member.owned = [part(1)]
-        d.drop_positions()
+        d.drop_positions(.Lost)
         assert positions_of(d) == [(1, 11)] && !d.lost_progress
         // This one has a new record.
         d.member.owned = []
-        d.drop_positions()
+        d.drop_positions(.Lost)
         assert d.lost_progress
     }
 }

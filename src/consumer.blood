@@ -244,6 +244,8 @@ pub linear struct Consumer {
     priv removed: Option<Error>,
     /// Another consumer got a partition after `poll` moved its position, and before the next commit.
     priv lost_progress: bool = false,
+    /// What `take_changes` returns next.
+    priv changes: Vec<PartitionChange> = [],
     priv limits: FetchLimits,
     priv max_records_bytes: u64,
     priv isolation: Isolation,
@@ -383,7 +385,7 @@ fn Consumer.close_until(move c: Consumer, until: u64, for_good: bool)
     let Consumer {
         save_all_at: _, max_records_bytes: _, isolation: _, share: _, member: _, first_partitions: _, group_fails_at: _,
         has_slow_error: _, only_classic: _, session_ms: _, assignors: _, joining: _, sizes: _, holds_back: _,
-        sizes_valid_until: _, group_try_at: _, removed: _, lost_progress: _,
+        sizes_valid_until: _, group_try_at: _, removed: _, lost_progress: _, changes: _,
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
         retry: _, valid_until: _, stats: _,
     } = move c
@@ -788,7 +790,7 @@ pub fn Consumer.seek_all(mut c: Consumer, start: Start)
 /// The partitions that this consumer reads, with its position and the end of each one, for example to
 /// see how far it is behind. It does not ask Kafka: `poll` updates the numbers.
 ///
-/// With `share_partitions`, each `poll` can change the partitions.
+/// With `share_partitions`, each `poll` can change the partitions. See `take_changes`.
 pub fn Consumer.partitions(c: Consumer) -> Vec<ConsumerPartition> {
     let all: Vec<ConsumerPartition> = []
     for p in c.positions {
@@ -800,6 +802,19 @@ pub fn Consumer.partitions(c: Consumer) -> Vec<ConsumerPartition> {
         })
     }
     all
+}
+
+/// The partitions that this consumer got, gave back or lost since the last call, in this order for each partition. The
+/// first call returns the partitions that it got in `open`. Use it if your program keeps something for each partition,
+/// for example a count. It does not ask Kafka.
+///
+/// Call it after each `poll`, and before you use the records. Another consumer can already have the partitions that are
+/// gone. So save your results before each `commit`, and not when you see `GivenBack` or `Lost`.
+///
+/// If a partition was gone and came back since the last call, it is two times in the list: another consumer can have
+/// read it in the meantime. Without `share_partitions`, there is only `Added`.
+pub fn Consumer.take_changes(mut c: Consumer) -> Vec<PartitionChange> {
+    std.mem.take(mut c.changes)
 }
 
 /// What the consumer did since `open`. It does not ask Kafka. See `partitions` for how far it is behind.
@@ -929,6 +944,7 @@ priv fn Consumer.add(mut c: Consumer, move positions: Vec<Position>) {
         c.order.push(c.positions.len() + i)
         positions[i].back = positions[i].offset
         positions[i].back_epoch = positions[i].epoch
+        note_change(mut c.changes, positions[i].topic.name, positions[i].partition, .Added)
     }
     c.positions.append_move(move positions)
 }
@@ -1630,7 +1646,7 @@ fn Consumer.move_partitions(mut c: Consumer, until: u64)
     fails { Error }
 {
     if c.member.give_back() {
-        c.drop_positions()
+        c.drop_positions(.GivenBack)
         // Another consumer waits for the next heartbeat.
         if !c.cooperates() { return }
     }
@@ -1684,7 +1700,7 @@ priv fn Consumer.lost_place(mut c: Consumer, e: Error) -> bool {
     }
     // For always.
     if c.member.is_fenced { c.removed = .Some(e) }
-    c.drop_positions()
+    c.drop_positions(.Lost)
     true
 }
 
@@ -1701,13 +1717,17 @@ priv fn Consumer.drop_old_topics(mut c: Consumer, m: Metadata) {
     c.member.assigned.retain { p => !old.contains(p.topic_id) }
     c.member.heartbeat_at = 0
     c.member.find_ids_at = 0
-    c.drop_positions()
+    c.drop_positions(.Lost)
 }
 
 /// Removes the positions of the partitions that the member does not own any more.
-fn Consumer.drop_positions(mut c: Consumer) {
+fn Consumer.drop_positions(mut c: Consumer, why: ChangeKind) {
     let owned = c.member.owned.clone()
-    for p in c.positions { if !owned.contains(key_of(p)) && p.used { c.lost_progress = true } }
+    for p in c.positions {
+        if owned.contains(key_of(p)) { continue }
+        if p.used { c.lost_progress = true }
+        note_change(mut c.changes, p.topic.name, p.partition, why)
+    }
     c.positions.retain { p => owned.contains(key_of(p)) }
     c.order = []
     for i in 0..c.positions.len() { c.order.push(i) }

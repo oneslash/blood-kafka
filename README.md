@@ -311,6 +311,45 @@ but the old way has some differences:
   consumer also uses the old way while the group has consumers in the old way. If the group already has the new way, a
   consumer that is still in the old way gets `Broker(23)` one time, and then `poll` joins in the new way.
 
+### Keep something for each partition
+
+If your program keeps something for each partition, for example a count or a cache, it must know when its partitions
+change. `take_changes` returns what changed since the last call:
+
+```blood
+// How many records this program got from each partition.
+let counts = Map.new<(str, i32), u64>()
+while true {
+    let records = consumer.poll()?
+    for change in consumer.take_changes() {
+        let key = (change.topic.clone(), change.partition)
+        match change.kind {
+            .Added => { let _ = counts.insert(key.clone(), load_count(key)) }
+            // Another consumer can have it now.
+            .GivenBack | .Lost => { let _ = counts.remove(key) }
+        }
+    }
+    for p in records {
+        let key = (p.topic.clone(), p.partition)
+        let count = (counts.lookup(key) ?? 0) + p.records.len()
+        save_count(key, count)
+        let _ = counts.insert(key, count)
+    }
+    consumer.commit()?
+}
+```
+
+- Call it after each `poll`, and before you use the records. The first call returns the partitions from `open`.
+- Save your results before each `commit`, as in the example. When you see `GivenBack` or `Lost`, it is too late: another
+  consumer can already work with the partition.
+- `GivenBack` means that nobody else read the partition before this consumer gave it back. `Lost` means that this is
+  possible, for example after a long time without `poll`. Then other consumers usually get the records since the last
+  `commit` again. You also get `Lost` if somebody deleted the topic and created it again.
+- In the old way, without `CooperativeSticky`, each change of the group gives back all partitions. The ones that come back
+  are two times in the list: first `GivenBack`, then `Added`. Load them again, because another consumer can have had them
+  in the meantime.
+- If `poll` fails, the next call returns these changes too.
+
 ### Read on while the group changes
 
 In the old way, the consumers can keep their partitions while the group changes (`CooperativeStickyAssignor` in Java,
