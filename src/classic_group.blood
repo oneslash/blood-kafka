@@ -453,6 +453,7 @@ fn Consumer.join(mut c: Consumer, until: u64, wait_here_until: u64 = 0) -> bool
 priv fn Consumer.leave_generation(mut c: Consumer, why: PartitionChangeKind) {
     c.member.leave_generation()
     c.drop_positions(why)
+    c.problem = .None
 }
 
 /// For a request of a member that must join again. Kafka takes its offsets while it waits for the other members. But after
