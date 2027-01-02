@@ -23,6 +23,8 @@ priv fn test_consumer(mut c: kafka.Connection)
     passed("a broker without records does not slow down the other broker")
     idle_connection()?
     passed("the consumer and the producer connect again after Kafka closes an idle connection")
+    fetch_sessions()?
+    passed("a broker remembers the partitions, so the requests of the consumer are small")
     topic_gets_a_partition()?
     passed("the consumer finds a new partition and reads all its records")
     topic_is_created_again()?
@@ -303,6 +305,65 @@ priv fn idle_connection()
     std.sys.Clock.sleep(std.time.millis(6000))
     assert c.poll()?.is_empty()
     assert send_numbers(mut p, "idle", 11, 20)?.len() == 2
+}
+
+/// The bytes of the requests in one `poll` without records.
+priv fn bytes_of_poll(mut c: kafka.Consumer) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.PollError }
+{
+    let before = c.stats().network.sent_bytes
+    assert c.poll()?.is_empty()
+    c.stats().network.sent_bytes - before
+}
+
+/// One record for each of the 40 partitions.
+priv fn send_to_all(mut p: kafka.Producer, from: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { kafka.Error }
+{
+    let records: Vec<kafka.ProducerRecord> = []
+    for n in 0..40u64 {
+        let r = kafka.ProducerRecord.new("sessions", .None, .Some("${from + n}"), [])
+        r.partition = .Some(n.to_i32())
+        records.push(move r)
+    }
+    for r in p.send(records)? { assert r.offset is .Ok(_) }
+}
+
+priv fn fetch_sessions()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { kafka.Error, kafka.PollError, std.sys.IoError, std.sys.Nonzero }
+{
+    let twenty = "1:2,2:1,1:2,2:1,1:2,2:1,1:2,2:1,1:2,2:1,1:2,2:1,1:2,2:1,1:2,2:1,1:2,2:1,1:2,2:1"
+    create_topics("${twenty},${twenty}", "sessions")?
+    let c = open("sessions", "sessions", .Earliest, kafka.FetchLimits { max_wait_ms: 200 })?
+    defer c.close()
+    let first = bytes_of_poll(mut c)?
+    let next = bytes_of_poll(mut c)?
+    assert first > 1400 && next < 300
+    for p in c.partitions() { assert p.lag() == .Some(0) }
+
+    let p = open_producer()?
+    defer p.close()
+    send_to_all(mut p, 1)?
+    assert read(mut c, 40)? == numbers(1, 40)
+    c.commit()?
+    for n in 0..20i32 { c.pause("sessions", n)? }
+    send_to_all(mut p, 41)?
+    assert read(mut c, 20)? == numbers(61, 80)
+    for n in 0..20i32 { c.resume("sessions", n)? }
+    assert read(mut c, 20)? == numbers(41, 60)
+    c.commit()?
+    assert c.poll()?.is_empty()
+
+    // Broker 2 closes the connection, but it still knows the session.
+    std.sys.Clock.sleep(std.time.millis(6000))
+    let again = bytes_of_poll(mut c)?
+    assert again < 500
+    send_to_all(mut p, 81)?
+    assert read(mut c, 40)? == numbers(81, 120)
+    for p in c.partitions() { assert p.lag() == .Some(0) }
 }
 
 /// `commit` gets new metadata, so the test does not have to wait 5 minutes.

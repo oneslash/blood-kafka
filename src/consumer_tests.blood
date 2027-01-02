@@ -239,14 +239,14 @@ priv fn coordinator_is(broker: u8) -> Vec<u8> {
     w.into_vec()
 }
 
-/// The body of the fetch request for these partitions and offsets.
+/// The body of the first fetch request for these partitions and offsets.
 priv fn fetch_of(partitions: [(i32, i64)], max_wait_ms: u32) -> Vec<u8> { fetch_with(partitions, max_wait_ms, .ReadCommitted) }
 
-priv fn fetch_with(partitions: [(i32, i64)], max_wait_ms: u32, isolation: Isolation) -> Vec<u8> {
+priv fn fetch_with(partitions: [(i32, i64)], max_wait_ms: u32, isolation: Isolation, epoch: i32 = NEW_SESSION) -> Vec<u8> {
     let t = FetchTopicRequest { topic: Topic { name: "t", id: TOPIC_ID }, partitions: [] }
     for (partition, offset) in partitions { t.partitions.push(FetchPartitionRequest { partition, offset }) }
     let w = std.bytes.Bytes.new()
-    write_fetch(mut w, 18, [move t], FetchLimits { max_wait_ms }, isolation)
+    write_fetch(mut w, 18, [move t], FetchLimits { max_wait_ms }, isolation, "", SessionStep { epoch })
     w.into_vec()
 }
 
@@ -389,7 +389,7 @@ test "poll skips aborted transactions" {
                 topic: Topic { name: "t", id: TOPIC_ID },
                 partitions: [FetchPartitionRequest { partition: 0, offset: 10 }],
             }], FetchLimits { max_wait_ms: 500 })?
-            assert one.requests()? == [(FETCH, fetch_with([(0, 10)], 500, .ReadUncommitted))]
+            assert one.requests()? == [(FETCH, fetch_with([(0, 10)], 500, .ReadUncommitted, NO_SESSION))]
         }
     }
 }

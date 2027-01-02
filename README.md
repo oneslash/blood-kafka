@@ -270,6 +270,10 @@ pub fn main()
   use `isolation: .ReadUncommitted`.
 - If one batch needs more than 64 MiB after decompression, `poll` fails with `TooLarge`. Then use a
   higher `max_records_bytes`.
+- Each broker remembers which partitions the consumer reads (KIP-227, fetch sessions), so `poll` sends only the changes.
+  With many partitions, this saves a lot of traffic if there are few new records. You do not have to do anything for it:
+  if a broker forgets the partitions, the consumer sends all of them again. `close` tells the brokers that they can forget
+  them.
 
 ### Read from a broker near you
 

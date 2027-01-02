@@ -4,7 +4,7 @@ priv const FETCH: i16 = 1
 /// The tag for `FetchPartition.diverging`.
 priv const DIVERGING_TAG: u64 = 0
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct FetchPartitionRequest {
     pub partition: i32,
     /// The first offset to read.
@@ -86,6 +86,11 @@ pub struct FetchPartition {
     priv aborted: Span,
 }
 
+/// The offset after the last record that a consumer can read.
+fn FetchPartition.end(p: FetchPartition, isolation: Isolation) -> i64 {
+    if isolation == .ReadCommitted { p.last_stable_offset } else { p.high_watermark }
+}
+
 pub struct FetchTopic {
     pub key: TopicKey,
     pub partitions: Vec<FetchPartition>,
@@ -96,6 +101,10 @@ pub struct FetchResponse {
     pub correlation_id: i32,
     pub error_code: i16,
     pub topics: Vec<FetchTopic>,
+    /// 0 if there is no session.
+    priv session_id: i32,
+    /// The client is over a limit (quota), and then there are no partitions in this answer.
+    priv is_throttled: bool,
     priv aborted: Vec<Aborted>,
     priv frame: Vec<u8>,
 }
@@ -106,9 +115,9 @@ pub fn FetchResponse.decode(version: i16, move frame: Vec<u8>) -> FetchResponse 
     let r = std.bytes.Reader.new(frame)
     let correlation_id = read_i32(mut r)?
     skip_tags(mut r)?
-    let _throttle_time_ms = read_i32(mut r)?
+    let throttle_time_ms = read_i32(mut r)?
     let error_code = read_i16(mut r)?
-    let _session_id = read_i32(mut r)?
+    let session_id = read_i32(mut r)?
 
     let topics: Vec<FetchTopic> = []
     let aborted: Vec<Aborted> = []
@@ -123,7 +132,10 @@ pub fn FetchResponse.decode(version: i16, move frame: Vec<u8>) -> FetchResponse 
     }
     skip_tags(mut r)?
     if !r.is_empty() { fail .Malformed }
-    FetchResponse { correlation_id, error_code, topics: move topics, aborted: move aborted, frame: move frame }
+    FetchResponse {
+        correlation_id, error_code, topics: move topics, session_id, is_throttled: throttle_time_ms > 0,
+        aborted: move aborted, frame: move frame,
+    }
 }
 
 /// The record batches of one partition, for `RecordSet.decode`. Empty if there are none.
@@ -180,7 +192,7 @@ priv fn read_diverging(mut r: std.bytes.Reader) -> Option<EpochEnd> fails { Erro
     found
 }
 
-/// Request body, v12 to v18.
+/// Request body, v12 to v18. A session with `forgotten` partitions needs the topic IDs of v13.
 priv fn write_fetch(
     mut w: std.bytes.Bytes,
     version: i16,
@@ -188,14 +200,15 @@ priv fn write_fetch(
     limits: FetchLimits,
     isolation: Isolation,
     rack: str = "",
+    step: SessionStep = SessionStep {},
 ) {
     if version < 15 { write_i32(mut w, -1) } // replica ID: a client
     w.push_u32_be(limits.max_wait_ms)
     write_i32(mut w, limits.min_bytes)
     write_i32(mut w, limits.max_bytes)
     w.push_byte(isolation_level(isolation))
-    write_i32(mut w, 0) // session ID
-    write_i32(mut w, -1) // session epoch: no session
+    write_i32(mut w, step.id)
+    write_i32(mut w, step.epoch)
     write_len(mut w, topics.len())
     for t in topics {
         write_topic_key(mut w, version, t.topic)
@@ -211,7 +224,7 @@ priv fn write_fetch(
         }
         write_no_tags(mut w)
     }
-    write_len(mut w, 0) // forgotten topics
+    write_group_partitions(mut w, step.forgotten)
     write_bytes(mut w, rack)
     write_no_tags(mut w)
 }

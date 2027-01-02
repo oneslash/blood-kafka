@@ -17,7 +17,7 @@ priv fn rack_fetch(partitions: [(i32, i64)], max_wait_ms: u32, rack: str) -> (i1
     let t = FetchTopicRequest { topic: Topic { name: "t", id: TOPIC_ID }, partitions: [] }
     for (partition, offset) in partitions { t.partitions.push(FetchPartitionRequest { partition, offset }) }
     let w = std.bytes.Bytes.new()
-    write_fetch(mut w, 18, [move t], FetchLimits { max_wait_ms }, .ReadCommitted, rack)
+    write_fetch(mut w, 18, [move t], FetchLimits { max_wait_ms }, .ReadCommitted, rack, SessionStep { epoch: NEW_SESSION })
     (FETCH, w.into_vec())
 }
 

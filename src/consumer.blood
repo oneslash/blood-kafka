@@ -285,6 +285,8 @@ pub linear struct Consumer {
     priv max_records_bytes: u64,
     priv isolation: Isolation,
     priv cluster: Cluster,
+    /// One for each broker that `poll` read from.
+    priv sessions: Vec<FetchSession> = [],
     priv positions: Vec<Position>,
     /// Indexes in `positions`, in the order for the next fetch.
     priv order: Vec<u64>,
@@ -419,14 +421,39 @@ fn Consumer.close_until(move c: Consumer, until: u64, for_good: bool)
         // In a `defer`, a cancelled task can still send this request.
         defer { c.leave(until, for_good) ?? () }
     }
+    c.end_sessions(until)
     let Consumer {
-        save_all_at: _, max_records_bytes: _, isolation: _, share: _, member: _, first_partitions: _, group_fails_at: _,
+        sessions: _, save_all_at: _, max_records_bytes: _, isolation: _, share: _, member: _, first_partitions: _,
+        group_fails_at: _,
         has_slow_error: _, only_classic: _, session_ms: _, assignors: _, joining: _, sizes: _, holds_back: _,
         sizes_valid_until: _, group_try_at: _, removed: _, lost_progress: _, changes: _,
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
         retry: _, valid_until: _, stats: _, rack: _, ask_again: _,
     } = move c
     cluster.close()
+}
+
+/// Kafka can use the place of the sessions at once. This does not wait for the answers, and a problem is not important:
+/// Kafka ends old sessions itself if it needs the place.
+priv fn Consumer.end_sessions(mut c: Consumer, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for k in 0..c.sessions.len() {
+        let broker = c.sessions[k].broker
+        let .Some(n) = c.cluster.nodes.find_index { n => n.id == broker } else { continue }
+        let .Some(i) = c.cluster.peer_index(c.cluster.nodes[n].address, false) else { continue }
+        if c.sessions[k].id == 0 || c.cluster.peers[i].conn.quiet_until > std.sys.Clock.now() { continue }
+        c.end_session(k, i, until) ?? ()
+    }
+}
+
+/// `k` is the index in `sessions`, and `i` the one in `cluster.peers`.
+priv fn Consumer.end_session(mut c: Consumer, k: u64, i: u64, until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    c.cluster.peers[i].conn.check_before_send()?
+    c.cluster.peers[i].conn.until = until
+    let limits = FetchLimits { max_wait_ms: 0 }
+    let _ = c.cluster.peers[i].conn.send_fetch([], limits, c.isolation, "", c.sessions[k].end())?
 }
 
 /// Returns the new records of all partitions. Empty if there are none after `limits.max_wait_ms`.
@@ -1399,19 +1426,63 @@ fn Consumer.fetch_once(mut c: Consumer, mut records: Vec<PartitionRecords>, wait
     // connection must not have an old answer.
     let sent: Vec<(i32, u64, Sent)> = []
     for (id, i) in peers {
-        let topics = c.fetch_topics(asked, id)
-        try {
-            c.cluster.peers[i].conn.check_before_send()?
-            sent.push((id, i, c.cluster.peers[i].conn.send_fetch(topics, limits, c.isolation, c.rack_for(asked, id))?))
-        } catch { e => c.source_failed(asked, id, e) }
+        try { sent.push((id, i, c.send_fetch(asked, id, i, limits)?)) } catch { e => c.source_failed(asked, id, e) }
     }
     c.busy = false
     for (id, i, s) in sent {
         try {
             let f = c.cluster.peers[i].conn.receive_fetch(s)?
             c.use_response(asked, id, f, mut records)?
-        } catch { e => c.source_failed(asked, id, e) }
+            c.use_session(asked, id, f)
+        } catch { e => {
+            // Nobody has to know this. The next fetch asks for all partitions again.
+            if c.sessions[c.session_of(id)].is_lost(e) { c.ask_again = true } else { c.source_failed(asked, id, e) }
+        } }
     }
+}
+
+/// Asks a broker for its partitions.
+priv fn Consumer.send_fetch(mut c: Consumer, asked: [Asked], id: i32, i: u64, limits: FetchLimits) -> Sent
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    c.cluster.peers[i].conn.check_before_send()?
+    let topics = c.fetch_topics(asked, id)
+    let has_ids = topics.find_index({ t => t.topic.id == [0; 16] }) is .None
+    let k = c.session_of(id)
+    let step = if has_ids && c.cluster.peers[i].conn.has_fetch_sessions()? {
+        c.sessions[k].next_step(mut topics)
+    } else {
+        c.sessions[k].end()
+    }
+    c.cluster.peers[i].conn.send_fetch(topics, limits, c.isolation, c.rack_for(asked, id), step)?
+}
+
+/// The index in `sessions`.
+priv fn Consumer.session_of(mut c: Consumer, id: i32) -> u64 {
+    if c.sessions.find_index({ s => s.broker == id }) is .Some(k) { return k }
+    c.sessions.push(FetchSession { broker: id })
+    c.sessions.len() - 1
+}
+
+/// The answer leaves out the partitions without news. For them, the last answer is still true, and it had no error.
+priv fn Consumer.use_session(mut c: Consumer, asked: [Asked], id: i32, f: FetchResponse) {
+    let k = c.session_of(id)
+    c.sessions[k].use_answer(f, c.isolation)
+    // This answer says nothing about the partitions.
+    if f.is_throttled { return }
+    for i in 0..asked.len() {
+        if asked[i].id != id { continue }
+        let .Some(end) = c.sessions[k].unchanged_end(key_of(c.positions[i])) else { continue }
+        c.positions[i].refused = false
+        c.positions[i].old_leader_until = 0
+        if end != NO_OFFSET { c.positions[i].use_end(end, asked[i].is_leader) }
+    }
+}
+
+/// Another broker can know an older end than the leader.
+priv fn Position.use_end(mut p: Position, end: i64, is_leader: bool) {
+    p.end = if is_leader { end } else { std.num.max(end, p.offset) }
 }
 
 /// Which broker a fetch asks for a partition. The answers of the other brokers change the positions, but not this.
@@ -1560,9 +1631,7 @@ priv fn Consumer.use_response(
                 if code == OFFSET_OUT_OF_RANGE { c.positions[i].offset = NO_OFFSET }
                 continue
             }
-            let end = if c.isolation == .ReadCommitted { p.last_stable_offset } else { p.high_watermark }
-            // Another broker can know an older end than the leader.
-            c.positions[i].end = if is_leader { end } else { std.num.max(end, c.positions[i].offset) }
+            c.positions[i].use_end(p.end(c.isolation), is_leader)
             if p.diverging is .Some(end) {
                 c.use_diverging(i, end)
                 continue

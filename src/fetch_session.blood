@@ -1,0 +1,122 @@
+/// Fetch sessions (KIP-227). The broker remembers the partitions of a consumer and their offsets, so a request has only
+/// the partitions that changed. The answer leaves out the partitions that have no records and no other news.
+///
+/// A session does not belong to a connection, so it can continue after the consumer connects again. Kafka has only a
+/// limited number of them (1000 by default), and can end one at any time. Then the consumer sends all partitions again.
+namespace kafka
+
+priv const FETCH_SESSION_ID_NOT_FOUND: i16 = 70
+priv const INVALID_FETCH_SESSION_EPOCH: i16 = 71
+priv const FETCH_SESSION_TOPIC_ID_ERROR: i16 = 106
+/// The epoch of a request with all partitions. It ends the session with this ID, and opens a new one.
+priv const NEW_SESSION: i32 = 0
+/// The epoch of a request that ends the session with this ID, and does not open a new one.
+priv const NO_SESSION: i32 = -1
+
+/// The part of a fetch request that depends on the session.
+struct SessionStep {
+    /// 0 if there is no session.
+    id: i32 = 0,
+    epoch: i32 = NO_SESSION,
+    /// The broker still has them in the session, but the consumer does not read them now.
+    forgotten: Vec<GroupPartition> = [],
+}
+
+/// What one broker knows about this consumer.
+struct FetchSession {
+    /// The `node_id`.
+    broker: i32,
+    id: i32 = 0,
+    /// For the next request. While a request has no answer, this is `NEW_SESSION`, because the broker can have used the
+    /// request or not.
+    epoch: i32 = NEW_SESSION,
+    /// The epoch of the last request.
+    sent: i32 = NO_SESSION,
+    /// Counts the requests.
+    round: u64 = 0,
+    partitions: std.Map<GroupPartition, Remembered> = std.Map.new(),
+}
+
+@derive(Copy)
+priv struct Remembered {
+    asked: FetchPartitionRequest,
+    /// The end of the partition in the last answer, or `NO_OFFSET`. If an answer leaves out a partition, it did not change.
+    end: i64,
+    /// The last request that wanted this partition, and the last answer that had it. See `FetchSession.round`.
+    wanted_in: u64,
+    answered_in: u64,
+}
+
+/// Prepares the next request. `topics` are all partitions to read, and after this only those that the broker must know.
+fn FetchSession.next_step(mut s: FetchSession, mut topics: Vec<FetchTopicRequest>) -> SessionStep {
+    let (id, epoch) = (s.id, s.epoch)
+    s.epoch = NEW_SESSION
+    s.sent = epoch
+    s.round += 1
+    if epoch == NEW_SESSION { s.partitions.clear() }
+
+    for t in 0..topics.len() {
+        let topic_id = topics[t].topic.id
+        let changed: Vec<FetchPartitionRequest> = []
+        for p in topics[t].partitions {
+            if s.remember(GroupPartition { topic_id, partition: p.partition }, p) { changed.push(p) }
+        }
+        topics[t].partitions = move changed
+    }
+    topics.retain { t => !t.partitions.is_empty() }
+
+    let forgotten: Vec<GroupPartition> = []
+    let round = s.round
+    s.partitions.retain { key, r => {
+        if r.wanted_in != round { forgotten.push(key) }
+        r.wanted_in == round
+    } }
+    SessionStep { id, epoch, forgotten }
+}
+
+/// True if the broker does not know this about the partition yet.
+priv fn FetchSession.remember(mut s: FetchSession, key: GroupPartition, p: FetchPartitionRequest) -> bool {
+    let old = s.partitions.lookup(key)
+    let (end, answered_in) = if old is .Some(r) { (r.end, r.answered_in) } else { (NO_OFFSET, 0u64) }
+    let _ = s.partitions.put(key, Remembered { asked: p, end, wanted_in: s.round, answered_in })
+    !(old is .Some(r) && r.asked == p)
+}
+
+/// For a request without a session. It ends this one.
+fn FetchSession.end(mut s: FetchSession) -> SessionStep {
+    s.epoch = NEW_SESSION
+    s.sent = NEW_SESSION
+    SessionStep { id: s.id }
+}
+
+/// Call this after an answer without an error for the whole request.
+fn FetchSession.use_answer(mut s: FetchSession, f: FetchResponse, isolation: Isolation) {
+    for t in f.topics {
+        let .Id(topic_id) = t.key else { continue }
+        for p in t.partitions {
+            let key = GroupPartition { topic_id, partition: p.partition }
+            let .Some(r) = s.partitions.lookup(key) else { continue }
+            r.end = if p.error_code == 0 { p.end(isolation) } else { NO_OFFSET }
+            r.answered_in = s.round
+            let _ = s.partitions.put(key, r)
+        }
+    }
+    let is_new = s.sent == NEW_SESSION
+    let goes_on = f.session_id != 0 && (is_new || f.session_id == s.id)
+    s.id = f.session_id
+    s.epoch = if !goes_on { NEW_SESSION } else if s.sent == std.i32.MAX { 1 } else { s.sent + 1 }
+}
+
+/// The last answer left out this partition, because nothing changed since an earlier answer. This is its end, or
+/// `NO_OFFSET` if it is not known.
+fn FetchSession.unchanged_end(s: FetchSession, key: GroupPartition) -> Option<i64> {
+    if s.sent == NEW_SESSION { return .None }
+    let .Some(r) = s.partitions.lookup(key) else { return .None }
+    if r.answered_in == s.round { .None } else { .Some(r.end) }
+}
+
+/// If the broker ended the session. It did not use the request then.
+fn FetchSession.is_lost(s: FetchSession, e: Error) -> bool {
+    s.sent != NEW_SESSION
+        && e is .Broker(FETCH_SESSION_ID_NOT_FOUND | INVALID_FETCH_SESSION_EPOCH | FETCH_SESSION_TOPIC_ID_ERROR)
+}

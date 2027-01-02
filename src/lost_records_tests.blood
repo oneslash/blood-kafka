@@ -60,7 +60,7 @@ priv fn fetch_after(partitions: [(i32, i64, i32, i32)]) -> Vec<u8> {
         t.partitions.push(FetchPartitionRequest { partition, offset, last_epoch, leader_epoch })
     }
     let w = std.bytes.Bytes.new()
-    write_fetch(mut w, 18, [move t], FetchLimits { max_wait_ms: 0 }, .ReadCommitted)
+    write_fetch(mut w, 18, [move t], FetchLimits { max_wait_ms: 0 }, .ReadCommitted, "", SessionStep { epoch: NEW_SESSION })
     w.into_vec()
 }
 

@@ -292,14 +292,20 @@ fn Connection.send_fetch(
     limits: FetchLimits,
     isolation: Isolation,
     rack: str = "",
+    step: SessionStep = SessionStep {},
 ) -> Sent
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { Error }
 {
     let version = common_version(c.apis, FETCH, 12, 18)?
     let w = c.request(FETCH, version)
-    write_fetch(mut w, version, topics, limits, isolation, rack)
+    write_fetch(mut w, version, topics, limits, isolation, rack, step)
     c.send_request(move w, limits.max_wait_ms)?
+}
+
+/// Sessions are in all versions, but before v13 they have the topic names.
+fn Connection.has_fetch_sessions(c: Connection) -> bool fails { Error } {
+    common_version(c.apis, FETCH, 12, 18)? >= FIRST_TOPIC_ID_VERSION
 }
 
 fn Connection.receive_fetch(mut c: Connection, sent: Sent) -> FetchResponse
