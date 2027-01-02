@@ -421,6 +421,11 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
   some minutes. If the consumer that shares the partitions is a Java one, this can take until the next change of the group.
 - If the consumer does not come back soon, use `close_and_leave`. Then the others get the partitions at once. Use it
   also before you open the consumer again with other `topics`: in the old way, Kafka does not see this change.
+- If a consumer crashed or was closed and does not come back at all, an admin client can remove it from the group, and the
+  others get its partitions at once: `admin.remove_members("my-group", ["worker-1"])?`. Each ID has its own result. The
+  error is `Broker(25)` if the group has no such member. First stop the consumer: if it still works, it joins again. After an
+  error like `TimedOut` or `Closed`, or the code -1, 7, 15 or 16, Kafka can have removed it. Then call it again only if no
+  consumer with this ID started since then.
 - After a crash, the new way of Kafka 4 needs the same time until the ID is free. Until then, `open` tries again, and
   after `connection.timeout_ms` it fails with `Broker(111)`. Then call it again. In the old way, the consumer gets its
   partitions back at once.

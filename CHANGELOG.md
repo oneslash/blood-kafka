@@ -15,6 +15,7 @@ Before version 1.0, a new minor version (0.x) can change the public API.
 - **Restart a consumer without a change of the group** (`group.instance.id`, KIP-345): with `ConsumerConfig.instance_id`, Kafka keeps the partitions of a consumer that closes, and the consumer gets them back if it opens again in time. `Consumer.close_and_leave` gives them to the other consumers at once. `ConsumerConfig.session_timeout_ms` sets the time for the old group protocol. See "Restart a consumer without a change of the group" in the README.
 - **Read on while the group changes, also with Kafka 3** (`CooperativeStickyAssignor`, KIP-429): with `ConsumerConfig.assignors: [.CooperativeSticky]`, the consumers of the old group protocol keep their partitions if one comes or goes, and only the partitions that move stop. The default stays `[.Range]`. Java consumers with the same setting can be in the group. To change a running group, see "Read on while the group changes" in the README.
 - **See which partitions a consumer got, gave back or lost:** `Consumer.take_changes` returns what changed since the last call, so a program can keep something for each partition, for example a count. Java has a `ConsumerRebalanceListener` for this. See "Keep something for each partition" in the README.
+- **Remove a consumer with an `instance_id` from its group:** `Admin.remove_members` gives its partitions to the other consumers at once, if it does not come back after a crash or after `close`. Without this, they wait until the session timeout ends.
 
 ### Changed
 

@@ -141,9 +141,64 @@ priv fn test_static_members(mut admin: kafka.Admin, name: str, new_groups: bool)
     c.close_and_leave()
     assert admin.describe_groups([name.clone()])?[0].members.is_empty()
 
+    test_remove_members(mut admin, name)
+
     // In the old way, Kafka did not answer the join yet.
     open_soon(name, "one").close_and_leave()
     assert admin.describe_groups([name.clone()])?[0].members.is_empty()
+}
+
+/// The code for each ID, and 0 if Kafka removed the member.
+priv fn removed_by(mut admin: kafka.Admin, group: str, ids: [str]) -> Vec<i16>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let codes: Vec<i16> = []
+    for r in admin.remove_members(group, ids) ?? [] {
+        codes.push(match r.error {
+            .None => 0,
+            .Some(.Broker(code)) => code,
+            .Some(_) => -1,
+        })
+    }
+    codes
+}
+
+/// How many members the group has, or `.None` after an error.
+priv fn count_members(mut admin: kafka.Admin, group: str) -> Option<u64>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    let all = admin.describe_groups([group.clone()]) ?? []
+    if all.is_empty() || all[0].error is .Some(_) { .None } else { .Some(all[0].members.len()) }
+}
+
+/// A consumer closes and does not come back, and an admin removes it.
+priv fn test_remove_members(mut admin: kafka.Admin, name: str)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let a = open_soon(name, "one")
+    let b = open_soon(name, "two")
+    until_shared(mut a, mut b, 6)
+    a.close()
+    assert removed_by(mut admin, name, ["nobody", "one"]) == [25, 0]
+    // Kafka itself removes it after 10 seconds in the old way, and after 8 seconds in the new way.
+    let end = std.sys.Clock.now() + 7 * SECOND
+    while b.partitions().len() != 6 {
+        assert std.sys.Clock.now() < end
+        assert poll_error(mut b) is .None
+    }
+    // It is gone now.
+    assert removed_by(mut admin, name, ["one"]) == [25]
+
+    // This one still works, so it joins again.
+    assert removed_by(mut admin, name, ["two"]) == [0] && count_members(mut admin, name) == .Some(0)
+    end = std.sys.Clock.now() + 20 * SECOND
+    while count_members(mut admin, name) != .Some(1) || b.partitions().len() != 6 {
+        assert std.sys.Clock.now() < end
+        let _ = poll_error(mut b)
+    }
+    b.close_and_leave()
+    // A group that does not exist.
+    assert removed_by(mut admin, "${name}-none", ["one"]) == [25]
 }
 
 /// Waits until both brokers know the partitions. A client can ask any of them.

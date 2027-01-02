@@ -458,6 +458,17 @@ fn Connection.leave_classic_group(mut c: Connection, group: str, member: Member)
     decode_leave_group(c.round_trip(move w, 0)?)?
 }
 
+/// Removes the members that have these instance IDs. This broker must be the coordinator of the group, which can use the
+/// old or the new way. `ids` has no ID two times.
+fn Connection.remove_members(mut c: Connection, group: str, ids: [str]) -> Vec<MemberResult>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let w = c.request(LEAVE_GROUP, common_version(c.apis, LEAVE_GROUP, 5, 5)?)
+    write_remove_members(mut w, group, ids)
+    decode_remove_members(ids, c.round_trip(move w, 0)?)?
+}
+
 /// Leaves the group, so that Kafka gives the partitions to the other members at once. With an instance ID and without
 /// `for_good`, Kafka keeps them for some time.
 fn Connection.leave_group(mut c: Connection, group: str, member: Member, for_good: bool)
