@@ -339,8 +339,8 @@ while true {
 ```
 
 - Call it after each `poll`, and before you use the records. The first call returns the partitions from `open`.
-- If `poll`, `commit` or `keep_alive` fails, the changes are not lost: the next `take_changes` returns them. These calls
-  can also change the partitions if they do not fail.
+- If `poll`, `commit` or `keep_alive` fails, the changes are not lost: the next `take_changes` returns them. `commit`,
+  `seek_all` and `Producer.commit_with_offsets` can also change the partitions if they do not fail.
 - `GivenBack` means that the consumer gave the partition back in time, as far as it knows. `Lost` means that another
   consumer can already have read it before, for example after a long time without `poll`. Then other consumers usually get
   the records since the last `commit` again.
@@ -357,9 +357,10 @@ partition can go on with it:
   `Lost`, it is too late, because another consumer can already work with the partition.
 - For `Added`, load both, and do not use records before the saved offset. After a crash or a failed `commit`, they come
   again, and would count two times.
-- A consumer that lost its place can be slow, and save an old state over a newer one. So let the database check this in
-  the same write, for example with a version that each write increases: write only if the version is still the one that
-  you loaded. If it is not, stop the work with this partition, and load the state again.
+- A consumer that lost its place can be slow, and save an old state over a newer one. A version in the database stops
+  this. For `Added`, increase the version in the same step that loads the state. Then write only if the version is still
+  yours. If it is not, another consumer has the partition: forget the state, and do not work with this partition before
+  the next `Added`.
 - It is not enough to compare the offsets, because they can go back after `seek` or `LostRecords`. And if somebody deletes
   a topic and creates it again, they start again at 0. Then delete the saved states of this topic too.
 - If the results go to Kafka, a transaction does all this for you, see "Read, process and write exactly once".

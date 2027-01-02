@@ -204,20 +204,27 @@ test "poll returns the records before the change that their partition is gone" {
             assert keys_of(one)? == [FETCH, METADATA]
             // The next one hears it, before it asks for more records.
             if shares {
+                one.answer(classic_code(0))
                 one.answer(metadata_with(new_topic().id, [1]))
-                let _ = poll_error(mut c)
-                assert changes_of(mut c) == [(0, .Lost)] && positions_of(c).is_empty()
-            } else {
-                // It reads the new topic at once. Without topic IDs, its records look like the ones of the old topic.
-                one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 0)]))
-                one.answer(for_topic(fetched([(0, 0, records_from(0, 1)?)]), new_topic().id, name))
+                one.answer(offsets_answer(OFFSET_FETCH, [(0, 0, -1)]))
+                one.answer(for_topic(fetched([(0, 0, records_from(0, 1)?)]), new_topic().id))
                 one.answer(metadata_with(new_topic().id, [1]))
-                one.answer(for_topic(fetched([(0, 0, [])]), new_topic().id, name))
+                one.answer(for_topic(fetched([(0, 0, [])]), new_topic().id))
                 assert poll_summary(mut c) == .Ok([(0, 0, 1)])
-                assert keys_of(one)? == [LIST_OFFSETS, FETCH, METADATA, FETCH]
-                assert changes_of(mut c) == [(0, .Lost), (0, .Added)] && c.positions[0].topic.id == new_topic().id
-                assert c.valid_until > std.sys.Clock.now()
+                assert keys_of(one)? == [CLASSIC_HEARTBEAT, METADATA, OFFSET_FETCH, FETCH, METADATA, FETCH]
+                assert c.positions[0].topic.id == new_topic().id
+            } else {
+                // Without topic IDs, the records of the new topic look like the ones of the old topic. And somebody can
+                // create the topic again in the meantime.
+                let newest: [u8; 16] = if has_ids { new_topic().id } else { b"0123456789newest" }
+                one.answer(metadata_with(newest, [1]))
+                one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 0)]))
+                one.answer(for_topic(fetched([(0, 0, records_from(0, 1)?)]), newest, name))
+                assert poll_summary(mut c) == .Ok([(0, 0, 1)])
+                assert keys_of(one)? == [METADATA, LIST_OFFSETS, FETCH]
+                assert c.positions[0].topic.id == newest && c.positions[0].offset == 1
             }
+            assert changes_of(mut c) == [(0, .Lost), (0, .Added)] && c.valid_until > std.sys.Clock.now()
             c.member.id = ""
         }
     }
@@ -262,17 +269,16 @@ test "a topic that was created again does not hide the problems of another one" 
             let records = c.poll()?
             assert records.len() == 1 && records[0].topic == "t" && c.take_changes().is_empty()
 
+            if shares { one.answer(classic_code(0)) } else { one.answer(metadata) }
             if problem == "moved" {
                 one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 0)]))
                 one.answer(for_topic(fetched([(0, 0, records_from(20, 1)?)]), other.id))
-                one.answer(metadata)
-                one.answer(for_topic(fetched([(0, 0, [])]), other.id))
                 let next = c.poll()?
                 assert next.len() == 1 && next[0].topic == "u"
             } else if problem == "out of range" {
                 // It is not an error, because the consumer has a `start`.
                 assert c.problem is .None
-                c.use_next_metadata()
+                let _ = c.use_next_metadata()
             } else {
                 // It comes before everything else, also if this broker does not answer for a long time.
                 let error: Error = if problem == "damaged" { .BadCrc } else { .Broker(29) }
@@ -302,7 +308,7 @@ test "a problem with the old topic is not one of the new topic" {
             one.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, damaged(10)?)]))
             one.answer(metadata_with(new_topic().id, [1, 1]))
             assert poll_summary(mut c) == .Ok([(0, 10, 1)]) && c.problem is .Some(_)
-            c.use_next_metadata()
+            let _ = c.use_next_metadata()
             assert c.problem is .None && c.next_metadata is .None
             assert changes_of(mut c).len() == (if shares { 2 } else { 4 })
             c.member.id = ""
@@ -329,11 +335,11 @@ test "after the last records of a topic that was created again, other calls work
                     if !shares { one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 50)])) }
                     c.seek_all(.Latest)?
                     assert shares || (c.positions[0].topic.id == new_topic().id && c.positions[0].offset == 50)
-                    c.use_next_metadata()
+                    let _ = c.use_next_metadata()
                     assert shares || c.positions[0].offset == 50
                 } else {
-                    one.answer(metadata_with(new_topic().id, [1]))
                     if call == "commit" {
+                        if shares { one.answer(classic_code(0)) }
                         c.commit()?
                     } else {
                         let error: Option<Error> = try {
@@ -343,11 +349,50 @@ test "after the last records of a topic that was created again, other calls work
                         // Without a group that shares, nobody else can read the old records again.
                         assert error == if shares { .Some(.Broker(ILLEGAL_GENERATION)) } else { .None }
                     }
-                    // The old offset is not for the new topic.
-                    assert keys_of(one)? == [METADATA]
+                    // The old offset is not for the new topic. So it does not ask for metadata, which can be old.
+                    let keys = keys_of(one)?
+                    assert keys.is_empty() || (shares && call == "commit" && keys == [CLASSIC_HEARTBEAT])
                 }
                 assert c.next_metadata is .None
                 assert changes_of(mut c) == (if shares { [(0i32, PartitionChangeKind.Lost)].to_vec() } else { [(0i32, PartitionChangeKind.Lost), (0, .Added)].to_vec() })
+                c.member.id = ""
+            }
+        }
+    }
+}
+
+test "a commit before the next poll keeps the problem of another topic, and not of the old one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for shares in [false, true] {
+            for name in ["t", "u"] {
+                let c = if shares { classic(2, [0, 1]) } else { consumer(.Earliest, .Some("g")) }
+                defer c.close()
+                let other = Topic { name: "u", id: b"0123456789uuuuuu" }
+                if name == "u" {
+                    c.topics.push(ConsumerTopic { name: "u" })
+                    c.positions[1].topic = other.clone()
+                    if shares {
+                        c.member.owned = [part(0), GroupPartition { topic_id: other.id, partition: 1 }]
+                        c.member.assigned = c.member.owned.clone()
+                    }
+                }
+                let one = fake_broker(mut c.cluster, 1)?
+                defer one.close()
+                let place = PartitionPosition { topic: name.clone(), partition: 1, offset: c.positions[1].offset }
+                c.positions[1].saved = place.offset
+                // `poll` returned the last records of the old topic, and kept this problem.
+                c.problem = .Some(PollError { error: .BadCrc, partition: .Some(place.clone()) })
+                let m = topic_with([1, 1])?
+                m.topics[0].topic.id = new_topic().id
+                c.next_metadata = .Some(move m)
+                if shares { one.answer(classic_code(0)) }
+                c.commit()?
+                assert c.next_metadata is .None && c.positions.len() == (if !shares { 2 } else if name == "u" { 1 } else { 0 })
+                if name == "u" {
+                    assert poll_error(mut c) == .Some(PollError { error: .BadCrc, partition: .Some(place) })
+                } else {
+                    assert c.problem is .None
+                }
                 c.member.id = ""
             }
         }
