@@ -137,18 +137,25 @@ pub fn main()
 - After an error of `send`, also in one of its results, `send` and `commit` fail with the same error until
   you call `abort`. So you cannot commit only a part of the records.
 - After an error like `Closed` or `TimedOut` from `commit`, Kafka can have the commit. The docs of `commit` list the
-  codes where this is also true. Then `abort` fails too. Call `commit` again, or close the producer.
+  codes where this is also true. Call `commit` again, or `abort`: if `abort` works, Kafka did not do the commit, and
+  never will. But it can fail too, and in the old way (see below) it always does then. If nothing works, close the
+  producer.
 - Give each producer that works at the same time its own `transactional_id`, and use the same one after a
   restart. A new producer aborts the open transaction of the old one. The old one then fails with
   `Broker(47)`, `Broker(49)` or `Broker(90)`, also in `abort`, and you can only close it.
-- In rare cases, `abort` fails with `Broker(47)` or `Broker(90)` because a broker stops at the same time. Then close the
-  producer, and open a new one if no other program uses the ID.
 - Kafka aborts a transaction that is open for longer than `transaction_timeout_ms`, by default 1 minute.
-  Then the producer gets the same errors, and you need a new one.
+  Then the producer gets the same errors or `Broker(48)`, and usually you need a new one. With newer versions of
+  Kafka 4, `abort` can work, and then you can go on with the same producer.
 - While a transaction is open, consumers wait with all later records of its partitions. So keep it short.
   `close` aborts an open transaction.
 - Each `commit` needs some requests and writes to all partitions of the transaction. For many records, use
   large transactions. `SendQueue` does not support them.
+- **Kafka 4 has a newer way for transactions** (KIP-890), and the producer uses it if the brokers have it. Each
+  transaction gets its own number, so a late request can never come into the next one, and there are fewer requests.
+  Your code is the same. New clusters have it. After an update from Kafka 3, turn it on:
+  `admin.upgrade_feature("transaction.version", 2)`. Open producers use it after they connect again and call `abort`.
+- In the old way, `abort` fails in rare cases with `Broker(47)` or `Broker(90)` because a broker stops at the same time.
+  Then close the producer, and open a new one if no other program uses the ID.
 
 ## Send in the background
 

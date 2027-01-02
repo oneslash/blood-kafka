@@ -107,9 +107,11 @@ test "commit_with_offsets saves the position in the transaction" {
         assert commit_both(mut p, mut c) is .None
         let asked = to.requests()?
         assert asked.len() == 4 && asked[2] == adds_group(0) && asked[3] == ends(0, true)
-        let asked_from = from.requests()?
-        assert asked_from.len() == 3 && asked_from[0] == metadata_request() && asked_from[1].0 == FIND_COORDINATOR
-        assert asked_from[2] == saves(0, .None, [(0, 15)])
+        let asked_from = from.requests_with_version()?
+        assert asked_from.len() == 3 && asked_from[1].0 == FIND_COORDINATOR
+        assert (asked_from[0].0, asked_from[0].2.clone()) == metadata_request()
+        // From v5, this would be the new way.
+        assert asked_from[2].1 == 3 && (asked_from[2].0, asked_from[2].2.clone()) == saves(0, .None, [(0, 15)])
         assert saved_offsets(c) == [(15, 15), (20, 20)]
         assert commit_both(mut p, mut c) is .None && commit_error(mut c) is .None
         assert to.requests()?.is_empty() && from.requests()?.is_empty()

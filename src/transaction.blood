@@ -1,6 +1,11 @@
 /// Transactions of a producer (KIP-98): consumers with `ReadCommitted` get all records of a transaction, or
-/// none of them. This is the protocol of the Java client 3, which all brokers understand: Kafka must know
-/// each partition before it gets records. Kafka 4 has a newer one too (KIP-890).
+/// none of them. There are two ways:
+///
+/// - The old one works with all brokers. The coordinator must know each partition before it gets records, and only
+///   `abort` gets a new epoch.
+/// - The new one needs the level 2 of the feature `transaction.version`, which Kafka has since 4.0 (KIP-890). Kafka
+///   adds the partitions itself, and each end of a transaction gives a new epoch. So a late request can never come into
+///   the next transaction.
 namespace kafka
 
 priv const ADD_PARTITIONS_TO_TXN: i16 = 24
@@ -22,6 +27,9 @@ priv const OPERATION_NOT_ATTEMPTED: i16 = 55
 /// Same as 47, from newer brokers.
 priv const PRODUCER_FENCED: i16 = 90
 
+/// The first level of `transaction.version` with the new way.
+priv const NEW_TRANSACTIONS: i16 = 2
+
 /// Kafka usually ends a transaction in some milliseconds.
 priv const TRANSACTION_ENDS_MS: u64 = 20
 
@@ -31,17 +39,21 @@ struct Transaction {
     id: str = "",
     /// Kafka aborts a transaction after this time.
     timeout_ms: u32 = 0,
+    /// The producer uses the new way. This changes only with a new epoch, so never in the middle of a transaction, and
+    /// no epoch is in use for both ways.
+    is_new: bool = false,
     /// The broker that keeps the state.
     coordinator: Option<Address> = .None,
-    /// Kafka knows these partitions. `offset` has no meaning.
+    /// Kafka knows these partitions. `offset` has no meaning. Always empty in the new way.
     partitions: Vec<PartitionOffset> = [],
     /// The offsets of a consumer. They are in Kafka only after a `commit`.
     offsets: Vec<PartitionOffset> = [],
     /// Kafka can have an open transaction.
     open: bool = false,
-    /// Only `abort` can solve this. But if `unknown` is true, only `commit` can.
+    /// Only `abort` can solve this. But if `unknown` is true, `commit` can too, and in the old way only `commit` can.
     problem: Option<Error> = .None,
-    /// Kafka can have the `commit`, also from an earlier try. Only a `commit` without an error ends this.
+    /// Kafka can have the `commit`, also from an earlier try. Only a `commit` without an error ends this, or in the new
+    /// way also an `abort` without an error.
     unknown: bool = false,
 }
 
@@ -52,7 +64,7 @@ priv enum TransactionRequest {
     Add(Vec<PartitionOffset>),
     /// The transaction gets offsets of this group.
     AddGroup(str),
-    /// True is a commit.
+    /// True is a commit. In the new way, this gets a new epoch too.
     End(bool),
 }
 
@@ -73,13 +85,15 @@ fn Transaction.failed(mut t: Transaction, e: Error) { if t.is_used() && t.proble
 /// It takes at most `connection.timeout_ms`, and only a DNS lookup can take longer.
 ///
 /// After an error that is not `Broker`, for example `Closed` or `TimedOut`, Kafka can have done the commit. In rare
-/// cases, this is also true for the codes -1, 14, 15, 16, 48, 49, 51 and 90. Then `abort` fails too. Call `commit`
-/// again, or close the producer. If `abort` works, Kafka did not do the commit.
+/// cases, this is also true for the codes -1, 14, 15, 16, 48, 49, 51 and 90. Call `commit` again, or `abort`: if it
+/// works, Kafka did not do the commit, and never will. But `abort` can fail too, and before Kafka 4 it always does
+/// then. If nothing works, close the producer.
 ///
 /// `Broker(47)`, `Broker(49)` and `Broker(90)` mean that a newer producer has the same `transactional_id`,
 /// that the transaction was open for longer than `transaction_timeout_ms`, or that Kafka forgot the ID because
 /// nobody used it for some days. Then this producer cannot work any more. Close it, and open a new one if no other
-/// program uses the ID.
+/// program uses the ID. With Kafka 4, `Broker(48)` can also mean that the transaction was open for too long, and with
+/// newer versions, `abort` helps then.
 ///
 /// Fails with `InvalidInput` if the producer has no `transactional_id`, or after an unknown result of
 /// `commit_with_offsets`. Then call `commit_with_offsets` again.
@@ -137,9 +151,10 @@ priv fn Producer.add_offsets(mut p: Producer, group: str, mut c: Consumer, until
     if offsets.is_empty() { return }
     // Also after an error, Kafka can have the transaction.
     p.transaction.open = true
-    p.ask_coordinator(.AddGroup(group.clone()), until)?
+    // In the new way, the coordinator of the group does this.
+    if !p.transaction.is_new { p.ask_coordinator(.AddGroup(group.clone()), until)? }
     p.transaction.offsets = offsets.clone()
-    c.commit_in_transaction(p.transaction.id, p.first_sequence ?? NO_SEQUENCE, offsets, until)?
+    c.commit_in_transaction(p.transaction, p.first_sequence ?? NO_SEQUENCE, offsets, until)?
 }
 
 priv fn Producer.end_with_commit(mut p: Producer, until: u64)
@@ -160,18 +175,20 @@ priv fn Producer.end_with_commit(mut p: Producer, until: u64)
 ///
 /// It has the same time limit as `commit`. After an error, you can call it again. But after `Broker(47)`,
 /// `Broker(49)` or `Broker(90)`, this producer cannot work any more, see `commit`. If you cannot know if Kafka
-/// did the last `commit`, `abort` fails with the error of this `commit`.
+/// did the last `commit`, `abort` can fail with the error of this `commit`, and before Kafka 4 it always does.
 ///
-/// In rare cases, `abort` also fails with `Broker(47)` or `Broker(90)` if a broker stops at the same time, and there is
-/// no newer producer. Kafka did the abort then.
+/// Before Kafka 4, in rare cases, `abort` also fails with `Broker(47)` or `Broker(90)` if a broker stops at the same
+/// time, and there is no newer producer. Kafka did the abort then.
 pub fn Producer.abort(mut p: Producer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     if !p.transaction.is_used() { fail .InvalidInput }
-    if p.transaction.unknown { p.transaction.check()? }
+    let is_new = p.transaction.is_new
+    if p.transaction.unknown && !is_new { p.transaction.check()? }
     if !p.transaction.open && p.transaction.problem is .None { return }
     let until = deadline_after(p.cluster.config.timeout_ms.to_u64())
+    if is_new { return p.abort_new(until)? }
     try {
         if p.transaction.open { p.end_with_abort(until)? }
         // With a new epoch, Kafka refuses each late request of the old transaction.
@@ -179,6 +196,26 @@ pub fn Producer.abort(mut p: Producer)
     } catch { e => {
         p.transaction.failed(e)
         fail e
+    } }
+    p.transaction.ended()
+}
+
+/// In the new way, one request does all, also if Kafka has no transaction yet. It is safe after a `commit` with an
+/// unknown result: if Kafka did the commit, it refuses this request (48). If not, it refuses the commit from now on,
+/// because that one has the old epoch.
+priv fn Producer.abort_new(mut p: Producer, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    p.ask_coordinator(.End(false), until) catch { e => {
+        if !p.transaction.unknown {
+            p.transaction.failed(e)
+            fail e
+        }
+        // The caller still does not know about the commit, except if this producer cannot work any more.
+        let reason = if is_fenced(.Some(e)) { e } else { p.transaction.problem ?? e }
+        p.transaction.problem = .Some(reason)
+        fail reason
     } }
     p.transaction.ended()
 }
@@ -226,12 +263,17 @@ fn Producer.leave_transaction(mut p: Producer, until: u64)
     } }
 }
 
-/// Tells Kafka which partitions get records in this transaction.
+/// Tells Kafka which partitions get records in this transaction. In the new way, their leaders do it.
 fn Producer.add_partitions(mut p: Producer, batches: [Batch], until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     if !p.transaction.is_used() { return }
+    if p.transaction.is_new {
+        // Also after an error, Kafka can have the transaction.
+        p.transaction.open = true
+        return
+    }
     let new: Vec<PartitionOffset> = []
     for b in batches {
         if p.transaction.partitions.find_index({ x => x.partition == b.partition && x.topic.name == b.topic.name }) is .None {
@@ -321,14 +363,26 @@ priv fn Producer.ask_once(mut p: Producer, question: TransactionRequest, until: 
     match question {
         .Init => {
             let next = p.cluster.peers[i].conn.init_producer_id(p.transaction.id, p.transaction.timeout_ms, current)?
-            p.first_sequence = .Some(next)
-            // In the new epoch, the numbers of all partitions start at 0 again.
-            for t in mut p.topics { t.sequences = [] }
+            p.start_epoch(next, i)
         }
         .Add(partitions) => p.cluster.peers[i].conn.add_partitions(p.transaction.id, current, partitions)?,
         .AddGroup(group) => p.cluster.peers[i].conn.add_offsets(p.transaction.id, current, group)?,
-        .End(commit) => p.cluster.peers[i].conn.end_transaction(p.transaction.id, current, commit)?,
+        .End(commit) => {
+            if !p.transaction.is_new {
+                return p.cluster.peers[i].conn.end_transaction(p.transaction.id, current, commit)?
+            }
+            let next = p.cluster.peers[i].conn.end_new_transaction(p.transaction.id, current, commit)?
+            p.start_epoch(next, i)
+        }
     }
+}
+
+/// The coordinator, which is the peer `i`, gave us this epoch. It also says which way the next transactions use.
+priv fn Producer.start_epoch(mut p: Producer, first: Sequence, i: u64) {
+    p.first_sequence = .Some(first)
+    // In the new epoch, the numbers of all partitions start at 0 again.
+    for t in mut p.topics { t.sequences = [] }
+    p.transaction.is_new = p.cluster.peers[i].conn.transaction_version >= NEW_TRANSACTIONS
 }
 
 /// Request body, v3. `current` has the producer ID and the epoch.
@@ -365,7 +419,7 @@ priv fn write_add_offsets(mut w: std.bytes.Bytes, id: str, current: Sequence, gr
     write_no_tags(mut w)
 }
 
-/// Request body, v3.
+/// Request body, v3 to v5.
 priv fn write_transaction_offset_commit(
     mut w: std.bytes.Bytes,
     id: str,
@@ -381,7 +435,7 @@ priv fn write_transaction_offset_commit(
     write_offsets_of(mut w, false, member, partitions)
 }
 
-/// Request body, v3.
+/// Request body, v3 to v5.
 priv fn write_end_transaction(mut w: std.bytes.Bytes, id: str, current: Sequence, commit: bool) {
     write_bytes(mut w, id)
     write_i64(mut w, current.producer_id)
@@ -390,7 +444,7 @@ priv fn write_end_transaction(mut w: std.bytes.Bytes, id: str, current: Sequence
     write_no_tags(mut w)
 }
 
-/// AddOffsetsToTxn has the same answer.
+/// The answer, v3. AddOffsetsToTxn has the same one.
 priv fn decode_end_transaction(frame: [u8]) fails { Error } {
     let r = std.bytes.Reader.new(frame)
     skip_header(mut r)?

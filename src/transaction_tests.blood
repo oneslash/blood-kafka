@@ -79,15 +79,16 @@ priv fn finds() -> (i16, Vec<u8>) {
     (FIND_COORDINATOR, w.into_vec())
 }
 
-/// The partition, the epoch and the first number of each batch in a request of a transaction.
-priv fn transactional_sets(request: (i16, Vec<u8>)) -> Vec<(i32, u16, u32)> fails { Error } {
+/// The partition, the epoch and the first number of each batch in a request of a transaction. In the new way, the topic
+/// has an ID and no name.
+priv fn transactional_sets(request: (i16, Vec<u8>), is_new: bool = false) -> Vec<(i32, u16, u32)> fails { Error } {
     let (api_key, body) = request
     assert api_key == PRODUCE
     // The transactional ID, and acks -1.
     assert body[0..5] == b"\x03tx\xff\xff"
     let r = std.bytes.Reader.new(body[9..])
     assert read_len(mut r)? == 1
-    let name = read_len(mut r)?
+    let name = if is_new { 16 } else { read_len(mut r)? }
     let _ = read_span(mut r, name)?
     let all: Vec<(i32, u16, u32)> = []
     for _ in 0..read_len(mut r)? {
