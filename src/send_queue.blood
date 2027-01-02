@@ -235,9 +235,13 @@ priv struct TopicLanes {
     lanes: Vec<Lane>,
     /// Why this topic cannot get new batches now.
     problem: Option<Error>,
+    /// See `can_be_new`.
+    missing_until: u64 = 0,
+    /// After a problem, this is when to ask again. The other topics can need many rounds until then.
+    try_at: u64 = 0,
 }
 
-priv struct Flush {
+struct Flush {
     number: u64,
     reply: std.sync.Sink<Result<Stored, Error>>,
     /// The first error of a `push` between the `flush` before and this one.
@@ -245,7 +249,7 @@ priv struct Flush {
 }
 
 /// The state of `run`.
-priv struct Sending {
+struct Sending {
     /// The number of the next item.
     next: u64,
     topics: Vec<TopicLanes>,
@@ -335,7 +339,7 @@ pub fn SendQueue.run(q: SendQueue, failed: |move ProducerRecord, Error| -> () fr
     std.Vec.drain_with(move flushes) { move f => f.answer() }
 }
 
-priv fn Flush.answer(move f: Flush) {
+fn Flush.answer(move f: Flush) {
     let Flush { number: _, reply, error } = move f
     let result: Result<Stored, Error> = match error {
         .Some(e) => .Err(e),
@@ -374,7 +378,7 @@ priv fn Sending.take(mut s: Sending, q: SendQueue, timeout_ms: u64) -> bool need
     true
 }
 
-priv fn Sending.add(mut s: Sending, move item: QueueItem, deadline: u64) {
+fn Sending.add(mut s: Sending, move item: QueueItem, deadline: u64) {
     let QueueItem { record, bytes, reply } = move item
     let number = s.next
     s.next += 1
@@ -402,6 +406,12 @@ priv fn Sending.add(mut s: Sending, move item: QueueItem, deadline: u64) {
             s.topics.push(TopicLanes { name: record.topic.clone(), new: std.VecDeque.new(), lanes: [], problem: .None })
             s.topics.len() - 1
         }
+    }
+    if !s.topics[t].has_waiting() {
+        // A problem of earlier records is not a problem of this one.
+        s.topics[t].problem = .None
+        s.topics[t].missing_until = 0
+        s.topics[t].try_at = 0
     }
     s.topics[t].new.push_back(Waiting { number, record: move record, bytes, reply: place, deadline })
 }
@@ -540,7 +550,7 @@ priv fn Sending.fill(
 }
 
 /// Gets the metadata of the topics and the producer ID, if we need them.
-priv fn Sending.load(
+fn Sending.load(
     mut s: Sending,
     q: SendQueue,
     mut p: Producer,
@@ -550,38 +560,61 @@ priv fn Sending.load(
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     let now = std.sys.Clock.now()
-    let missing: Vec<u64> = []
+    // And if Kafka said that the topic does not exist.
+    let missing: Vec<(u64, bool)> = []
     let names: Vec<str> = []
+    let all_did_not_exist = true
     for t in 0..s.topics.len() {
+        if now < s.topics[t].try_at { continue }
+        let did_not_exist = s.topics[t].problem == .Some(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
         s.topics[t].problem = .None
         if !s.topics[t].has_waiting() { continue }
         // `refresh` gets the metadata for a topic with a batch, because it changes the batch too.
         if s.topics[t].lanes.find_index({ l => l.has_batch }) is .Some(_) { continue }
         if p.topic_index(s.topics[t].name) is .Some(i) && now < p.topics[i].valid_until
             && s.topics[t].partitions_exist(p.topics[i].metadata) { continue }
-        missing.push(t)
+        missing.push((t, did_not_exist))
+        all_did_not_exist = all_did_not_exist && did_not_exist
         names.push(s.topics[t].name.clone())
     }
     if !names.is_empty() {
+        // The other topics get the normal time.
+        let limit = if all_did_not_exist { std.num.min(until, deadline_after(NEW_TOPIC_MS)) } else { until }
         try {
-            let m = p.cluster.metadata(names, end_of_try(until))?
-            for t in missing {
+            let m = p.cluster.metadata(names, end_of_try(limit))?
+            for (t, _) in missing {
                 try { p.use_metadata(topic_metadata(m, s.topics[t].name)?) } catch { e => s.topics[t].problem = .Some(e) }
             }
-        } catch { e => for t in missing { s.topics[t].problem = .Some(e) } }
+        } catch { e => for (t, did_not_exist) in missing {
+            let keep = did_not_exist && is_no_answer(e)
+            s.topics[t].problem = .Some(if keep { .Broker(UNKNOWN_TOPIC_OR_PARTITION) } else { e })
+        } }
     }
-    p.load_producer_id(end_of_try(until)) catch { e => {
-        for t in 0..s.topics.len() { if s.topics[t].problem is .None { s.topics[t].problem = .Some(e) } }
-    } }
+    if s.topics.find_index({ t => t.has_waiting() && t.problem is .None }) is .Some(_) {
+        p.load_producer_id(end_of_try(until)) catch { e => {
+            for t in 0..s.topics.len() { if s.topics[t].problem is .None { s.topics[t].problem = .Some(e) } }
+        } }
+    }
     for t in 0..s.topics.len() {
-        if s.topics[t].problem is .Some(e) && !can_prepare_later(e) { s.end_topic(q, t, e, failed) }
+        if now < s.topics[t].try_at { continue }
+        let .Some(e) = s.topics[t].problem else {
+            s.topics[t].missing_until = 0
+            continue
+        }
+        // The other topics do not wait for a topic that can be new.
+        let is_missing = e == .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+        if can_prepare_later(e) || (is_missing && can_be_new(mut s.topics[t].missing_until)) {
+            s.topics[t].try_at = deadline_after(TRY_AGAIN_MS)
+        } else {
+            s.end_topic(q, t, e, failed)
+        }
     }
     // Topics that do not exist must not collect here.
     s.topics.retain { t => t.has_waiting() || p.topic_index(t.name) is .Some(_) }
 }
 
 /// Ends the records that waited too long for a batch.
-priv fn Sending.end_old(
+fn Sending.end_old(
     mut s: Sending,
     q: SendQueue,
     failed: |move ProducerRecord, Error| -> () from { failed },

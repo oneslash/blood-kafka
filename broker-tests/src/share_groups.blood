@@ -252,7 +252,10 @@ priv fn locks(mut p: kafka.Producer, mut c: kafka.ShareConsumer, mut copies: Vec
     // Broker 2 closed the connection in this time, and then Kafka can forget a delivery.
     assert again.len() == 1 && again[0].1 == mine[0].1 && again[0].2 == mine[0].2 && again[0].3 <= 2
     copies[mine[0].2] += 1
-    assert commit_work(mut c) == []
+    // This failed one time in CI, and nobody knows the error.
+    let left = commit_work(mut c)
+    for (_, e) in left { let _ = dbg(e) }
+    assert left.is_empty()
 }
 
 /// Another consumer has records and closes without `commit`.

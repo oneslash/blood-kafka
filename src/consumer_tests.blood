@@ -963,6 +963,34 @@ test "open waits for a leader to find the first offsets" {
     }
 }
 
+test "open waits some seconds for a new topic" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (count, ms) in [(3u64, 300u64), (60, 4900)] {
+            let c = consumer(.Latest, .None)
+            defer c.close()
+            c.positions = []
+            c.order = []
+            c.cluster.config.timeout_ms = 10_000
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            for _ in 0..count { one.answer(metadata_without_topic()) }
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 40), (1, 0, 50)]))
+            let before = std.sys.Clock.now()
+            let error: Option<Error> = try {
+                c.prepare()?
+                .None
+            } catch { e => .Some(e) }
+            assert ms_since(before) == ms
+            if count == 3 {
+                assert error is .None && next_offsets(c) == (40, 50)
+            } else {
+                assert error == .Some(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
+            }
+        }
+    }
+}
+
 test "open fails with the most important error" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         // 29 is TOPIC_AUTHORIZATION_FAILED. An answer without an error code and without an offset is wrong.

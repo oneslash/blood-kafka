@@ -239,6 +239,8 @@ test "one topic with a problem does not stop or change the others" {
             answer[53] = 120 // its name
             one.answer(if complete { answer } else { answer[0..60].to_vec() })
             one.answer(produced(TOPIC_ID, [(0, 0, 10)]))
+            // "x" can be new, so the queue asks again until the record is too old.
+            if complete { for _ in 0..12 { one.answer(answer) } }
             let q = SendQueue.new(move p, SendQueueConfig {})?
             defer q.close()
             q.push(ProducerRecord.new("x", .None, .Some("wrong"), []))?
@@ -251,6 +253,217 @@ test "one topic with a problem does not stop or change the others" {
                 assert run_all(q) == [("wrong", Error.HostNotFound)]
             }
         }
+    }
+}
+
+priv fn no_sending() -> Sending {
+    Sending {
+        next: 0, topics: [], batches: [], records: [], replies: Vec.new_linear(), free_replies: [],
+        flushes: Vec.new_linear(), push_error: .None, progress: false, dropped: 0,
+    }
+}
+
+priv fn item_for(topic: str) -> QueueItem {
+    QueueItem { record: .Some(ProducerRecord.new(topic, .None, .Some("a"), [])), bytes: 0, reply: .None }
+}
+
+fn Sending.end_all(move s: Sending) {
+    let Sending { replies, flushes, .. } = move s
+    std.Vec.drain_with(move replies) { move r => answer_and_release(move r, .Err(.Closed)) }
+    std.Vec.drain_with(move flushes) { move f => f.answer() }
+}
+
+test "the queue waits some seconds for a new topic" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let error: Error = .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+        for (count, ms) in [(3u64, 300u64), (60, 5000)] {
+            let p = producer([1, 1])
+            p.topics = []
+            p.cluster.config.timeout_ms = 10_000
+            let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+            defer one.close()
+            for _ in 0..count { one.answer(metadata_without_topic()) }
+            one.answer(metadata_with(TOPIC_ID, [1, 1]))
+            one.answer(produced(TOPIC_ID, [(0, 0, 10), (1, 0, 20)]))
+            let q = SendQueue.new(move p, SendQueueConfig {})?
+            defer q.close()
+            push_all(q, values(["a", "b"]))?
+            let before = std.sys.Clock.now()
+            let failed = run_all(q)
+            if count == 3 { assert failed == [] } else { assert failed == [("a", error), ("b", error)] }
+            assert ms_since(before) == ms
+        }
+    }
+}
+
+test "the queue waits for a topic each time that it is missing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let q = SendQueue.new(producer([1, 1]), SendQueueConfig {})?
+        defer q.close()
+        let p = producer([1, 1])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let s = no_sending()
+        s.topics.push(TopicLanes { name: "t", new: std.VecDeque.new(), lanes: [], problem: .None })
+        let failed: u64 = 0
+        // The time before the answer, the code of the topic, and how many records failed until then.
+        for (wait_ms, code, want) in [
+            (0i64, UNKNOWN_TOPIC_OR_PARTITION, 0u64), (3000, UNKNOWN_TOPIC_OR_PARTITION, 0), (1000, 0, 0),
+            (2000, UNKNOWN_TOPIC_OR_PARTITION, 0), (2500, LEADER_NOT_AVAILABLE, 0),
+            (2400, UNKNOWN_TOPIC_OR_PARTITION, 0),
+            (100, UNKNOWN_TOPIC_OR_PARTITION, 1), (100, UNKNOWN_TOPIC_OR_PARTITION, 1),
+            (4900, UNKNOWN_TOPIC_OR_PARTITION, 1), (100, UNKNOWN_TOPIC_OR_PARTITION, 2),
+        ] {
+            std.sim.Env.advance(std.time.millis(wait_ms))
+            if s.topics[0].new.is_empty() {
+                s.add(item_for("t"), NO_LIMIT)
+            }
+            p.topics[0].valid_until = 0
+            one.answer(metadata_with_error(code))
+            // The second call comes too soon, so it does not ask again. It keeps the problem.
+            for _ in 0..(if s.topics[0].try_at == 0 && code != 0 && want == 0 { 2u64 } else { 1 }) {
+                s.load(q, mut p, deadline_after(1000)) { move _, e => {
+                    assert e == .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+                    failed += 1
+                } }
+            }
+            assert failed == want && (code == 0) == (s.topics[0].problem is .None)
+        }
+        s.end_all()
+    }
+}
+
+test "no broker answers while the queue waits for a new topic" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        // The last try can start just before the end.
+        for (timeout_ms, answers, from_ms, to_ms) in [
+            (30_000u32, 1u64, 5000u64, 7600u64), (30_000, 2, 5000, 7600), (3000, 2, 3000, 3300),
+        ] {
+            // The queue does not ask for a producer ID before it knows a topic.
+            let p = producer([1, 1])
+            p.first_sequence = .None
+            p.topics = []
+            p.cluster.config.timeout_ms = timeout_ms
+            let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+            defer one.close()
+            for _ in 0..answers { one.answer(metadata_without_topic()) }
+            let q = SendQueue.new(move p, SendQueueConfig {})?
+            defer q.close()
+            push_all(q, values(["a"]))?
+            let before = std.sys.Clock.now()
+            assert run_all(q) == [("a", Error.Broker(UNKNOWN_TOPIC_OR_PARTITION))]
+            assert ms_since(before) >= from_ms && ms_since(before) <= to_ms
+        }
+    }
+}
+
+test "a missing topic does not take time from the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        let q = SendQueue.new(producer([1, 1]), SendQueueConfig {})?
+        defer q.close()
+        // It knows "t", but there are no records for it. So it does not need the producer ID.
+        let p = producer([1, 1])
+        defer p.close()
+        p.first_sequence = .None
+        p.cluster.config.timeout_ms = 30_000
+        let s = no_sending()
+        s.topics.push(TopicLanes { name: "t", new: std.VecDeque.new(), lanes: [], problem: .None })
+        for name in ["x", "y"] { s.add(item_for(name), NO_LIMIT) }
+        let missing: Error = .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+        // Kafka said that "y" does not exist, and then also that "x" does not exist.
+        for (x, other, ms) in [(Option.None<Error>, Error.TimedOut, 15_000u64), (.Some(missing), missing, 2500)] {
+            s.topics[1].problem = x
+            s.topics[2].problem = .Some(missing)
+            for t in 1..3u64 { s.topics[t].try_at = 0 }
+            let before = std.sys.Clock.now()
+            s.load(q, mut p, deadline_after(30_000)) { move _, _ => assert false }
+            assert ms_since(before) == ms
+            assert s.topics[1].problem == .Some(other) && s.topics[2].problem == .Some(missing)
+            // One more record for "y" does not start a new wait.
+            let until = s.topics[2].missing_until
+            s.add(item_for("y"), NO_LIMIT)
+            assert until == deadline_after(5000) && s.topics[2].missing_until == until
+            assert s.topics[2].problem == .Some(missing) && s.topics[2].try_at == deadline_after(100)
+            s.topics[2].missing_until = 0
+        }
+        s.end_all()
+    }
+}
+
+test "a new record does not get the problem of an earlier one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let q = SendQueue.new(producer([1, 1]), SendQueueConfig {})?
+        defer q.close()
+        let p = producer([1, 1])
+        defer p.close()
+        p.topics = []
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let s = no_sending()
+        let failed: u64 = 0
+        for n in 0..3u64 {
+            let deadline = deadline_after(2000)
+            s.add(item_for("t"), deadline)
+            assert s.topics[0].problem is .None
+            one.answer(metadata_without_topic())
+            s.load(q, mut p, deadline) { move _, _ => failed += 1 }
+            assert failed == n && s.topics[0].missing_until == deadline_after(5000)
+            // The record has less time than the topic.
+            std.sim.Env.advance(std.time.millis(2000))
+            s.end_old(q) { move _, e => {
+                assert e == .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+                failed += 1
+            } }
+            assert failed == n + 1
+            // The first time, the next record comes before the next try.
+            s.topics[0].try_at = deadline_after(50)
+            if n > 0 { std.sim.Env.advance(std.time.millis(8000)) }
+        }
+        s.end_all()
+    }
+}
+
+test "a lasting problem while the queue waits for a new topic" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        p.topics = []
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        let two = fake_broker(mut p.cluster, 2) catch { e => { p.close(); fail e } }
+        defer two.close()
+        one.answer(metadata_without_topic())
+        one.answer([])
+        two.answer([])
+        let q = SendQueue.new(move p, SendQueueConfig {})?
+        defer q.close()
+        push_all(q, values(["a"]))?
+        let before = std.sys.Clock.now()
+        assert run_all(q) == [("a", Error.UnexpectedEof)] && ms_since(before) == 100
+    }
+}
+
+test "a missing topic does not slow down the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
+        defer one.close()
+        let missing = metadata_without_topic()
+        missing[53] = 120 // the name "x"
+        one.answer(missing)
+        for offset in 10i64..15 { one.answer(produced(TOPIC_ID, [(0, 0, offset)])) }
+        for _ in 0..12 { one.answer(missing) }
+        let q = SendQueue.new(move p, SendQueueConfig {})?
+        defer q.close()
+        q.push(ProducerRecord.new("x", .None, .Some("wrong"), []))?
+        for n in 0..5 { q.push(large("a${n}", key_for(0), 900_000))? }
+        assert run_all(q) == [("wrong", Error.Broker(UNKNOWN_TOPIC_OR_PARTITION))]
+        let asked = one.requests()?
+        // One question about "x", then all batches of the other topic.
+        for n in 0..6 { assert (asked[n].0 == METADATA) == (n == 0) }
+        assert asked.len() >= 14 && asked.len() <= 17
     }
 }
 
@@ -279,7 +492,7 @@ test "a flush waits for a record of a new topic" {
         let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
         defer one.close()
         one.answer(metadata_with_error(LEADER_NOT_AVAILABLE))
-        one.answer(metadata_without_topic())
+        for _ in 0..12 { one.answer(metadata_without_topic()) }
         let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         push_all(q, values(["a"]))?
@@ -420,14 +633,15 @@ test "a topic is deleted while a batch is open" {
         let one = fake_broker(mut p.cluster, 1) catch { e => { p.close(); fail e } }
         defer one.close()
         one.answer(produced(TOPIC_ID, [(0, NOT_LEADER, -1), (1, 0, 10)]))
-        for _ in 0..2 { one.answer(metadata_without_topic()) }
+        for _ in 0..13 { one.answer(metadata_without_topic()) }
         let q = SendQueue.new(move p, SendQueueConfig {})?
         defer q.close()
         push_all(q, [large("a1", key_for(0), 5), large("b1", key_for(1), 500_000), large("b2", key_for(1), 500_000)])?
         let error: Error = .Broker(UNKNOWN_TOPIC_OR_PARTITION)
         assert run_all(q) == [("a1...", error), ("b2...", error)]
         // Nothing goes to the deleted topic.
-        assert one.requests()?.len() == 3
+        let asked = one.requests()?
+        for n in 0..asked.len() { assert (asked[n].0 == PRODUCE) == (n == 0) }
     }
 }
 

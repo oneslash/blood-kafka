@@ -11,6 +11,10 @@ priv const METADATA_MAX_AGE_MS: u64 = 300_000
 /// The time between two tries.
 priv const TRY_AGAIN_MS: u64 = 100
 
+/// After `Admin.create_topics`, each broker needs some time to know the topic. Until then, it says that the topic does
+/// not exist. Kafka says that this can take several seconds.
+priv const NEW_TOPIC_MS: u64 = 5000
+
 /// A broker of the cluster.
 priv struct Node {
     id: i32,
@@ -160,6 +164,54 @@ fn Cluster.metadata(mut c: Cluster, names: [str], until: u64, only_brokers: bool
         } catch { e => last = .Some(clearer(last, e)) }
     }
     fail last ?? .InvalidInput // no hosts
+}
+
+/// Like `metadata`, but it fails if one of the topics has an error. If Kafka says that a topic does not exist, it can
+/// be new, so this asks again for `NEW_TOPIC_MS`. The first answer must come before `first_until`.
+fn Cluster.topics(mut c: Cluster, names: [str], first_until: u64, until: u64) -> Metadata
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let missing: Error = .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+    let m = c.metadata(names, first_until)?
+    // The time for all new tries.
+    let end = std.num.min(until, deadline_after(NEW_TOPIC_MS))
+    loop {
+        let .Some(e) = topics_error(m, names) else { return m }
+        if e != missing { fail e }
+        if std.tasks.scope_cancelled() { fail .Closed }
+        if !can_wait(end) { fail e }
+        std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
+        try { m = c.metadata(names, end_of_try(end))? } catch { e => if !is_no_answer(e) { fail e } }
+    }
+}
+
+/// If no broker answers, an earlier answer that the topic does not exist is still the best one. But a problem with the
+/// login, which is a `Broker`, says more.
+fn is_no_answer(e: Error) -> bool { !(e is .Broker(_)) && can_retry(e) }
+
+/// The most important error of these topics. A new try can help with `LEADER_NOT_AVAILABLE`, and for some time with
+/// `UNKNOWN_TOPIC_OR_PARTITION`, but not with the others.
+priv fn topics_error(m: Metadata, names: [str]) -> Option<Error> {
+    let worst: Option<(u64, Error)> = .None
+    for name in names {
+        try { let _ = topic_metadata(m, name)? } catch { e => {
+            let rank: u64 = match e {
+                .Broker(LEADER_NOT_AVAILABLE) => 1,
+                .Broker(UNKNOWN_TOPIC_OR_PARTITION) => 2,
+                _ => 3,
+            }
+            if !(worst is .Some(w) && w.0 >= rank) { worst = .Some((rank, e)) }
+        } }
+    }
+    if worst is .Some(w) { .Some(w.1) } else { .None }
+}
+
+/// Call this after each answer that a topic does not exist. It is true for `NEW_TOPIC_MS` after the first one. Until
+/// then, the topic can be new. `missing_until` is 0 before the first call.
+priv fn can_be_new(mut missing_until: u64) -> bool needs { std.sys.Clock } {
+    if missing_until == 0 { missing_until = deadline_after(NEW_TOPIC_MS) }
+    std.sys.Clock.now() < missing_until
 }
 
 /// Gets a new producer ID from any broker.

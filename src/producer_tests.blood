@@ -263,6 +263,155 @@ test "send tries again if the topic has no leader for a short time" {
     }
 }
 
+test "a new topic that not all brokers know yet" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        p.topics = []
+        // A broker that does not answer gets only half of this time, but a new topic gets its 5 seconds.
+        p.cluster.config.timeout_ms = 6000
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let missing: Error = .Broker(UNKNOWN_TOPIC_OR_PARTITION)
+        // Nobody knows it, and after some seconds it is a mistake.
+        for _ in 0..60 { one.answer(metadata_without_topic()) }
+        let before = std.sys.Clock.now()
+        assert send(mut p, values(["a"])) == .Err(missing)
+        assert ms_since(before) == 4900
+        // The last answers are for the next `send`. Then a broker knows the topic.
+        let asked = one.requests()?.len()
+        assert asked == 50
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        // The leader does not know it, and then the metadata comes from a broker that does not know it.
+        one.answer(produced(TOPIC_ID, [(1, UNKNOWN_TOPIC_OR_PARTITION, -1)]))
+        one.answer(metadata_without_topic())
+        one.answer(produced(TOPIC_ID, [(1, UNKNOWN_TOPIC_OR_PARTITION, -1)]))
+        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+        one.answer(produced(TOPIC_ID, [(1, 0, 10)]))
+        before = std.sys.Clock.now()
+        assert send(mut p, values(["a"])) == .Ok([(1, [0], .Ok(10))])
+        assert ms_since(before) >= 1000 && ms_since(before) < 1500
+        let _ = one.requests()?
+
+        // After some seconds, all brokers know it. So now someone deleted it.
+        for (later_ms, is_deleted) in [(3000i64, false), (2000, true)] {
+            std.sim.Env.advance(std.time.millis(later_ms))
+            p.topics[0].turn = 0
+            one.answer(produced(TOPIC_ID, [(1, NOT_LEADER, -1)]))
+            one.answer(metadata_without_topic())
+            if !is_deleted { one.answer(produced(TOPIC_ID, [(1, 0, 11)])) }
+            assert send(mut p, values(["b"])) == .Ok([(1, [0], if is_deleted { .Err(missing) } else { .Ok(11) })])
+        }
+    }
+}
+
+test "a topic is created again with fewer partitions" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        let new_id: [u8; 16] = b"fedcba9876543210"
+        one.answer(produced(TOPIC_ID, [(0, UNKNOWN_TOPIC_ID, -1), (1, UNKNOWN_TOPIC_ID, -1)]))
+        one.answer(metadata_with(new_id, [1]))
+        one.answer(produced(new_id, [(0, 0, 0)]))
+        let before = std.sys.Clock.now()
+        // The broker knows the new topic, so there is no reason to wait for partition 1.
+        assert send(mut p, [to_partition(0, "a"), to_partition(1, "b")]) == .Ok([
+            (0, [0], .Ok(0)), (1, [1], .Err(.Broker(UNKNOWN_TOPIC_OR_PARTITION))),
+        ])
+        assert ms_since(before) < 200 && one.requests()?.len() == 3
+    }
+}
+
+/// The topics "0", "1" and so on, with these codes.
+priv fn metadata_with_codes(codes: [i16]) -> Metadata {
+    let topics: Vec<TopicMetadata> = []
+    for i in 0..codes.len() {
+        topics.push(TopicMetadata { topic: Topic { name: "${i}", id: TOPIC_ID }, error_code: codes[i], partitions: [] })
+    }
+    Metadata { correlation_id: 0, error_code: 0, brokers: [], topics: move topics }
+}
+
+test "the most important error of some topics" {
+    for (codes, want) in [
+        ([0i16, 0, 0], Option.None<Error>), ([0, 3, 5], .Some(Error.Broker(3))), ([5, 3, 0], .Some(.Broker(3))),
+        ([5, 0, 5], .Some(.Broker(5))), ([3, 29, 17], .Some(.Broker(29))), ([5, 3, 17], .Some(.Broker(17))),
+    ] { assert topics_error(metadata_with_codes(codes), ["0", "1", "2"]) == want }
+    assert topics_error(metadata_with_codes([3]), ["0", "1"]) == .Some(.Malformed)
+}
+
+test "a problem while we wait for a new topic" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        silent_brokers()
+        // After two answers, nobody answers any more, or Kafka has a lasting problem with the topic.
+        for (last, want, limit) in [(0i16, UNKNOWN_TOPIC_OR_PARTITION, 5000u64), (29, 29i16, 200)] {
+            let c = two_brokers()
+            defer c.close()
+            c.config.timeout_ms = 20_000
+            let one = fake_broker(mut c, 1)?
+            defer one.close()
+            for _ in 0..2 { one.answer(metadata_without_topic()) }
+            if last != 0 { one.answer(metadata_with_error(last)) }
+            let before = std.sys.Clock.now()
+            let got: Option<Error> = try {
+                let _ = c.topics(["t"], deadline_after(20_000), deadline_after(20_000))?
+                .None
+            } catch { e => .Some(e) }
+            assert got == .Some(.Broker(want)) && ms_since(before) <= limit
+        }
+    }
+}
+
+test "a lasting problem while we wait for a new topic" {
+    assert is_no_answer(.TimedOut) && is_no_answer(.Closed)
+    assert !is_no_answer(.Malformed) && !is_no_answer(.Broker(SASL_AUTHENTICATION_FAILED))
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = two_brokers()
+        defer c.close()
+        let one = fake_broker(mut c, 1)?
+        defer one.close()
+        let two = fake_broker(mut c, 2)?
+        defer two.close()
+        one.answer(metadata_without_topic())
+        one.answer([])
+        two.answer([])
+        let before = std.sys.Clock.now()
+        let got: Option<Error> = try {
+            let _ = c.topics(["t"], deadline_after(20_000), deadline_after(20_000))?
+            .None
+        } catch { e => .Some(e) }
+        assert got == .Some(.UnexpectedEof) && ms_since(before) == 100
+    }
+}
+
+test "a cancelled task does not say that a topic does not exist" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let p = producer([1, 1])
+        defer p.close()
+        p.topics = []
+        let one = fake_broker(mut p.cluster, 1)?
+        defer one.close()
+        for _ in 0..5 { one.answer(metadata_without_topic()) }
+        let got: Option<Error> = .None
+        provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+            scope {
+                let token = std.tasks.scope_token()
+                scope {
+                    // While `send` waits for its second try.
+                    let waiting = fork {
+                        let _ = token.wait_timeout(20_000_000)
+                        token.cancel()
+                    }
+                    if send(mut p, values(["a"])) is .Err(e) { got = .Some(e) }
+                    waiting.join_ok()
+                }
+            }
+        }
+        assert got == .Some(.Closed)
+    }
+}
+
 test "a topic that is created again gets the records" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         let p = producer([1, 2])
@@ -296,11 +445,22 @@ test "a topic that is created again gets the records" {
         assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(0))])
         assert sequence_in(sets_in(one.requests()?[1], -1, new_id)?[0].1) == (7000, 3, 0)
 
-        // It was deleted, and nobody created it again.
+        // The topic is new again, and one broker does not know it yet.
+        p.topics[0].turn = 1
+        one.answer(produced(new_id, [(0, NOT_LEADER, -1)]))
+        one.answer(metadata_without_topic())
+        one.answer(produced(new_id, [(0, 0, 1)]))
+        assert send(mut p, values(["a"])) == .Ok([(0, [0], .Ok(1))])
+        let _ = one.requests()?
+
+        // It was deleted, and nobody created it again. All brokers know a topic after some seconds, so this is no
+        // broker that does not know it yet.
+        std.sim.Env.advance(std.time.millis(5000))
         one.answer(produced(new_id, [(0, UNKNOWN_TOPIC_ID, -1)]))
         one.answer(metadata_without_topic())
         p.topics[0].turn = 1
         assert send(mut p, values(["a"])) == .Ok([(0, [0], .Err(.Broker(UNKNOWN_TOPIC_OR_PARTITION)))])
+        p.cluster.config.timeout_ms = 50
         one.answer(metadata_without_topic())
         assert send(mut p, values(["a"])) == .Err(.Broker(UNKNOWN_TOPIC_OR_PARTITION))
         assert one.requests()?.len() == 3
@@ -1168,6 +1328,7 @@ test "new and old topics need metadata" {
         assert one.requests()?.len() == 2
 
         // Nothing is sent if one topic does not exist.
+        p.cluster.config.timeout_ms = 50
         one.answer(metadata_without_topic())
         let both = [ProducerRecord.new("t", .None, .None, []), ProducerRecord.new("u", .None, .None, [])]
         assert send(mut p, both) is .Err(_)

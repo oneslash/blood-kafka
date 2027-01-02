@@ -12,6 +12,8 @@ priv fn test_producer(mut c: kafka.Connection)
 {
     same_partitions_as_java()?
     passed("our keys and the Java keys select the same partitions")
+    new_topics()?
+    passed("we use topics at once after we create them")
     batch_too_large()?
     passed("Kafka refuses one batch, and stores the others")
     many_batches()?
@@ -25,6 +27,32 @@ priv fn open_producer() -> kafka.Producer
     fails { kafka.Error }
 {
     kafka.Producer.open(kafka.ProducerConfig { hosts: ["localhost:19093", "localhost:19092"] })?
+}
+
+/// Broker 1 creates the topics, and we ask broker 2, which can learn of them some milliseconds later.
+priv fn new_topics()
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { kafka.Error }
+{
+    let a = open_admin("localhost:19092")?
+    defer a.close()
+    let p = kafka.Producer.open(kafka.ProducerConfig { hosts: ["localhost:19093"] })?
+    defer p.close()
+    let names: Vec<str> = []
+    for n in 0..30u64 {
+        let (first, second) = ("new-${n}-a", "new-${n}-b")
+        check_results(a.create_topics([kafka.NewTopic { name: first.clone() }])?, [(0, first.clone())])
+        let _ = send_numbers(mut p, first, 1, 1)?
+        check_results(a.create_topics([kafka.NewTopic { name: second.clone() }])?, [(0, second.clone())])
+        let c = kafka.Consumer.open(kafka.ConsumerConfig {
+            hosts: ["localhost:19093"],
+            topics: [kafka.ConsumerTopic { name: second.clone() }],
+            start: .Earliest,
+        })?
+        c.close()
+        for name in [first, second] { names.push(name.clone()) }
+    }
+    for r in a.delete_topics(names)? { assert r.error is .None }
 }
 
 /// Sends the numbers `from` to `to` without a key.
