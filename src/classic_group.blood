@@ -448,15 +448,17 @@ priv fn Consumer.leave_generation(mut c: Consumer) {
     c.drop_positions()
 }
 
-/// For a request of a member that joins again. Kafka takes its offsets while it waits for the other members. But after
+/// For a request of a member that must join again. Kafka takes its offsets while it waits for the other members. But after
 /// its answer, it needs the new generation, and the leader must share the partitions first. So this does the next steps
-/// of the join, but it does not give partitions back: only `poll` does this.
+/// of the join, also the first one, because the connection of a join can break. But it does not give partitions back:
+/// only `poll` does this.
 fn Consumer.continue_join(mut c: Consumer, until: u64, waits: bool)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
-    while c.joining is .Some(joining) && c.joins_again() {
-        let wait_until = if waits && joining.generation != JOIN { until } else { 0 }
+    while c.joins_again() {
+        let is_sync = c.joining is .Some(joining) && joining.generation != JOIN
+        let wait_until = if waits && is_sync { until } else { 0 }
         let must_wait = c.join(until, wait_until) catch { e => {
             // The group changes one more time. Kafka takes offsets with the generation that we have now.
             if e == .Broker(REBALANCE_IN_PROGRESS) { return }

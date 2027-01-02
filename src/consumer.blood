@@ -697,7 +697,8 @@ pub fn Consumer.seek_to_last_commit(mut c: Consumer) {
 /// every 5 seconds, and every 3 seconds in the old way of Kafka 3. Without `share_partitions`, it does nothing.
 ///
 /// It does not move partitions, so you can still `commit` after it. But if Kafka wants to move some of
-/// them, it waits only 5 minutes for the next `poll`, and then it removes the consumer.
+/// them, it waits only 5 minutes for the next `poll`, and then it removes the consumer. With
+/// `assignors: [.CooperativeSticky]`, it does not remove it, but nobody else gets these partitions before the next `poll`.
 ///
 /// It has the same time limit and the same errors as `commit`. After one of the errors that `commit` has for a lost
 /// place, you can stop the work, because other consumers get these records again. If you use
@@ -1401,8 +1402,8 @@ priv fn Consumer.prepare_next_try(mut c: Consumer, e: Error, until: u64)
 {
     c.stats.problems += 1
     if c.joins_again() && e is .Broker(ILLEGAL_GENERATION | REBALANCE_IN_PROGRESS) {
-        // The group has the next generation, and the answer comes soon. This member still has its partitions.
-        if c.joining is .None || !can_wait(until) { fail .Broker(REBALANCE_IN_PROGRESS) }
+        // The group has the next generation, and the next try gets it. This member still has its partitions.
+        if !can_wait(until) { fail .Broker(REBALANCE_IN_PROGRESS) }
         std.sys.Clock.sleep(std.time.millis(TRY_AGAIN_MS.to_i64()))
         return
     }
@@ -1423,7 +1424,12 @@ priv fn Consumer.prepare_read_again(mut c: Consumer, mut last: Option<Error>, e:
     fails { Error }
 {
     last = error_after(last, e)
-    c.prepare_next_try(e, until) catch { _ => fail last ?? e }
+    c.prepare_next_try(e, until) catch { _ => {
+        let result = last ?? e
+        // Same as there: it did not lose its place.
+        if c.joins_again() && result == .Broker(ILLEGAL_GENERATION) { fail .Broker(REBALANCE_IN_PROGRESS) }
+        fail result
+    } }
 }
 
 /// The next request finds the coordinator again, or gets the new epoch first.
@@ -1531,7 +1537,8 @@ priv fn Consumer.follow_once(mut c: Consumer, until: u64) -> bool
     std.sys.Clock.now() < c.member.heartbeat_at
 }
 
-/// Before a request that needs the place in the group. Only `poll` joins the group. See `continue_join` for `waits`.
+/// Before a request that needs the place in the group. Only `poll` joins the group without one. See `continue_join` for
+/// `waits`.
 priv fn Consumer.stay_in_group(mut c: Consumer, until: u64, waits: bool)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }

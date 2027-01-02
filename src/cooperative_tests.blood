@@ -213,23 +213,25 @@ test "the leader shares the partitions, and leaves out the ones that move" {
 test "commit works during the whole change of the group" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
         // Kafka waits for the other members, or it has the next generation, and then the leader needs some time. Or the
-        // group changes one more time.
-        for step in ["waits", "has the next generation", "refuses the old generation", "changes again"] {
+        // group changes one more time. Or the connection of the join broke, and then `commit` joins again.
+        for step in ["waits", "has the next generation", "refuses the old generation", "changes again", "broke", "27"] {
             let c = changing(2, [0, 1])
             defer c.close()
             let one = fake_broker(mut c.cluster, 1)?
             defer one.close()
             let own = second_connection(mut c.cluster, 1)?
             defer own.close()
-            one.answer(nothing_new())
-            assert poll_summary(mut c) == .Ok([]) && own.requests()? == [join_with("member-a", [0, 1], 2)]
-            let _ = one.requests()?
+            if step != "broke" {
+                one.answer(nothing_new())
+                assert poll_summary(mut c) == .Ok([]) && own.requests()? == [join_with("member-a", [0, 1], 2)]
+                let _ = one.requests()?
+            }
             c.positions[1].offset = 15
             c.positions[0].saved = 10
             c.save_all_at = std.u64.MAX
             c.member.heartbeat_at = 0
 
-            let generation = if step == "waits" { 2i32 } else { 3 }
+            let generation = if step == "waits" { 2i32 } else if step == "27" { 4 } else { 3 }
             one.answer(metadata_with(TOPIC_ID, [1, 1]))
             match step {
                 // The open connection is not for the join.
@@ -239,7 +241,7 @@ test "commit works during the whole change of the group" {
                     own.answer(sync_answer(0, [0]))
                 }
                 // The answer to the join is not here yet when the commit starts.
-                "refuses the old generation" => {
+                "refuses the old generation" | "broke" => {
                     one.answer(offsets_answer(OFFSET_COMMIT, [(1, ILLEGAL_GENERATION, 0)]))
                     answer_later(mut own, 50, [ready(3), sync_answer(0, [0])])
                     one.answer(metadata_with(TOPIC_ID, [1, 1]))
@@ -248,6 +250,12 @@ test "commit works during the whole change of the group" {
                     own.answer(ready(3))
                     own.answer(sync_answer(REBALANCE_IN_PROGRESS, []))
                     own.answer(classic_code(REBALANCE_IN_PROGRESS))
+                    if step == "27" {
+                        own.answer(offsets_answer(OFFSET_COMMIT, [(1, REBALANCE_IN_PROGRESS, 0)]))
+                        own.answer(ready(4))
+                        own.answer(sync_answer(0, [0]))
+                        one.answer(metadata_with(TOPIC_ID, [1, 1]))
+                    }
                 }
             }
             if step != "waits" { own.answer(offsets_answer(OFFSET_COMMIT, [(1, 0, 0)])) }
@@ -255,6 +263,7 @@ test "commit works during the whole change of the group" {
             let all = one.requests()?
             all.append_move(own.requests()?)
             assert all.contains(commit_in(generation, [(1, 15)]))
+            if step == "broke" { assert all.contains(join_with("member-a", [0, 1], 2)) && all.contains(sync_with(3, [])) }
             // Only `poll` gives partitions back.
             assert positions_of(c) == [(0, 10), (1, 15)] && c.removed is .None && c.member.epoch == generation
             assert c.member.must_join == (step == "waits" || step == "changes again")
@@ -263,41 +272,70 @@ test "commit works during the whole change of the group" {
     }
 }
 
-test "commit says that the group changes, and the consumer keeps its partitions" {
+test "commit fails if the leader needs too long, and the consumer keeps its partitions" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        // The leader needs too long, or the connection of the join broke.
-        for (is_broken, code) in [
-            (false, REBALANCE_IN_PROGRESS), (true, ILLEGAL_GENERATION), (true, REBALANCE_IN_PROGRESS),
-        ] {
+        // It takes offsets of the old generation no more, and of the new one not yet.
+        for code in [ILLEGAL_GENERATION, REBALANCE_IN_PROGRESS] {
             let c = changing(2, [0])
             defer c.close()
             let one = fake_broker(mut c.cluster, 1)?
             defer one.close()
-            c.positions[0].offset = 15
-            c.save_all_at = std.u64.MAX
-            c.member.heartbeat_at = deadline_after(60_000)
             let own = second_connection(mut c.cluster, 1)?
             defer own.close()
-            if is_broken {
-                // Only the next `poll` joins again.
+            one.answer(nothing_new())
+            assert poll_summary(mut c) == .Ok([])
+            c.positions[0].offset = 15
+            c.save_all_at = std.u64.MAX
+            own.answer(ready(3))
+            for _ in 0..20 {
                 one.answer(metadata_with(TOPIC_ID, [1, 1]))
-                own.answer(offsets_answer(OFFSET_COMMIT, [(0, code, 0)]))
-            } else {
-                one.answer(nothing_new())
-                assert poll_summary(mut c) == .Ok([])
-                own.answer(ready(3))
-                // Kafka does not take offsets before the leader shared the partitions.
-                for _ in 0..20 {
-                    one.answer(metadata_with(TOPIC_ID, [1, 1]))
-                    one.answer(offsets_answer(OFFSET_COMMIT, [(0, code, 0)]))
-                }
+                one.answer(offsets_answer(OFFSET_COMMIT, [(0, code, 0)]))
             }
             let start = std.sys.Clock.now()
-            assert commit_error(mut c) == .Some(if is_broken { .Broker(REBALANCE_IN_PROGRESS) } else { .TimedOut })
+            assert commit_error(mut c) is .Some(.TimedOut | .Broker(REBALANCE_IN_PROGRESS))
             assert std.sys.Clock.now() - start <= 1_000_000_000
-            assert positions_of(c) == [(0, 15)] && c.removed is .None && c.member.epoch == (if is_broken { 2 } else { 3 })
+            assert positions_of(c) == [(0, 15)] && c.removed is .None && c.member.epoch == 3
             c.member.id = ""
         }
+    }
+}
+
+test "with Range, keep_alive says that the place is lost" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = classic(2, [0])
+        defer c.close()
+        c.member.must_join = true
+        c.member.heartbeat_at = 0
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        one.answer(classic_code(ILLEGAL_GENERATION))
+        assert keep_alive_error(mut c) == .Some(.Broker(ILLEGAL_GENERATION)) && c.removed is .Some(_)
+        assert one.requests()? == [classic_heartbeat_of(2)]
+        c.member.id = ""
+    }
+}
+
+test "keep_alive never says that the place is lost if the consumer still has it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = changing(2, [0])
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let own = second_connection(mut c.cluster, 1)?
+        defer own.close()
+        // The group changes all the time.
+        for n in 3i32..30 {
+            own.answer(ready(n))
+            own.answer(sync_answer(REBALANCE_IN_PROGRESS, []))
+            own.answer(classic_code(ILLEGAL_GENERATION))
+        }
+        c.member.heartbeat_at = 0
+        assert keep_alive_error(mut c) == .Some(.Broker(REBALANCE_IN_PROGRESS))
+        assert c.removed is .None && positions_of(c) == [(0, 10)] && std.sys.Clock.now() <= 1_000_000_000
+        assert own.requests()?[..4] == [
+            join_with("member-a", [0], 2), sync_with(3, []), classic_heartbeat_of(3), join_with("member-a", [0], 3),
+        ]
+        c.member.id = ""
     }
 }
 
@@ -504,7 +542,7 @@ test "the group has no assignor of this consumer" {
 
 test "a commit in a transaction works during the change of the group" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
-        for step in ["ready", "the leader is slow", "lost", "broken"] {
+        for step in ["ready", "the leader is slow", "broke", "lost", "never ready"] {
             let p = sink()
             defer p.close()
             let to = fake_broker(mut p.cluster, 1)?
@@ -516,7 +554,7 @@ test "a commit in a transaction works during the change of the group" {
             defer one.close()
             let own = second_connection(mut c.cluster, 1)?
             defer own.close()
-            if step != "broken" {
+            if step != "broke" {
                 one.answer(nothing_new())
                 assert poll_summary(mut c) == .Ok([])
             }
@@ -525,17 +563,17 @@ test "a commit in a transaction works during the change of the group" {
             one.answer(metadata_with(TOPIC_ID, [1, 1]))
             to.answer(ended_with(0))
             match step {
-                "ready" | "the leader is slow" => {
+                "ready" | "the leader is slow" | "broke" => {
                     own.answer(ready(3))
-                    answer_later(mut own, if step == "ready" { 0 } else { 400 }, [sync_answer(0, [0]), added([(0, 0)])])
+                    answer_later(mut own, if step == "the leader is slow" { 400 } else { 0 }, [sync_answer(0, [0]), added([(0, 0)])])
                     to.answer(ended_with(0))
                 }
                 "lost" => own.answer(join_refused(UNKNOWN_MEMBER_ID)),
-                _ => own.answer(added([(0, ILLEGAL_GENERATION)])),
+                _ => { for _ in 0..20 { one.answer(added([(0, ILLEGAL_GENERATION)])) } }
             }
             let e = commit_both(mut p, mut c)
             match step {
-                "ready" | "the leader is slow" => {
+                "ready" | "the leader is slow" | "broke" => {
                     assert e is .None && positions_of(c) == [(0, 15)]
                     // It waits for the leader, and does not ask Kafka again and again.
                     let sent = own.requests()?

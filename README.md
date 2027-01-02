@@ -333,8 +333,8 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
 - Until all consumers have only `CooperativeSticky`, the ones that also have `Range` still give back all partitions.
 - A partition that moves has no consumer until the old one called `poll`.
 - `commit` works during the change. But it can wait for the consumer that shares the partitions, until this one calls
-  `poll`, `commit` or `keep_alive`. If this takes too long, or if the connection broke, it fails, for example with
-  `Broker(27)` or `TimedOut`. Then the consumer can still have its partitions: call `poll`, and then `commit` again.
+  `poll`, `commit` or `keep_alive`. If this takes too long, it fails, for example with `Broker(27)` or `TimedOut`. Then
+  the consumer can still have its partitions: call `poll`, and then `commit` again.
 - The new way of Kafka 4 does not use this setting, because there, consumers always read on.
 
 ### Restart a consumer without a change of the group
