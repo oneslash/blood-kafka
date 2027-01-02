@@ -1466,7 +1466,8 @@ test "a broker can only answer for the partitions of its question" {
             (1i32, 20i64, Result<Vec<u64>, Error>.Ok([0, 1])), (1, NO_OFFSET, .Err(.Malformed)), (2, 20, .Err(.Malformed)),
         ] {
             let found: Result<Vec<u64>, Error> = try {
-                .Ok(answered_positions([position(0, 1, 10), position(1, leader, offset)], 1, f)?)
+                let all = [position(0, 1, 10), position(1, leader, offset)]
+                .Ok(answered_positions(all, asked_in(all), 1, f)?)
             } catch { e => .Err(e) }
             assert found == want
         }
