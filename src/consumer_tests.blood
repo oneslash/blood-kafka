@@ -1734,8 +1734,8 @@ test "the consumer knows how far it is behind" {
             defer one.close()
             let before = c.partitions()
             assert before == [
-                ConsumerPartition { topic: "t", partition: 0, offset: .Some(10), end: .None, is_paused: false },
-                ConsumerPartition { topic: "t", partition: 1, offset: .None, end: .None, is_paused: false },
+                ConsumerPartition { topic: "t", partition: 0, offset: .Some(10), end: .None, is_paused: false, reads_from: .Some(1) },
+                ConsumerPartition { topic: "t", partition: 1, offset: .None, end: .None, is_paused: false, reads_from: .Some(1) },
             ]
             assert before[0].lag() is .None
 
@@ -1743,7 +1743,7 @@ test "the consumer knows how far it is behind" {
             one.answer(fetched_until([(0, 0, records_from(10, 2)?), (1, 0, [])], 18, 15, []))
             assert poll_summary(mut c) == .Ok([(0, 10, 2)])
             let after = c.partitions()
-            assert after[0] == ConsumerPartition { topic: "t", partition: 0, offset: .Some(12), end: .Some(end), is_paused: false }
+            assert after[0] == ConsumerPartition { topic: "t", partition: 0, offset: .Some(12), end: .Some(end), is_paused: false, reads_from: .Some(1) }
             assert after[0].lag() == .Some((end - 12).to_u64())
             // This position is after the end.
             assert after[1].end == .Some(end) && after[1].lag() == .Some(0)

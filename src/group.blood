@@ -228,12 +228,13 @@ priv fn write_heartbeat(
     topics: [str],
     owned: [GroupPartition],
     instance_id: Option<str> = .None,
+    rack: Option<str> = .None,
 ) {
     write_bytes(mut w, group)
     write_bytes(mut w, member_id)
     write_i32(mut w, epoch)
     write_nullable(mut w, instance_id)
-    write_null(mut w) // rack
+    write_nullable(mut w, rack)
     write_i32(mut w, GIVE_BACK_MS)
     write_len(mut w, topics.len())
     for t in topics { write_bytes(mut w, t) }

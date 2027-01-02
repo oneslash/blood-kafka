@@ -28,6 +28,8 @@ services:
     environment: &environment
       KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
       KAFKA_NODE_ID: 1
+      KAFKA_BROKER_RACK: one
+      KAFKA_REPLICA_SELECTOR_CLASS: org.apache.kafka.common.replica.RackAwareReplicaSelector
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
@@ -103,6 +105,7 @@ services:
     environment:
       <<: *environment
       KAFKA_NODE_ID: 2
+      KAFKA_BROKER_RACK: two
       # Kafka 4.4 often loses the first request on a new connection between two brokers, and sends it again after about
       # 2 seconds. With a shorter time here, this connection is closed again by then, and the lag of a share group needs
       # more than 30 seconds.

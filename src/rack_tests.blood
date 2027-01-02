@@ -1,0 +1,317 @@
+/// `ConsumerConfig.rack`. Topic "t", as in `consumer_tests.blood`. Broker 1 is the leader, and broker 2 is nearer.
+namespace kafka
+
+/// An answer without records. Each partition has the broker to read from, or -1.
+priv fn nearer(partitions: [(i32, i32)]) -> Vec<u8> {
+    let all: Vec<(i32, i16, Vec<u8>)> = []
+    for (partition, _) in partitions { all.push((partition, 0, [])) }
+    let w = std.bytes.Bytes.from_vec(fetched(all))
+    for n in 0..partitions.len() {
+        // Each partition has 37 bytes, and 2 bytes are after the last one.
+        w.put_u32_be(w.len() - 2 - 37 * (partitions.len() - n) + 31, partitions[n].1.to_u32())
+    }
+    w.into_vec()
+}
+
+priv fn rack_fetch(partitions: [(i32, i64)], max_wait_ms: u32, rack: str) -> (i16, Vec<u8>) {
+    let t = FetchTopicRequest { topic: Topic { name: "t", id: TOPIC_ID }, partitions: [] }
+    for (partition, offset) in partitions { t.partitions.push(FetchPartitionRequest { partition, offset }) }
+    let w = std.bytes.Bytes.new()
+    write_fetch(mut w, 18, [move t], FetchLimits { max_wait_ms }, .ReadCommitted, rack)
+    (FETCH, w.into_vec())
+}
+
+/// Reads partition 0 from offset 10, and does not wait. `near` is the broker that the leader named, or -1.
+priv fn in_rack(near: i32) -> Consumer needs { std.sys.Clock } {
+    let c = one_partition(.None)
+    c.rack = .Some("b")
+    if near >= 0 {
+        c.positions[0].replica = near
+        c.positions[0].replica_until = deadline_after(300_000)
+    }
+    c
+}
+
+test "the fetch request and the heartbeat have the rack" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let (_, with) = rack_fetch([(0, 10)], 0, "b")
+        let (_, without) = rack_fetch([(0, 10)], 0, "")
+        // The rack and the tags are the end of the request.
+        assert with[with.len() - 3..] == b"\x02b\x00" && without[without.len() - 2..] == b"\x01\x00"
+        assert with[0..with.len() - 3] == without[0..without.len() - 2]
+
+        let f = FetchResponse.decode(18, with_id(nearer([(0, 2), (1, -1)])))?
+        assert f.topics[0].partitions[0].preferred_replica == 2 && f.topics[0].partitions[1].preferred_replica == -1
+
+        for rack in [Option<str>.None, .Some("b")] {
+            let c = sharing(.Earliest, [0])
+            defer c.close()
+            c.rack = rack.clone()
+            c.member.heartbeat_at = 0
+            c.limits.max_wait_ms = 0
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            one.answer(assigned(2, [0]))
+            one.answer(fetched([(0, 0, [])]))
+            assert poll_summary(mut c) == .Ok([])
+            let w = std.bytes.Bytes.new()
+            write_heartbeat(mut w, "g", "member-a", 2, ["t"], [part(0)], .None, rack)
+            assert one.requests()?[0] == (CONSUMER_GROUP_HEARTBEAT, w.into_vec())
+            c.member.id = ""
+        }
+    }
+}
+
+test "an empty rack is not allowed" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for (rack, is_right) in [(Option<str>.None, true), (.Some("b"), true), (.Some(""), false)] {
+            let error: Option<Error> = try {
+                let c = Consumer.of_config(ConsumerConfig {
+                    hosts: ["a:1"], topics: [ConsumerTopic { name: "t" }], start: .Latest, rack: rack.clone(),
+                })?
+                assert c.rack == rack
+                c.close()
+                .None
+            } catch { e => .Some(e) }
+            assert error == (if is_right { .None } else { .Some(.InvalidInput) })
+        }
+    }
+}
+
+test "the consumer reads from the broker that the leader names" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = in_rack(-1)
+        defer c.close()
+        c.limits.max_wait_ms = 500
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        assert c.partitions()[0].reads_from == .Some(1)
+        // The same `poll` asks the other broker.
+        one.answer(nearer([(0, 2)]))
+        two.answer(fetched([(0, 0, records_from(10, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 10, 1)]) && c.partitions()[0].reads_from == .Some(2)
+        assert one.requests()? == [rack_fetch([(0, 10)], 500, "b")] && two.requests()? == [rack_fetch([(0, 10)], 500, "b")]
+        two.answer(fetched([(0, 0, records_from(11, 1)?)]))
+        assert poll_summary(mut c) == .Ok([(0, 11, 1)]) && one.requests()?.is_empty() && keys_of(two)? == [FETCH]
+
+        // Only the leader knows the offsets.
+        one.answer(offsets_answer(LIST_OFFSETS, [(0, 0, 40)]))
+        assert seek_all_error(mut c, .Latest) is .None && c.positions[0].offset == 40
+        assert keys_of(one)? == [LIST_OFFSETS] && two.requests()?.is_empty()
+
+        // After 5 minutes, it asks the leader again. This is the best broker now.
+        assert c.positions[0].replica_until == deadline_after(300_000)
+        c.positions[0].replica_until = deadline_after(1_000)
+        for (ms, asks_two) in [(999i64, true), (1, false)] {
+            std.sim.Env.advance(std.time.millis(ms))
+            if asks_two { two.answer(fetched([(0, 0, [])])) } else { one.answer(nearer([(0, 1)])) }
+            c.limits.max_wait_ms = 0
+            assert poll_summary(mut c) == .Ok([]) && c.stats.problems == 0
+            assert c.partitions()[0].reads_from == (if asks_two { .Some(2) } else { .Some(1) })
+            assert keys_of(one)?.is_empty() == asks_two && keys_of(two)?.is_empty() != asks_two
+        }
+        assert c.positions[0].replica == -1
+    }
+}
+
+test "a problem with the nearer broker: the leader sends the records" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for problem in ["is down", "closes", "is not known", "out of range", "moved", "diverging", "damaged", "wrong answer"] {
+            let c = in_rack(if problem == "is not known" { 3 } else { 2 })
+            defer c.close()
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let asks_two = problem != "is down" && problem != "is not known"
+            if problem != "is down" {
+                let two = fake_broker(mut c.cluster, 2)?
+                defer two.close()
+                if problem == "closes" { two.answer([]) }
+                if problem == "out of range" { two.answer(fetched([(0, OFFSET_OUT_OF_RANGE, [])])) }
+                if problem == "moved" { two.answer(fetched([(0, NOT_LEADER, [])])) }
+                if problem == "diverging" { two.answer(ends_at(0, 0, 5)) }
+                if problem == "damaged" { two.answer(fetched([(0, 0, damaged(10)?)])) }
+                if problem == "wrong answer" { two.answer(fetched([(1, 0, [])])) }
+                one.answer(fetched([(0, 0, records_from(10, 1)?)]))
+                assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+                assert keys_of(two)?.len() == (if asks_two { 1 } else { 0 })
+            } else {
+                one.answer(fetched([(0, 0, records_from(10, 1)?)]))
+                assert poll_summary(mut c) == .Ok([(0, 10, 1)])
+            }
+            // Without a rack, the leader does not name the other broker again.
+            assert one.requests()?[0] == rack_fetch([(0, 10)], 0, "")
+            assert c.stats.problems == 1 && c.problem is .None && c.positions[0].lost is .None
+            assert c.partitions()[0].reads_from == .Some(1)
+
+            // New metadata can have this broker.
+            assert c.valid_until == (if problem == "is not known" { 0 } else { std.u64.MAX })
+            c.valid_until = std.u64.MAX
+            for (ms, rack) in [(59_000i64, ""), (1_000, "b")] {
+                std.sim.Env.advance(std.time.millis(ms))
+                one.answer(fetched([(0, 0, [])]))
+                assert poll_summary(mut c) == .Ok([]) && one.requests()? == [rack_fetch([(0, 11)], 0, rack)]
+            }
+        }
+    }
+}
+
+test "poll says a problem with a broker that the leader names again and again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = in_rack(2)
+        defer c.close()
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        // This leader does not need a rack for it.
+        two.answer(fetched([(0, 0, damaged(10)?)]))
+        one.answer(nearer([(0, 2)]))
+        two.answer(fetched([(0, 0, damaged(10)?)]))
+        assert poll_error(mut c) == in_partition(.BadCrc, 0, 10)
+        assert keys_of(one)? == [FETCH] && keys_of(two)? == [FETCH, FETCH]
+    }
+}
+
+test "after a change of the leader, the consumer asks the new one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The leader and its epoch in the new metadata.
+        for (leader, epoch, stays) in [(1i32, 5i32, true), (1, 6, false), (3, 5, false), (-1, 5, false)] {
+            let c = in_rack(2)
+            defer c.close()
+            c.positions[0].leader_epoch = 5
+            c.positions[0].leader_only_until = 7
+            c.next_metadata = .Some(Metadata.decode(13, with_id(metadata_epochs([(leader, epoch)])))?)
+            c.use_next_metadata()
+            assert (c.positions[0].replica == 2) == stays
+            let wanted: Option<i32> = if stays { .Some(2) } else if leader < 0 { .None } else { .Some(leader) }
+            assert c.partitions()[0].reads_from == wanted
+            assert c.positions[0].leader_only_until == (if stays { 7 } else { 0 })
+        }
+        // The topic does not have this partition now.
+        let gone = in_rack(2)
+        defer gone.close()
+        gone.next_metadata = .Some(Metadata.decode(13, with_id(metadata_with(TOPIC_ID, [])))?)
+        gone.use_next_metadata()
+        assert gone.partitions()[0].reads_from is .None
+        // The topic is created again.
+        let c = in_rack(2)
+        defer c.close()
+        c.next_metadata = .Some(Metadata.decode(13, with_id(metadata_with(b"fedcba9876543210", [1])))?)
+        c.use_next_metadata()
+        assert c.positions[0].replica == -1
+    }
+}
+
+test "a broker can be the leader of one partition, and nearer for another one" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for step in ["works", "is down", "only the leader is paused"] {
+            let c = consumer(.Fail, .None)
+            defer c.close()
+            c.rack = .Some("b")
+            c.limits.max_wait_ms = 0
+            c.positions[0].replica = 2
+            c.positions[0].replica_until = deadline_after(300_000)
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            if step == "works" {
+                let two = fake_broker(mut c.cluster, 2)?
+                defer two.close()
+                two.answer(fetched([(0, 0, records_from(10, 1)?), (1, 0, records_from(20, 1)?)]))
+                assert poll_summary(mut c) == .Ok([(0, 10, 1), (1, 20, 1)])
+                assert two.requests()? == [rack_fetch([(0, 10), (1, 20)], 0, "b")] && one.requests()?.is_empty()
+                continue
+            }
+            if step == "only the leader is paused" {
+                c.pause("t", 1)?
+                one.answer(fetched([(0, 0, records_from(10, 1)?)]))
+                assert poll_summary(mut c) == .Ok([(0, 10, 1)]) && c.stats.problems == 1 && c.problem is .None
+                continue
+            }
+            // The problem of partition 1 needs new metadata.
+            one.answer(metadata_with(TOPIC_ID, [1, 2]))
+            one.answer(fetched([(0, 0, records_from(10, 1)?)]))
+            assert poll_summary(mut c) == .Ok([(0, 10, 1)]) && c.problem is .Some(_)
+            assert keys_of(one)? == [METADATA, FETCH]
+        }
+    }
+}
+
+test "the end of a partition is never before the position" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        // The other broker hears later about new records.
+        for (near, end, wanted) in [(2i32, 8i64, 10i64), (2, 12, 12), (-1, 8, 8)] {
+            let c = in_rack(near)
+            defer c.close()
+            let b = fake_broker(mut c.cluster, if near < 0 { 1 } else { near })?
+            defer b.close()
+            b.answer(fetched_until([(0, 0, [])], end, end, []))
+            assert poll_summary(mut c) == .Ok([]) && c.partitions()[0].end == .Some(wanted)
+        }
+    }
+}
+
+test "poll waits if the nearer broker does not read requests" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        let c = in_rack(2)
+        defer c.close()
+        c.limits.max_wait_ms = 500
+        let one = fake_broker(mut c.cluster, 1)?
+        defer one.close()
+        let two = fake_broker(mut c.cluster, 2)?
+        defer two.close()
+        c.cluster.peers[1].conn.be_quiet(60_000)
+        let start = std.sys.Clock.now()
+        assert poll_summary(mut c) == .Ok([]) && ms_since(start) == 500
+        assert one.requests()?.is_empty() && two.requests()?.is_empty()
+    }
+}
+
+test "a nearer broker for one partition does not change the others" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed } {
+        for step in ["the leader names it", "it has a problem", "no broker has this ID", "after a problem"] {
+            let c = consumer(.Fail, .None)
+            defer c.close()
+            c.rack = .Some("b")
+            c.limits.max_wait_ms = 0
+            let one = fake_broker(mut c.cluster, 1)?
+            defer one.close()
+            let two = fake_broker(mut c.cluster, 2)?
+            defer two.close()
+            if step == "after a problem" {
+                // Only this leader must send the records itself.
+                c.positions[1].leader_only_until = deadline_after(60_000)
+                one.answer(fetched([(0, 0, [])]))
+                two.answer(fetched([(1, 0, [])]))
+                assert poll_summary(mut c) == .Ok([])
+                assert one.requests()? == [rack_fetch([(0, 10)], 0, "b")] && two.requests()? == [rack_fetch([(1, 20)], 0, "")]
+                continue
+            }
+            c.positions[1].leader = 1
+            if step == "the leader names it" {
+                // `poll` has records, so it does not ask the other broker now.
+                let answer = nearer([(0, 2)])
+                answer.truncate(answer.len() - 2)
+                answer[28] = 3
+                let other = fetched([(1, 0, records_from(20, 1)?)])
+                for b in other[29..] { answer.push(b) }
+                one.answer(answer)
+                assert poll_summary(mut c) == .Ok([(1, 20, 1)]) && two.requests()?.is_empty()
+                assert c.partitions()[0].reads_from == .Some(2) && c.partitions()[1].reads_from == .Some(1)
+                continue
+            }
+            c.positions[0].replica = if step == "it has a problem" { 2 } else { 3 }
+            c.positions[0].replica_until = deadline_after(300_000)
+            if step == "it has a problem" {
+                two.answer(fetched([(1, 0, [])]))
+                one.answer(fetched([(1, 0, [])]))
+            }
+            one.answer(fetched([(0, 0, []), (1, 0, [])]))
+            assert poll_summary(mut c) == .Ok([]) && c.stats.problems == 1
+            let all = one.requests()?
+            assert all[all.len() - 1] == rack_fetch([(0, 10), (1, 20)], 0, "")
+            assert all.len() == (if step == "it has a problem" { 2 } else { 1 })
+        }
+    }
+}

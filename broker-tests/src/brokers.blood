@@ -11,9 +11,10 @@ priv fn test_brokers(mut a: kafka.Admin)
 {
     let info = a.cluster_info()?
     assert info.brokers.len() == 2 && !info.id.is_empty()
-    for (i, port) in [(0u64, 19092i32), (1, 19093)] {
+    for (i, port, rack) in [(0u64, 19092i32, "one"), (1, 19093, "two")] {
         let b = info.brokers[i]
-        assert b.node_id == i.to_i32() + 1 && b.host == "localhost" && b.port == port && b.rack is .None && !b.is_fenced
+        assert b.node_id == i.to_i32() + 1 && b.host == "localhost" && b.port == port
+        assert b.rack == .Some(rack.clone()) && !b.is_fenced
     }
 
     // Each broker answers for itself. In `compose.yml`, only broker 2 has a value for the second one.

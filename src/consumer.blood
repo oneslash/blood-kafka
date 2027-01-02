@@ -7,6 +7,7 @@ priv const COORDINATOR_NOT_AVAILABLE: i16 = 15
 priv const NOT_COORDINATOR: i16 = 16
 /// A new leader does not know yet which records all copies have.
 priv const OFFSET_NOT_AVAILABLE: i16 = 78
+priv const REPLICA_NOT_AVAILABLE: i16 = 9
 /// A partition got another leader after our metadata, or the broker does not know yet about it.
 priv const FENCED_LEADER_EPOCH: i16 = 74
 priv const UNKNOWN_LEADER_EPOCH: i16 = 75
@@ -28,6 +29,8 @@ priv const NO_OFFSET: i64 = -1
 priv const SAVE_ALL_MS: u64 = 3_600_000
 /// A broker counts in milliseconds, so its answer can come a bit before the end of the wait.
 priv const EARLY_NS: u64 = 5_000_000
+/// After a problem with a broker that is not the leader, the leader sends the records for this time.
+priv const LEADER_ONLY_MS: u64 = 60_000
 
 /// Where to start if the group has no saved offset, or if Kafka does not have the offset any more.
 @derive(Copy, Eq, Show)
@@ -101,6 +104,12 @@ pub struct ConsumerConfig {
     /// `[.CooperativeSticky, .Range]`, and then with `[.CooperativeSticky]`.
     pub assignors: Vec<Assignor> = [.Range],
     pub limits: FetchLimits = FetchLimits {},
+    /// Where this program runs (`client.rack`), for example the name of its data center. If a broker with the same
+    /// `broker.rack` has a copy of a partition, `poll` reads from it and not from the leader. This can be cheaper and
+    /// faster, but new records come a little later. The brokers need this setting too:
+    /// `replica.selector.class=org.apache.kafka.common.replica.RackAwareReplicaSelector`. Without it, `poll` reads from
+    /// the leaders. `ConsumerPartition.reads_from` shows the broker.
+    pub rack: Option<str> = .None,
     /// The most memory for the decompressed records of one `PartitionRecords`. If one batch needs more,
     /// `poll` fails with `TooLarge`. One `poll` can return each partition two times.
     pub max_records_bytes: u64 = DEFAULT_MAX_BYTES,
@@ -148,6 +157,9 @@ pub struct ConsumerPartition {
     pub end: Option<i64>,
     /// `poll` does not read it, see `Consumer.pause`.
     pub is_paused: bool,
+    /// The `node_id` of the broker that the next `poll` asks first: the leader, or another one with a copy, see
+    /// `ConsumerConfig.rack`. `.None` if there is no leader.
+    pub reads_from: Option<i32>,
 }
 
 /// How far the consumer is behind the end of the partition, in offsets. Kafka uses some offsets for
@@ -166,6 +178,12 @@ priv struct Position {
     no_leader: Error = .Broker(LEADER_NOT_AVAILABLE),
     /// The newest leader epoch that we know from metadata, or -1.
     leader_epoch: i32 = -1,
+    /// The leader said that this broker is nearer, so `poll` reads from it. Or -1.
+    replica: i32 = -1,
+    /// When to ask the leader again which broker is the best one.
+    replica_until: u64 = 0,
+    /// After a problem with `replica`, the leader must send the records itself until this time.
+    leader_only_until: u64 = 0,
     /// The next offset to read, or `NO_OFFSET`.
     offset: i64,
     /// The leader epoch of the last record before `offset`, or -1 if we do not know it.
@@ -194,6 +212,9 @@ priv struct Position {
     /// `poll` asks nothing about this partition, until the program calls `resume`.
     is_paused: bool = false,
 }
+
+/// The broker for the next fetch. Only the leader knows the offsets.
+priv fn Position.source(p: Position) -> i32 { if p.replica >= 0 && p.offset != NO_OFFSET { p.replica } else { p.leader } }
 
 priv fn Position.place(p: Position) -> PartitionPosition {
     PartitionPosition { topic: p.topic.name.clone(), partition: p.partition, offset: p.offset }
@@ -258,6 +279,9 @@ pub linear struct Consumer {
     /// metadata before reading the new topic. With `share`, the requests to the group do this.
     priv must_refresh: bool = false,
     priv limits: FetchLimits,
+    priv rack: Option<str> = .None,
+    /// Some partitions have another broker now, so the next fetch can have their records.
+    priv ask_again: bool = false,
     priv max_records_bytes: u64,
     priv isolation: Isolation,
     priv cluster: Cluster,
@@ -303,7 +327,7 @@ pub fn Consumer.open(move config: ConsumerConfig) -> Consumer
 fn Consumer.of_config(move config: ConsumerConfig) -> Consumer needs { std.sys.Random } fails { Error } {
     let ConsumerConfig {
         hosts, topics, start, group, share_partitions, instance_id, session_timeout_ms, assignors, limits,
-        max_records_bytes, isolation, connection,
+        rack, max_records_bytes, isolation, connection,
     } = move config
     if topics.is_empty() || (start is .Time(ms) && ms < 0) { fail .InvalidInput }
     if share_partitions {
@@ -317,6 +341,7 @@ fn Consumer.of_config(move config: ConsumerConfig) -> Consumer needs { std.sys.R
     } else if instance_id is .Some(_) {
         fail .InvalidInput
     }
+    if rack == .Some("") { fail .InvalidInput }
     let member = if share_partitions { Member.new(instance_id)? } else { Member { id: "" } }
     let cluster = Cluster.new(hosts, move connection)?
     Consumer {
@@ -332,6 +357,7 @@ fn Consumer.of_config(move config: ConsumerConfig) -> Consumer needs { std.sys.R
         group_try_at: 0,
         removed: .None,
         limits,
+        rack: move rack,
         max_records_bytes,
         isolation,
         cluster: move cluster,
@@ -398,7 +424,7 @@ fn Consumer.close_until(move c: Consumer, until: u64, for_good: bool)
         has_slow_error: _, only_classic: _, session_ms: _, assignors: _, joining: _, sizes: _, holds_back: _,
         sizes_valid_until: _, group_try_at: _, removed: _, lost_progress: _, changes: _,
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
-        retry: _, valid_until: _, stats: _,
+        retry: _, valid_until: _, stats: _, rack: _, ask_again: _,
     } = move c
     cluster.close()
 }
@@ -596,7 +622,7 @@ priv fn Consumer.quiet_until(mut c: Consumer) -> u64 needs { std.sys.Poll, std.s
     if c.positions.is_empty() { return 0 }
     let first = NO_LIMIT
     let ids: Vec<i32> = []
-    for p in c.positions { if !p.is_paused && !ids.contains(p.leader) { ids.push(p.leader) } }
+    for p in c.positions { if !p.is_paused && !ids.contains(p.source()) { ids.push(p.source()) } }
     for id in ids { first = std.num.min(first, c.cluster.leader_quiet_until(id)) }
     first
 }
@@ -875,6 +901,7 @@ pub fn Consumer.partitions(c: Consumer) -> Vec<ConsumerPartition> {
             offset: known(p.offset),
             end: known(p.end),
             is_paused: p.is_paused,
+            reads_from: if p.source() < 0 { .None } else { .Some(p.source()) },
         })
     }
     all
@@ -1152,6 +1179,7 @@ priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) needs { std.sys.Cloc
                 c.positions[i].used = false
                 c.positions[i].end = NO_OFFSET
                 c.positions[i].is_paused = false
+                c.positions[i].replica = -1
                 c.changes.remove(t.topic.name, c.positions[i].partition, .Lost)
                 c.changes.add(t.topic.name, c.positions[i].partition)
                 if c.problem is .Some(e) && e.partition is .Some(p) && p.topic == t.topic.name { c.problem = .None }
@@ -1163,6 +1191,8 @@ priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) needs { std.sys.Cloc
             if is_new { c.positions[i].leader_epoch = epoch }
             let leader = leader_of(t, c.positions[i].partition)?
             if is_new || leader != c.positions[i].leader {
+                c.positions[i].replica = -1
+                c.positions[i].leader_only_until = 0
                 c.positions[i].refused = false
                 c.positions[i].old_leader_until = 0
             }
@@ -1177,6 +1207,7 @@ priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) needs { std.sys.Cloc
             c.positions[i].no_leader = .Broker(LEADER_NOT_AVAILABLE)
         } catch { e => {
             c.positions[i].leader = -1
+            c.positions[i].replica = -1
             c.positions[i].no_leader = e
             c.positions[i].refused = false
             c.positions[i].old_leader_until = 0
@@ -1195,7 +1226,7 @@ priv fn epoch_of(t: TopicMetadata, partition: i32) -> i32 {
 priv fn Consumer.leaders(mut c: Consumer, has_offset: bool, for_poll: bool) -> Vec<i32> {
     let ids: Vec<i32> = []
     for i in 0..c.positions.len() {
-        let (id, no_leader) = (c.positions[i].leader, c.positions[i].no_leader)
+        let (id, no_leader) = (c.positions[i].source(), c.positions[i].no_leader)
         if (c.positions[i].offset != NO_OFFSET) != has_offset || c.positions[i].lost is .Some(_) { continue }
         if for_poll && c.positions[i].is_paused { continue }
         if c.cluster.nodes.find_index({ n => n.id == id }) is .None {
@@ -1308,14 +1339,28 @@ priv fn checked(
     all
 }
 
-/// One fetch from each leader. Adds the new records to `records`. The brokers wait for new records
-/// until `wait_until`, and all steps end at `until`.
+/// Finds the offsets, and then reads from all brokers. Adds the new records to `records`. The brokers wait for new
+/// records until `wait_until`, and all steps end at `until`.
 priv fn Consumer.poll_once(mut c: Consumer, mut records: Vec<PartitionRecords>, wait_until: u64, until: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     c.find_offsets(c.start, until, true)
+    // The leader can send us to a nearer broker, and if this one has a problem, back to the leader.
+    for _ in 0..3 {
+        c.fetch_once(mut records, wait_until, until)
+        // With `retry`, the caller does it with new metadata.
+        if !c.ask_again || c.retry || !records.is_empty() || std.sys.Clock.now() >= until { return }
+    }
+}
+
+/// One fetch from each broker.
+priv fn Consumer.fetch_once(mut c: Consumer, mut records: Vec<PartitionRecords>, wait_until: u64, until: u64)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    c.check_replicas()
+    c.ask_again = false
     let (peers, failed) = c.cluster.leaders(c.reading_leaders(true), until)
-    for (_, e) in failed { c.report(e, .None) }
+    for (id, e) in failed { c.source_failed(id, e) }
 
     let limits = c.limits
     // A broker without new records must not slow down a broker that has more.
@@ -1329,24 +1374,72 @@ priv fn Consumer.poll_once(mut c: Consumer, mut records: Vec<PartitionRecords>, 
         let topics = c.fetch_topics(id)
         try {
             c.cluster.peers[i].conn.check_before_send()?
-            sent.push((id, i, c.cluster.peers[i].conn.send_fetch(topics, limits, c.isolation)?))
-        } catch { e => c.report(e, .None) }
+            sent.push((id, i, c.cluster.peers[i].conn.send_fetch(topics, limits, c.isolation, c.rack_for(id))?))
+        } catch { e => c.source_failed(id, e) }
     }
     c.busy = false
     for (id, i, s) in sent {
         try {
             let f = c.cluster.peers[i].conn.receive_fetch(s)?
             c.use_response(id, f, mut records)?
-        } catch { e => c.report(e, .None) }
+        } catch { e => c.source_failed(id, e) }
     }
 }
 
-/// The fetch request for one leader.
-priv fn Consumer.fetch_topics(c: Consumer, leader: i32) -> Vec<FetchTopicRequest> {
+/// Goes back to the leader if it is time to ask it for the best broker, or if we do not know the address of `replica`.
+priv fn Consumer.check_replicas(mut c: Consumer) needs { std.sys.Clock } {
+    for i in 0..c.positions.len() {
+        let id = c.positions[i].replica
+        if id < 0 { continue }
+        if std.sys.Clock.now() >= c.positions[i].replica_until {
+            c.positions[i].replica = -1
+        } else if c.cluster.nodes.find_index({ n => n.id == id }) is .None {
+            c.leave_replica(i, .Broker(REPLICA_NOT_AVAILABLE))
+            // It can be a new broker.
+            c.valid_until = 0
+        }
+    }
+}
+
+/// The rack for a fetch request. Without it, the leader sends the records itself. The rack is for all partitions of the
+/// request.
+priv fn Consumer.rack_for(c: Consumer, id: i32) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if c.positions.find_index({ p => p.source() == id && p.leader_only_until > now }) is .Some(_) { return "" }
+    c.rack.clone() ?? ""
+}
+
+/// A problem with a whole broker. For some partitions it can be the leader, and for others not.
+priv fn Consumer.source_failed(mut c: Consumer, id: i32, e: Error) needs { std.sys.Clock } {
+    let is_leader = false
+    for i in 0..c.positions.len() {
+        if c.positions[i].source() != id || c.positions[i].is_paused { continue }
+        if c.positions[i].replica < 0 { is_leader = true } else { c.leave_replica(i, e) }
+    }
+    if is_leader { c.report(e, .None) }
+}
+
+/// The broker that is not the leader cannot send the records. The leader can have them, and if not, it knows the reason.
+/// For example, the other broker does not have the newest records yet.
+priv fn Consumer.leave_replica(mut c: Consumer, i: u64, e: Error) needs { std.sys.Clock } {
+    let was_told = c.positions[i].leader_only_until > std.sys.Clock.now()
+    c.positions[i].replica = -1
+    c.positions[i].leader_only_until = deadline_after(LEADER_ONLY_MS)
+    if was_told {
+        // The leader sent us there without a rack, so it will do this again.
+        c.report(e, .Some(i))
+    } else {
+        c.stats.problems += 1
+        c.ask_again = true
+    }
+}
+
+/// The fetch request for one broker.
+priv fn Consumer.fetch_topics(c: Consumer, id: i32) -> Vec<FetchTopicRequest> {
     let topics: Vec<FetchTopicRequest> = []
     for i in c.order {
         let p = c.positions[i]
-        if p.leader != leader || p.offset == NO_OFFSET || p.lost is .Some(_) || p.is_paused { continue }
+        if p.source() != id || p.offset == NO_OFFSET || p.lost is .Some(_) || p.is_paused { continue }
         let wanted = FetchPartitionRequest {
             partition: p.partition, offset: p.offset, last_epoch: p.epoch, leader_epoch: p.leader_epoch,
         }
@@ -1358,10 +1451,10 @@ priv fn Consumer.fetch_topics(c: Consumer, leader: i32) -> Vec<FetchTopicRequest
     topics
 }
 
-/// The index in `positions` of each partition in the answer of a leader. Fails if `fetch_topics` did not ask for one, or
+/// The index in `positions` of each partition in the answer of a broker. Fails if `fetch_topics` did not ask for one, or
 /// if one is there two times. Kafka can split the partitions of a topic, so the same topic can be there more than one
 /// time.
-priv fn answered_positions(positions: [Position], leader: i32, f: FetchResponse) -> Vec<u64> fails { Error } {
+priv fn answered_positions(positions: [Position], id: i32, f: FetchResponse) -> Vec<u64> fails { Error } {
     let seen = Vec.filled<bool>(positions.len(), false)
     let all: Vec<u64> = []
     for t in f.topics {
@@ -1369,7 +1462,7 @@ priv fn answered_positions(positions: [Position], leader: i32, f: FetchResponse)
             let .Some(i) = positions.find_index { x => x.partition == p.partition && t.key.matches(x.topic) } else {
                 fail .Malformed
             }
-            if seen[i] || positions[i].leader != leader || positions[i].offset == NO_OFFSET { fail .Malformed }
+            if seen[i] || positions[i].source() != id || positions[i].offset == NO_OFFSET { fail .Malformed }
             if positions[i].lost is .Some(_) || positions[i].is_paused { fail .Malformed }
             seen[i] = true
             all.push(i)
@@ -1379,11 +1472,11 @@ priv fn answered_positions(positions: [Position], leader: i32, f: FetchResponse)
 }
 
 /// Adds the new records to `records` and moves the positions. After an error, nothing has changed.
-priv fn Consumer.use_response(mut c: Consumer, leader: i32, f: FetchResponse, mut records: Vec<PartitionRecords>)
+priv fn Consumer.use_response(mut c: Consumer, id: i32, f: FetchResponse, mut records: Vec<PartitionRecords>)
     needs { std.sys.Clock }
     fails { Error }
 {
-    let answered = answered_positions(c.positions, leader, f)?
+    let answered = answered_positions(c.positions, id, f)?
     let next: u64 = 0
     for t in 0..f.topics.len() {
         for n in 0..f.topics[t].partitions.len() {
@@ -1391,6 +1484,12 @@ priv fn Consumer.use_response(mut c: Consumer, leader: i32, f: FetchResponse, mu
             let i = answered[next]
             next += 1
             let code = p.error_code
+            let is_leader = c.positions[i].replica < 0
+            if !is_leader && (code != 0 || p.diverging is .Some(_)) {
+                // It can have fewer records than the leader, so this does not mean that records are lost.
+                c.leave_replica(i, .Broker(if code != 0 { code } else { OFFSET_NOT_AVAILABLE }))
+                continue
+            }
             if code == OFFSET_OUT_OF_RANGE && c.positions[i].can_be_old_leader() {
                 code = UNKNOWN_LEADER_EPOCH
                 if c.positions[i].old_leader_until == 0 {
@@ -1406,10 +1505,17 @@ priv fn Consumer.use_response(mut c: Consumer, leader: i32, f: FetchResponse, mu
                 if code == OFFSET_OUT_OF_RANGE { c.positions[i].offset = NO_OFFSET }
                 continue
             }
-            c.positions[i].end = if c.isolation == .ReadCommitted { p.last_stable_offset } else { p.high_watermark }
+            let end = if c.isolation == .ReadCommitted { p.last_stable_offset } else { p.high_watermark }
+            // Another broker can know an older end than the leader.
+            c.positions[i].end = if is_leader { end } else { std.num.max(end, c.positions[i].offset) }
             if p.diverging is .Some(end) {
                 c.use_diverging(i, end)
                 continue
+            }
+            if p.preferred_replica >= 0 && p.preferred_replica != id {
+                c.positions[i].replica = p.preferred_replica
+                c.positions[i].replica_until = deadline_after(METADATA_MAX_AGE_MS)
+                c.ask_again = true
             }
             let set = f.record_set(t, n)
             if set.len() == 0 { continue }
@@ -1421,7 +1527,7 @@ priv fn Consumer.use_response(mut c: Consumer, leader: i32, f: FetchResponse, mu
 
             let offset = c.positions[i].offset
             let rs = RecordSet.decode_committed(set, offset, c.max_records_bytes, f.aborted_in(t, n)) catch { e => {
-                c.report(e, .Some(i))
+                if is_leader { c.report(e, .Some(i)) } else { c.leave_replica(i, e) }
                 continue
             } }
             if rs.next_offset > offset { c.positions[i].epoch = rs.last_epoch }
@@ -1712,7 +1818,7 @@ priv fn Consumer.heartbeat(mut c: Consumer, until: u64)
         return
     }
     let comes_back = c.member.epoch == COME_BACK
-    let h = c.cluster.peers[i].conn.heartbeat(c.group.clone() ?? "", c.member, topics) catch { e => {
+    let h = c.cluster.peers[i].conn.heartbeat(c.group.clone() ?? "", c.member, topics, c.rack.clone()) catch { e => {
         c.member.join_failed(e)
         fail e
     } }
