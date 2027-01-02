@@ -23,7 +23,7 @@ priv const COME_BACK: i32 = -2
 /// The most time that a member has to give a partition back. The Java client uses the same time.
 priv const GIVE_BACK_MS: i32 = 300_000
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Hash, Show)
 struct GroupPartition {
     topic_id: [u8; 16],
     partition: i32,
