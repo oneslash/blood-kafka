@@ -464,9 +464,17 @@ priv fn offsets_of(all: [kafka.ShareGroupOffset]) -> Vec<(i32, Option<i64>)> {
     offsets
 }
 
+/// Kafka can have the results after this error of `commit`, see its docs.
+priv fn can_be_done(e: kafka.Error) -> bool {
+    match e {
+        .Broker(code) => code == -1 || code == 3 || code == 6 || code == 15,
+        _ => true,
+    }
+}
+
 /// The broker is the leader of one partition.
 priv fn broker_restarts(mut p: kafka.Producer, mut c: kafka.ShareConsumer, mut copies: Vec<u64>)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
     fails { kafka.Error, std.sys.IoError, std.sys.Nonzero }
 {
     let restart = std.sys.command("sh")
@@ -475,8 +483,19 @@ priv fn broker_restarts(mut p: kafka.Producer, mut c: kafka.ShareConsumer, mut c
     let _ = std.sys.Process.run(restart)?
     let end = std.sys.Clock.now() + 60 * SECOND
     let until = std.sys.Clock.now() + 15 * SECOND
-    while copies.contains(0) || std.sys.Clock.now() < until {
-        assert std.sys.Clock.now() < end
+    // The answer to `commit` did not come, so Kafka can have the results. Then these records do not come again.
+    let unsure: Vec<u64> = []
+    // Each record that came, to explain a failure.
+    let history: Vec<(u64, str)> = []
+    loop {
+        let missing: Vec<u64> = []
+        for n in 0..copies.len() { if copies[n] == 0 && !unsure.contains(n) { missing.push(n) } }
+        if missing.is_empty() && std.sys.Clock.now() >= until { break }
+        if std.sys.Clock.now() >= end {
+            for n in missing { std.sys.Stdio.eprintln("record ${n} is missing") }
+            for (n, what) in history { if missing.contains(n) { std.sys.Stdio.eprintln("record ${n}: ${what}") } }
+            fail kafka.Error.TimedOut
+        }
         if std.sys.Clock.now() < until { send_work(mut p, mut copies, 2)? }
         // During the restart, these can fail for some time.
         let work: Vec<(i32, i64, u64, u16)> = try { take_work(mut c)? } catch {
@@ -487,9 +506,17 @@ priv fn broker_restarts(mut p: kafka.Producer, mut c: kafka.ShareConsumer, mut c
             }
         }
         let failed = commit_work(mut c)
-        // Kafka gives these records again.
-        for (partition, _, n, _) in work {
-            if failed.find_index({ f => f.0 == partition }) is .None { copies[n] += 1 }
+        for (partition, offset, n, deliveries) in work {
+            let result = "good"
+            match failed.find_index({ f => f.0 == partition }) {
+                .None => copies[n] += 1,
+                .Some(i) => {
+                    // If not, Kafka gives the record again.
+                    if can_be_done(failed[i].1) { unsure.push(n) }
+                    result = if failed[i].1 is .Broker(code) { "code ${code}" } else { "no answer" }
+                }
+            }
+            history.push((n, "partition ${partition}, offset ${offset}, delivery ${deliveries}: ${result}"))
         }
     }
     all_in_sync()?
