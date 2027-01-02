@@ -65,8 +65,14 @@ struct Member {
     named: Vec<MemberTopic> = [],
     /// Only for the old way: when to look again for partitions in `named` that no broker knows.
     find_ids_at: u64 = 0,
-    /// Only for the old way: the group changes, so the next `poll` must give back all partitions and join again.
+    /// Only for the old way: the group changes, so the next `poll` must join again. With `Range`, it gives back all
+    /// partitions first.
     must_join: bool = false,
+    /// Only for `CooperativeSticky`: the partitions that this member had when it joined, as it said to the leader.
+    claimed: Vec<MemberTopic> = [],
+    /// Only for `CooperativeSticky`: the leader took some of `claimed` away. Nobody gets them before this member joins
+    /// again without them.
+    gives_back: bool = false,
 }
 
 /// A new member, with a random ID.
@@ -152,6 +158,8 @@ fn Member.leave_generation(mut m: Member) {
     m.owned = []
     m.assigned = []
     m.must_join = false
+    m.claimed = []
+    m.gives_back = false
     m.heartbeat_at = 0
 }
 

@@ -333,8 +333,11 @@ let consumer = kafka.Consumer.open(kafka.ConsumerConfig {
 - Until all consumers have only `CooperativeSticky`, the ones that also have `Range` still give back all partitions.
 - A partition that moves has no consumer until the old one called `poll`.
 - `commit` works during the change. But it can wait for the consumer that shares the partitions, until this one calls
-  `poll`, `commit` or `keep_alive`. If this takes too long, it fails, for example with `Broker(27)` or `TimedOut`. Then
-  the consumer can still have its partitions: call `poll`, and then `commit` again.
+  `poll`, `commit` or `keep_alive`. So do not use two consumers of one group in the same thread. If this takes too long,
+  it fails, for example with `Broker(27)` or `TimedOut`. Then the consumer can still have its partitions: call `commit`
+  again, or go on with the next `poll`, use its records too, and then call `commit`.
+- Kafka does not remove a consumer that calls only `keep_alive` for a long time. But the partitions that it must give
+  back have no consumer until its next `poll`.
 - The new way of Kafka 4 does not use this setting, because there, consumers always read on.
 
 ### Restart a consumer without a change of the group
@@ -487,7 +490,8 @@ pub fn main()
 - Consumers of the results must read only committed records, as for all transactions.
 - With `share_partitions`, some programs can share the work. Each one needs its own `transactional_id`.
   `commit_with_offsets` fails with `Broker(22)`, `Broker(25)`, `Broker(27)`, `Broker(69)` or `Broker(110)` if another program
-  has some of the partitions now. Then `abort` and go on as in the example.
+  has some of the partitions now. Then `abort` and go on as in the example. With `CooperativeSticky`, `Broker(27)` means
+  that the change of the group is not done. Do the same.
 - If a program stops in the middle of `commit_with_offsets`, the next consumer of its partitions waits until
   the transaction ends. A new producer with the same `transactional_id` ends it at once. If there is none,
   Kafka does it after `transaction_timeout_ms`. If this takes longer than `connection.timeout_ms`, `open` or

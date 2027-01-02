@@ -75,8 +75,8 @@ pub struct ConsumerConfig {
     /// consumer comes or goes. This needs a `group`, and topics without `partitions`.
     ///
     /// With Kafka 4.0 or newer, only the partitions that move stop for a moment. With older versions, and if the new
-    /// way is turned off, all consumers of the group stop for a moment, and a new consumer gets nothing for some
-    /// seconds.
+    /// way is turned off, all consumers of the group stop for a moment (see `assignors` for another way), and a new
+    /// consumer gets nothing for some seconds.
     ///
     /// Without it, you choose the partitions of each consumer.
     pub share_partitions: bool = false,
@@ -579,7 +579,8 @@ priv fn Consumer.quiet_until(mut c: Consumer) -> u64 needs { std.sys.Poll, std.s
 /// With `assignors: [.CooperativeSticky]`, `commit` also works while the group changes. But it can wait for another
 /// consumer, until that one calls `poll`, `commit` or `keep_alive`. So do not use two consumers of one group in the
 /// same thread. There, `Broker(27)` means that the change is not done, and the consumer can still have its partitions:
-/// call `poll`, and then `commit` again.
+/// call `commit` again, or go on with the next `poll`, use its records too, and then call `commit`. And `Broker(23)`
+/// means the same as a lost place: the other consumers of the group do not use `CooperativeSticky` now.
 pub fn Consumer.commit(mut c: Consumer)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
@@ -593,7 +594,7 @@ pub fn Consumer.commit(mut c: Consumer)
         let try_until = end_of_try(until)
         let done: Result<(), Error> = try {
             // Only `poll` joins the group.
-            c.stay_in_group(try_until, true)?
+            c.stay_in_group(try_until, !c.not_saved().is_empty())?
             .Ok(c.commit_once(group, try_until)?)
         } catch { e => .Err(e) }
         let .Err(e) = done else { return }
@@ -1526,7 +1527,17 @@ priv fn Consumer.follow_once(mut c: Consumer, until: u64) -> bool
 {
     if c.member.epoch == JOIN && c.joining is .None { c.choose_way(until)? }
     if c.member.is_classic {
-        if c.member.epoch == JOIN || c.member.must_join { return c.join(until)? }
+        if c.member.epoch == JOIN || c.member.must_join {
+            // The group can change again before we did what the leader said in the last change. The join must not wait
+            // if this fails, because all other members wait for it.
+            if c.joins_again() && c.joining is .None {
+                c.move_partitions(until) catch { e => {
+                    c.stats.problems += 1
+                    c.forget_group_state(e)
+                } }
+            }
+            return c.join(until)?
+        }
         c.heartbeat(until)?
         if !c.member.must_join { c.check_sizes(until)? }
         if c.member.must_join { return false }
@@ -1534,7 +1545,7 @@ priv fn Consumer.follow_once(mut c: Consumer, until: u64) -> bool
         c.heartbeat(until)?
     }
     c.move_partitions(until)?
-    std.sys.Clock.now() < c.member.heartbeat_at
+    !c.member.must_join && std.sys.Clock.now() < c.member.heartbeat_at
 }
 
 /// Before a request that needs the place in the group. Only `poll` joins the group without one. See `continue_join` for
@@ -1619,7 +1630,11 @@ priv fn Consumer.move_partitions(mut c: Consumer, until: u64)
         c.drop_positions()
         // Another consumer waits for the next heartbeat.
         if !c.cooperates() { return }
-        // Here it waits for the next join, which says what this member reads then. So first start the new partitions.
+    }
+    if c.member.gives_back {
+        // Another consumer waits for the next join, which says what this member reads then. So first start the new
+        // partitions.
+        c.member.gives_back = false
         c.member.must_join = true
     }
     let can_find = c.member.misses_ids() && std.sys.Clock.now() >= c.member.find_ids_at

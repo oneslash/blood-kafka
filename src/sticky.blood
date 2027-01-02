@@ -27,7 +27,8 @@ struct Sharing {
 /// partitions move only from a member that has at least two more than another one.
 ///
 /// A partition that must move is in no list, because its member still reads it. The member sees this, gives it back,
-/// and joins again. Then it is free.
+/// and joins again. Then it is free. This is also so if two members say that they read it: both must give it back,
+/// because both can save offsets after this change.
 priv fn assign_sticky(members: [Subscription], topics: [TopicSize]) -> Vec<(str, Vec<MemberTopic>)> {
     let sorted = members.to_vec()
     sorted.sort_by { a, b => compare_members(a, b) }
@@ -46,18 +47,20 @@ priv fn assign_sticky(members: [Subscription], topics: [TopicSize]) -> Vec<(str,
 
 priv fn Sharing.new(members: [Subscription], topics: [TopicSize]) -> Sharing {
     let s = Sharing { reads: [], claims: [], all: [] }
+    let numbers = Map.new<str, u64>()
     for t in topics {
+        numbers.insert(t.topic.clone(), s.claims.len())
         let claims: Vec<Vec<u64>> = []
         for _ in 0..t.size { claims.push([]) }
         s.claims.push(move claims)
     }
     for m in 0..members.len() {
-        let reads: Vec<bool> = []
-        for t in topics { reads.push(members[m].topics.contains(t.topic)) }
+        let reads = Vec.filled<bool>(topics.len(), false)
+        for name in members[m].topics { if numbers.lookup(name) is .Some(t) { reads[t] = true } }
         s.reads.push(move reads)
         s.all.push([])
         for o in members[m].owned {
-            let .Some(t) = topics.find_index({ t => t.topic == o.topic }) else { continue }
+            let .Some(t) = numbers.lookup(o.topic) else { continue }
             for p in o.partitions {
                 if p < 0 || p.to_u64() >= topics[t].size { continue }
                 if !s.claims[t][p.to_u64()].contains(m) { s.claims[t][p.to_u64()].push(m) }
@@ -89,51 +92,64 @@ priv fn Sharing.keep(mut s: Sharing, members: [Subscription]) -> Vec<Slot> {
 /// Each free partition goes to the member with the fewest ones.
 priv fn Sharing.fill(mut s: Sharing, free: [Slot]) {
     for slot in free {
-        let best = NOBODY
-        for m in 0..s.all.len() {
-            if s.reads[m][slot.topic] && (best == NOBODY || s.all[m].len() < s.all[best].len()) { best = m }
-        }
+        let to = s.smallest_reader(slot.topic)
         // All topics have a reader, or the leader would not know them.
-        if best != NOBODY { s.all[best].push(slot) }
+        if to != NOBODY { s.all[to].push(slot) }
     }
 }
 
-/// The next partition that must move: from a member, to another one, and the index in the list of the first one.
+/// The member with the fewest partitions of all that read this topic.
+priv fn Sharing.smallest_reader(s: Sharing, topic: u64) -> u64 {
+    let best = NOBODY
+    for m in 0..s.all.len() {
+        if s.reads[m][topic] && (best == NOBODY || s.all[m].len() < s.all[best].len()) { best = m }
+    }
+    best
+}
+
+/// The next partition that must move: from a member, to another one, and the index in the list of the first one. Large
+/// groups need thousands of moves, so this must be fast.
 priv fn Sharing.next_move(s: Sharing) -> Option<(u64, u64, u64)> {
     let order: Vec<u64> = []
     for m in 0..s.all.len() { order.push(m) }
-    order.sort_by { a, b => s.all[a].len().cmp(s.all[b].len()) }
-    for n in 0..order.len() {
-        let from = order[order.len() - 1 - n]
-        for to in order {
-            if s.all[from].len() < s.all[to].len() + 2 { break }
-            if s.movable(from, to) is .Some(i) { return .Some((from, to, i)) }
+    order.sort_by { a, b => s.all[b].len().cmp(s.all[a].len()) }
+    let lowest = if order.is_empty() { 0 } else { s.all[order[order.len() - 1]].len() }
+    // For each topic that we looked at.
+    let smallest = Vec.filled<u64>(s.claims.len(), NOBODY)
+    for from in order {
+        let size = s.all[from].len()
+        if size < lowest + 2 { break }
+        let found: Option<(u64, u64, u64)> = .None
+        let fewest = size - 1
+        // The partitions that the member already reads are first in its list, so they move only if there is no other
+        // one.
+        for n in 1..=size {
+            let topic = s.all[from][size - n].topic
+            if smallest[topic] == NOBODY { smallest[topic] = s.smallest_reader(topic) }
+            let to = smallest[topic]
+            if s.all[to].len() >= fewest { continue }
+            fewest = s.all[to].len()
+            found = .Some((from, to, size - n))
+            if fewest == lowest { break }
         }
+        if found is .Some(_) { return found }
     }
     .None
 }
 
-/// The index of the last partition of `from` that `to` can read. The ones that `from` already reads are first in its
-/// list, so they move only if there is no other one.
-priv fn Sharing.movable(s: Sharing, from: u64, to: u64) -> Option<u64> {
-    let found: Option<u64> = .None
-    for i in 0..s.all[from].len() { if s.reads[to][s.all[from][i].topic] { found = .Some(i) } }
-    found
-}
-
 /// The partitions that member `m` can read now, in order.
 priv fn Sharing.ready(s: Sharing, m: u64, topics: [TopicSize]) -> Vec<MemberTopic> {
+    let slots = s.all[m].clone()
+    slots.sort_by { a, b => a.topic.cmp(b.topic).then(a.partition.cmp(b.partition)) }
     let ready: Vec<MemberTopic> = []
-    for t in 0..topics.len() {
-        let partitions: Vec<i32> = []
-        for slot in s.all[m] {
-            if slot.topic != t { continue }
-            let claims = s.claims[t][slot.partition].clone()
-            if claims.is_empty() || claims.contains(m) { partitions.push(slot.partition.to_i32()) }
-        }
-        partitions.sort()
-        if partitions.is_empty() { continue }
-        ready.push(MemberTopic { topic: topics[t].topic.clone(), partitions: move partitions })
+    let last = NOBODY
+    for slot in slots {
+        let is_read = s.claims[slot.topic][slot.partition].len() > 0
+        let is_mine = s.claims[slot.topic][slot.partition].len() == 1 && s.claims[slot.topic][slot.partition][0] == m
+        if is_read && !is_mine { continue }
+        if slot.topic != last { ready.push(MemberTopic { topic: topics[slot.topic].topic.clone(), partitions: [] }) }
+        last = slot.topic
+        ready[ready.len() - 1].partitions.push(slot.partition.to_i32())
     }
     ready
 }

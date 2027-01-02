@@ -75,12 +75,14 @@ test "a member that does not read the topic any more keeps nothing" {
 
 test "two members say that they read the same partition" {
     let mine = [("t", [0i32, 1].to_vec())]
-    // Each one can keep one of them, and gives back the other one.
-    assert sticky([reader("a", ["t"], mine, 4), reader("b", ["t"], mine, 5)], [("t", 2)]) == "a:t1 b:t0"
-    // The newer one is right.
+    // After this change, both can save offsets. So both give back the partitions first.
+    assert sticky([reader("a", ["t"], mine, 4), reader("b", ["t"], mine, 5)], [("t", 2)]) == "a: b:"
+    // The newer one is right, so the older one gets another partition.
     let one = [("t", [0i32].to_vec())]
-    assert sticky([reader("a", ["t"], one, 4), reader("b", ["t"], one, 5)], [("t", 1)]) == "a: b:t0"
-    assert sticky([reader("a", ["t"], one, 5), reader("b", ["t"], one, 4)], [("t", 1)]) == "a:t0 b:"
+    assert sticky([reader("a", ["t"], one, 4), reader("b", ["t"], one, 5)], [("t", 2)]) == "a:t1 b:"
+    assert sticky([reader("a", ["t"], one, 5), reader("b", ["t"], one, 4)], [("t", 2)]) == "a: b:t1"
+    // Also if the newer one does not read the topic any more.
+    assert sticky([reader("a", ["u"], one, 5), reader("b", ["t"], one, 4)], [("t", 1), ("u", 1)]) == "a:u0 b:"
     // Nobody is right, so a third one can get it, but only after both gave it back.
     let c = reader("0", ["t"], [], 5)
     assert sticky([reader("a", ["t"], one), reader("b", ["t"], one), c], [("t", 1)]) == "0: a: b:"
@@ -187,4 +189,27 @@ test "random groups always find a balance, and never share a partition" {
             }
         }
     }
+}
+
+test "a large group does not need long" {
+    let sizes: Vec<TopicSize> = []
+    for n in 0..100 { sizes.push(TopicSize { topic: "t${n}", size: 50 }) }
+    let names: Vec<str> = []
+    for s in sizes { names.push(s.topic.clone()) }
+    // One member reads everything, and 199 come.
+    let owned: Vec<MemberTopic> = []
+    for n in names {
+        let partitions: Vec<i32> = []
+        for p in 0..50i32 { partitions.push(p) }
+        owned.push(MemberTopic { topic: n.clone(), partitions: move partitions })
+    }
+    let members: Vec<Subscription> = [
+        Subscription { id: "m", instance_id: .None, topics: names.clone(), owned: move owned, generation: 1 },
+    ]
+    for n in 1..200 { members.push(Subscription { id: "m${n}", instance_id: .None, topics: names.clone() }) }
+    let all = assign_sticky(members, sizes)
+    let count: u64 = 0
+    for (_, topics) in all { for t in topics { count += t.partitions.len() } }
+    // The others get nothing before the first one gave it back.
+    assert all.len() == 200 && count == 25
 }

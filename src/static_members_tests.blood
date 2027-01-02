@@ -50,11 +50,11 @@ priv fn static_leave(id: str = "member-a") -> (i16, Vec<u8>) {
 }
 
 /// The leader came back: "member-a" with its instance ID, and "member-b". Both read topic "t", or "member-b" reads `other`.
-priv fn leader_is_back(keeps_partitions: bool, generation: i32, other: str = "t") -> Vec<u8> {
+priv fn leader_is_back(keeps_partitions: bool, generation: i32, other: str = "t", assignor: str = "range") -> Vec<u8> {
     let w = std.bytes.Bytes.new()
     w.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00") // tags, throttle, no error
     write_i32(mut w, generation)
-    for s in ["consumer", "range", "member-a"] { write_bytes(mut w, s) }
+    for s in ["consumer", assignor.clone(), "member-a"] { write_bytes(mut w, s) }
     w.push_byte(if keeps_partitions { 1 } else { 0 })
     write_bytes(mut w, "member-a")
     write_len(mut w, 2)

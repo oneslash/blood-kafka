@@ -1,9 +1,11 @@
 /// The old way to share the partitions of a group, for Kafka before 4.0. Here, one of the members is the leader, and it
 /// chooses the partitions of all members: JoinGroup v9, SyncGroup v5, Heartbeat v4 and LeaveGroup v5.
 ///
-/// Each time a member comes or goes, all members give back all partitions and join again. Kafka answers a join only
-/// after all members sent it, and this can take minutes. So `poll` does not wait for this answer: the request stays
-/// open on its own connection, and each `poll` looks for the answer.
+/// Each time a member comes or goes, all members join again. With `Range`, they give back all partitions first. With
+/// `CooperativeSticky`, they read on, and join one more time if they must give back some partitions.
+///
+/// Kafka answers a join only after all members sent it, and this can take minutes. So `poll` does not wait for this
+/// answer: the request stays open on its own connection, and each `poll` looks for the answer.
 ///
 /// If anything breaks during these steps, the member joins again with the same ID. Kafka expects this.
 ///
@@ -215,6 +217,7 @@ priv fn decode_owned(data: [u8]) -> (Vec<MemberTopic>, i32) fails { Error } {
     let version = read_i16(mut r)?
     for _ in 0..read_count(mut r)? { let _ = read_classic_string(data, mut r)? }
     let length = read_i32(mut r)?
+    if length < -1 { fail .Malformed }
     let generation = NO_GENERATION
     if length == 4 {
         generation = read_i32(mut r)?
@@ -229,7 +232,11 @@ priv fn decode_owned(data: [u8]) -> (Vec<MemberTopic>, i32) fails { Error } {
         for _ in 0..read_count(mut r)? { partitions.push(read_i32(mut r)?) }
         owned.push(MemberTopic { topic: move topic, partitions: move partitions })
     }
-    if version >= 2 { generation = read_i32(mut r)? }
+    if version >= 2 {
+        let newest = read_i32(mut r)?
+        // Same as in Java.
+        if newest >= 0 { generation = newest }
+    }
     (owned, generation)
 }
 
@@ -464,6 +471,8 @@ fn Consumer.continue_join(mut c: Consumer, until: u64, waits: bool)
             if e == .Broker(REBALANCE_IN_PROGRESS) { return }
             // The group has another generation without this member.
             if e == .Broker(ILLEGAL_GENERATION) { c.member.must_join = false }
+            // The member left the group. The next `commit` must not say that everything is saved.
+            if e == .Broker(INCONSISTENT_GROUP_PROTOCOL) { c.removed = .Some(e) }
             fail e
         } }
         if must_wait { return }
@@ -506,9 +515,10 @@ priv fn Consumer.send_join(mut c: Consumer, until: u64)
 {
     let w = std.bytes.Bytes.new()
     let generation = if c.member.epoch > JOIN { c.member.epoch } else { NO_GENERATION }
+    c.member.claimed = c.owned_topics()
     write_join_group(
         mut w, c.group.clone() ?? "", c.member.id, c.topic_names(), c.member.instance_id, c.session_ms, c.assignors,
-        c.owned_topics(), generation,
+        c.member.claimed, generation,
     )
     c.send_and_wait(JOIN_GROUP, 9, w, JOIN, until)?
     c.member.is_joining = c.member.id.is_empty() && c.member.instance_id is .Some(_)
@@ -614,6 +624,14 @@ fn Consumer.use_sync(mut c: Consumer, frame: [u8], joining: Joining) fails { Err
     for p in c.positions {
         if named.find_index({ t => t.topic == p.topic.name && t.partitions.contains(p.partition) }) is .Some(_) {
             c.member.assigned.push(key_of(p))
+        }
+    }
+    // The positions do not show it if the topic was created again in the meantime.
+    c.member.gives_back = false
+    for t in c.member.claimed {
+        for p in t.partitions {
+            let is_named = named.find_index({ n => n.topic == t.topic && n.partitions.contains(p) }) is .Some(_)
+            if !is_named { c.member.gives_back = true }
         }
     }
     c.member.must_join = false
