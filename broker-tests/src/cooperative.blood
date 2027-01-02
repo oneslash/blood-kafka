@@ -118,6 +118,8 @@ priv fn reads_on(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Vec<u
     fails { kafka.Error, kafka.PollError }
 {
     let count = a.partitions().len()
+    let mine: Vec<i32> = []
+    assert follow(mut a, mut mine).is_empty()
     let b = open_shared("cooperative", [.CooperativeSticky])?
     defer b.close()
     let end = std.sys.Clock.now() + 60 * SECOND
@@ -127,6 +129,7 @@ priv fn reads_on(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Vec<u
         // It never stops.
         assert a.partitions().len() >= count / 2
         let _ = take(mut a, mut copies)?
+        assert follow(mut a, mut mine).is_empty()
         a.commit()?
         let _ = take(mut b, mut copies)?
         commit_after(mut a, mut b)?
@@ -150,12 +153,13 @@ priv fn reads_on(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Vec<u
         a.commit()?
         let _ = take(mut c, mut copies)?
     }
-    assert from_a > 0 && a.partitions().len() == half && c.partitions().is_empty()
+    assert from_a > 0 && a.partitions().len() == half && c.partitions().is_empty() && a.take_changes().is_empty()
 
     end = std.sys.Clock.now() + 60 * SECOND
     while c.partitions().len() < count / 3 || copies.contains(0) {
         assert std.sys.Clock.now() < end && !a.partitions().is_empty()
         let _ = take(mut a, mut copies)?
+        assert follow(mut a, mut mine).is_empty()
         a.commit()?
         let _ = take(mut b, mut copies)?
         commit_after(mut a, mut b)?

@@ -171,6 +171,10 @@ priv fn fetched_until(partitions: [(i32, i16, Vec<u8>)], high: i64, stable: i64,
 
 /// Metadata v13 with the leader of each partition.
 priv fn metadata_with(topic_id: [u8; 16], leaders: [i32], topic: str = "t") -> Vec<u8> {
+    metadata_of_topics([(Topic { name: topic.clone(), id: topic_id }, leaders.to_vec())])
+}
+
+priv fn metadata_of_topics(topics: [(Topic, Vec<i32>)]) -> Vec<u8> {
     let w = std.bytes.Bytes.new()
     w.push_bytes(b"\x00\x00\x00\x00\x00")
     write_len(mut w, 2)
@@ -181,20 +185,23 @@ priv fn metadata_with(topic_id: [u8; 16], leaders: [i32], topic: str = "t") -> V
         w.push_bytes(b"\x00\x00")
     }
     w.push_bytes(b"\x00\x00\x00\x00\x01") // cluster ID, controller
-    write_len(mut w, 1)
-    write_i16(mut w, 0)
-    write_bytes(mut w, topic)
-    w.push_bytes(topic_id)
-    w.push_byte(0)
-    write_len(mut w, leaders.len())
-    for i in 0..leaders.len() {
+    write_len(mut w, topics.len())
+    for (topic, leaders) in topics {
         write_i16(mut w, 0)
-        write_i32(mut w, i.to_i32())
-        write_i32(mut w, leaders[i])
-        write_i32(mut w, -1) // no leader epoch
-        w.push_bytes(b"\x01\x01\x01\x00")
+        write_bytes(mut w, topic.name)
+        w.push_bytes(topic.id)
+        w.push_byte(0)
+        write_len(mut w, leaders.len())
+        for i in 0..leaders.len() {
+            write_i16(mut w, 0)
+            write_i32(mut w, i.to_i32())
+            write_i32(mut w, leaders[i])
+            write_i32(mut w, -1) // no leader epoch
+            w.push_bytes(b"\x01\x01\x01\x00")
+        }
+        w.push_bytes(b"\x80\x00\x00\x00\x00")
     }
-    w.push_bytes(b"\x80\x00\x00\x00\x00\x00\x00\x00")
+    w.push_bytes(b"\x00\x00\x00")
     w.into_vec()
 }
 

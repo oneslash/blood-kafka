@@ -88,6 +88,22 @@ priv fn take(mut c: kafka.Consumer, mut copies: Vec<u64>) -> u64
     count
 }
 
+/// Follows the changes of a consumer. They must always lead to the partitions that it has. Returns the partitions that
+/// it lost.
+priv fn follow(mut c: kafka.Consumer, mut mine: Vec<i32>) -> Vec<i32> {
+    let lost: Vec<i32> = []
+    for change in c.take_changes() {
+        let has_it = mine.contains(change.partition)
+        assert change.topic == "shared" && has_it == (change.kind != .Added)
+        if has_it { mine.retain { p => p != change.partition } } else { mine.push(change.partition) }
+        if change.kind == .Lost { lost.push(change.partition) }
+    }
+    let all = c.partitions()
+    assert all.len() == mine.len()
+    for p in all { assert mine.contains(p.partition) }
+    lost
+}
+
 /// Calls `poll` and `commit` until this consumer or the others have all numbers. Returns the seconds.
 priv fn take_all(mut c: kafka.Consumer, mut copies: Vec<u64>) -> u64
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
@@ -150,9 +166,14 @@ priv fn one_freezes(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Ve
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { kafka.Error, kafka.PollError }
 {
+    let (of_a, of_b): (Vec<i32>, Vec<i32>) = ([], [])
+    assert follow(mut a, mut of_a).is_empty()
     let b = open_shared("shared")?
     defer b.close()
     until_both_work(mut p, mut a, mut b, mut copies)?
+    until_shared(mut a, mut b, 6)
+    assert follow(mut a, mut of_a).is_empty() && follow(mut b, mut of_b).is_empty()
+    assert !of_b.is_empty() && of_a.len() + of_b.len() == 6
     let first = copies.len()
     send_next(mut p, mut copies, 60)?
     // It gets records, but it does not save its position.
@@ -170,9 +191,15 @@ priv fn one_freezes(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Ve
         } catch { e => .Some(e) }
         assert refused == .Some(.Broker(UNKNOWN_MEMBER_ID))
     }
+    let before = of_b.clone()
+    before.sort()
+    assert follow(mut b, mut of_b) == before && of_b.is_empty()
     // The next `poll` joins again.
     until_both_work(mut p, mut a, mut b, mut copies)?
     for n in copies { assert n == 1 }
+    until_shared(mut a, mut b, 6)
+    assert follow(mut a, mut of_a).is_empty() && follow(mut b, mut of_b).is_empty()
+    assert !of_b.is_empty() && of_a.len() + of_b.len() == 6
 }
 
 priv fn long_work(mut p: kafka.Producer, mut a: kafka.Consumer, mut copies: Vec<u64>, seconds: u64)

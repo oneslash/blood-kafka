@@ -244,6 +244,14 @@ pub linear struct Consumer {
     priv removed: Option<Error>,
     /// Another consumer got a partition after `poll` moved its position, and before the next commit.
     priv lost_progress: bool = false,
+    /// What `take_changes` returns next.
+    priv changes: Changes = Changes.new(),
+    /// Somebody deleted a topic and created it again, but the last `poll` returned old records of it. The next one uses
+    /// this first.
+    priv next_metadata: Option<Metadata> = .None,
+    /// Only without `share`. `next_metadata` can be old, and some requests have only the topic name. So get the newest
+    /// metadata before reading the new topic. With `share`, the requests to the group do this.
+    priv must_refresh: bool = false,
     priv limits: FetchLimits,
     priv max_records_bytes: u64,
     priv isolation: Isolation,
@@ -383,7 +391,7 @@ fn Consumer.close_until(move c: Consumer, until: u64, for_good: bool)
     let Consumer {
         save_all_at: _, max_records_bytes: _, isolation: _, share: _, member: _, first_partitions: _, group_fails_at: _,
         has_slow_error: _, only_classic: _, session_ms: _, assignors: _, joining: _, sizes: _, holds_back: _,
-        sizes_valid_until: _, group_try_at: _, removed: _, lost_progress: _,
+        sizes_valid_until: _, group_try_at: _, removed: _, lost_progress: _, changes: _,
         cluster, topics: _, start: _, group: _, limits: _, positions: _, order: _, coordinator: _, busy: _, problem: _,
         retry: _, valid_until: _, stats: _,
     } = move c
@@ -417,10 +425,11 @@ pub fn Consumer.poll(mut c: Consumer) -> Vec<PartitionRecords>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { PollError }
 {
-    if c.next_lost() is .Some(e) { fail e }
-    if c.problem.take() is .Some(e) { fail e }
     let wait_until = deadline_after(c.limits.max_wait_ms.to_u64())
     let until = wait_until + c.timeout_ns()
+    c.use_next_metadata()
+    if c.next_lost() is .Some(e) { fail e }
+    if c.problem.take() is .Some(e) { fail e }
     loop {
         // A cancelled task does not wait, so it must not call `poll` again and again.
         if std.tasks.scope_cancelled() { fail PollError { error: .Closed, partition: .None } }
@@ -466,6 +475,12 @@ fn Consumer.group_at(c: Consumer) -> u64 needs { std.sys.Clock } {
 
 priv fn Consumer.timeout_ns(c: Consumer) -> u64 { c.cluster.config.timeout_ms.to_u64() * 1_000_000 }
 
+/// New metadata or the next request can solve this problem of a leader.
+priv fn is_solved_by_new_try(e: Error) -> bool {
+    // After `OFFSET_OUT_OF_RANGE`, the next request uses another offset.
+    is_partition_moving(e) || e == .Broker(OFFSET_OUT_OF_RANGE)
+}
+
 /// The part of `poll` for the leaders. They wait for new records until `wait_until`.
 priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> Vec<PartitionRecords>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
@@ -481,20 +496,33 @@ priv fn Consumer.poll_leaders(mut c: Consumer, wait_until: u64, until: u64) -> V
         if now < c.valid_until { return [] }
         // But a partition can get another leader in this time. This leaves time for the requests to it.
         let time = until - c.timeout_ns() / 4 * 3
-        let done: Result<(), Error> = try { .Ok(c.refresh(time)?) } catch { e => .Err(e) }
+        let done: Result<bool, Error> = try { .Ok(c.refresh(time)?) } catch { e => .Err(e) }
         if done is .Err(_) {
             c.stats.problems += 1
             c.valid_until = deadline_after(TRY_AGAIN_MS)
         }
     }
 
+    if c.must_refresh {
+        let _ = c.refresh(until - c.timeout_ns() / 4 * 3) catch { e => {
+            c.stats.problems += 1
+            if c.must_refresh { fail PollError { error: e, partition: .None } }
+            // Only the offsets of new partitions are missing. This tries again below.
+            false
+        } }
+    }
     c.retry = std.sys.Clock.now() >= c.valid_until
     let records: Vec<PartitionRecords> = []
     // A leader that does not answer leaves time to find the new one.
     c.poll_once(mut records, wait_until, until - c.timeout_ns() / 2)
     if c.retry {
         let old = c.problem.take()
-        let done: Result<(), Error> = try { .Ok(c.refresh(until)?) } catch { e => .Err(e) }
+        let done: Result<bool, Error> = try { .Ok(c.refresh(until, records)?) } catch { e => .Err(e) }
+        if done is .Ok(false) {
+            // With the new leaders, the next `poll` finds the other problems again.
+            if old is .Some(e) && !is_solved_by_new_try(e.error) { c.problem = .Some(move e) }
+            return records
+        }
         // The second try does not ask a leader that does not read requests now, so it says nothing about this problem.
         // Look before it: its answer can have a new time, or the old time can end.
         let is_open = if old is .Some(e) { c.is_lasting(e) } else { false }
@@ -539,8 +567,7 @@ priv fn Consumer.next_lost(mut c: Consumer) -> Option<PollError> {
 
 /// New metadata cannot solve this problem, and its leader does not read requests now.
 priv fn Consumer.is_lasting(mut c: Consumer, e: PollError) -> bool needs { std.sys.Poll, std.sys.Clock } {
-    // After `OFFSET_OUT_OF_RANGE`, the next request uses another offset.
-    if is_partition_moving(e.error) || e.error == .Broker(OFFSET_OUT_OF_RANGE) { return false }
+    if is_solved_by_new_try(e.error) { return false }
     let quiet = match e.partition {
         .Some(p) => match position_of(c.positions, p.topic, p.partition) {
             .Some(i) => {
@@ -590,6 +617,8 @@ pub fn Consumer.commit(mut c: Consumer)
 {
     let .Some(group) = c.group.clone() else { fail .InvalidInput }
     if c.removed is .Some(e) { fail e }
+    // The old offset is not for the new topic. The next metadata can come from a broker that does not know this yet.
+    c.use_next_metadata()
     c.save_all_sometimes()
     let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
     while true {
@@ -624,11 +653,13 @@ fn Consumer.offsets_for_transaction(mut c: Consumer, until: u64) -> Vec<Partitio
     fails { Error }
 {
     if c.removed is .Some(e) { fail e }
+    // Same as in `commit`.
+    c.use_next_metadata()
     c.save_all_sometimes()
     if !c.not_saved().is_empty() {
         while true {
             // For a topic that was created again, see `commit_once`.
-            let done: Result<(), Error> = try { .Ok(c.refresh(end_of_try(until))?) } catch { e => .Err(e) }
+            let done: Result<bool, Error> = try { .Ok(c.refresh(end_of_try(until))?) } catch { e => .Err(e) }
             let .Err(e) = done else { break }
             c.prepare_next_try(e, until)?
         }
@@ -750,6 +781,10 @@ pub fn Consumer.seek_all(mut c: Consumer, start: Start)
     fails { Error }
 {
     if start == .Fail || (start is .Time(ms) && ms < 0) { fail .InvalidInput }
+    // Else the next `poll` would remove the new positions.
+    c.use_next_metadata()
+    let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
+    if c.must_refresh { c.find_leaders(share(until, 2))? }
     let old: Vec<(GroupPartition, EpochEnd, EpochEnd)> = []
     for p in c.positions {
         let (now, back) = (EpochEnd { epoch: p.epoch, offset: p.offset }, EpochEnd { epoch: p.back_epoch, offset: p.back })
@@ -764,7 +799,6 @@ pub fn Consumer.seek_all(mut c: Consumer, start: Start)
     }
     // It can be about an old position. If not, `poll` finds it again.
     c.problem = .None
-    let until = deadline_after(c.cluster.config.timeout_ms.to_u64())
     // The problem of a partition without a leader can be old.
     if c.positions.find_index({ p => p.leader < 0 }) is .Some(_) { c.find_leaders(share(until, 2)) ?? () }
     c.find_all_offsets(start, until) catch { e => {
@@ -788,7 +822,7 @@ pub fn Consumer.seek_all(mut c: Consumer, start: Start)
 /// The partitions that this consumer reads, with its position and the end of each one, for example to
 /// see how far it is behind. It does not ask Kafka: `poll` updates the numbers.
 ///
-/// With `share_partitions`, each `poll` can change the partitions.
+/// With `share_partitions`, each `poll` can change the partitions. See `take_changes`.
 pub fn Consumer.partitions(c: Consumer) -> Vec<ConsumerPartition> {
     let all: Vec<ConsumerPartition> = []
     for p in c.positions {
@@ -801,6 +835,21 @@ pub fn Consumer.partitions(c: Consumer) -> Vec<ConsumerPartition> {
     }
     all
 }
+
+/// The partitions that this consumer got, gave back or lost since the last call: first the ones that are gone, then the new
+/// ones. The first call returns the partitions that it got in `open`. Use it if your program keeps something for each
+/// partition, for example a count. It does not ask Kafka.
+///
+/// Call it after each `poll`, and before you use the records. Another consumer can already have the partitions that are
+/// gone. So save your results before each `commit`, and not when you see `GivenBack` or `Lost`.
+///
+/// `commit`, `seek_all` and `Producer.commit_with_offsets` can change the partitions too, also if they do not fail, for
+/// example because somebody deleted a topic and created it again. `keep_alive` can do it if it fails.
+///
+/// If a partition was gone and came back since the last call, it is two times in the list: another consumer can have
+/// read it in the meantime. Without `share_partitions`, a partition is only gone if somebody deleted its topic and created
+/// it again.
+pub fn Consumer.take_changes(mut c: Consumer) -> Vec<PartitionChange> { c.changes.take() }
 
 /// What the consumer did since `open`. It does not ask Kafka. See `partitions` for how far it is behind.
 pub fn Consumer.stats(c: Consumer) -> ConsumerStats {
@@ -929,6 +978,7 @@ priv fn Consumer.add(mut c: Consumer, move positions: Vec<Position>) {
         c.order.push(c.positions.len() + i)
         positions[i].back = positions[i].offset
         positions[i].back_epoch = positions[i].epoch
+        c.changes.add(positions[i].topic.name, positions[i].partition)
     }
     c.positions.append_move(move positions)
 }
@@ -940,17 +990,27 @@ priv fn Consumer.find_leaders(mut c: Consumer, until: u64)
 {
     let m = c.load_metadata(until)?
     c.use_metadata(m)
+    c.must_refresh = false
 }
 
-/// Gets new metadata, and adds the new partitions.
-priv fn Consumer.refresh(mut c: Consumer, until: u64)
+/// Gets new metadata, and adds the new partitions. But the program must get `records` before it hears that their topic was
+/// deleted and created again. So then this changes no partition, and returns `false`. The next `poll` does it.
+fn Consumer.refresh(mut c: Consumer, until: u64, records: [PartitionRecords] = []) -> bool
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error }
 {
     // After an error, the next `poll` tries again.
     c.valid_until = 0
     let m = c.load_metadata(until)?
+    if !records.is_empty() {
+        let replaced = c.replaced_topics(m)
+        if records.find_index({ r => replaced.contains(r.topic) }) is .Some(_) {
+            c.next_metadata = .Some(move m)
+            return false
+        }
+    }
     c.use_metadata(m)
+    c.must_refresh = false
     let positions = c.new_positions(m)
     if !positions.is_empty() {
         // If this fails, we do not add them. `commit` could replace a saved offset with a lower one.
@@ -961,6 +1021,25 @@ priv fn Consumer.refresh(mut c: Consumer, until: u64)
         c.add(move positions)
     }
     c.valid_until = deadline_after(if c.has_old_leader() { TRY_AGAIN_MS } else { METADATA_MAX_AGE_MS })
+    true
+}
+
+/// Somebody deleted these topics and created them again.
+fn Consumer.replaced_topics(c: Consumer, m: Metadata) -> Vec<str> {
+    let names: Vec<str> = []
+    for t in m.topics {
+        if t.error_code != 0 { continue }
+        let old = c.positions.find_index { p => p.topic.name == t.topic.name && p.topic.id != t.topic.id }
+        if old is .Some(_) { names.push(t.topic.name.clone()) }
+    }
+    names
+}
+
+/// The program has the last records of a topic that was created again, so now it can hear that its partitions are gone.
+fn Consumer.use_next_metadata(mut c: Consumer) needs { std.sys.Clock } {
+    let .Some(m) = c.next_metadata.take() else { return }
+    c.use_metadata(m)
+    c.must_refresh = !c.share
 }
 
 /// A leader refused the last request, and it is still the leader in the new metadata, so this metadata can be old. If
@@ -1027,6 +1106,9 @@ priv fn Consumer.use_metadata(mut c: Consumer, m: Metadata) needs { std.sys.Cloc
                 c.positions[i].back_epoch = -1
                 c.positions[i].used = false
                 c.positions[i].end = NO_OFFSET
+                c.changes.remove(t.topic.name, c.positions[i].partition, .Lost)
+                c.changes.add(t.topic.name, c.positions[i].partition)
+                if c.problem is .Some(e) && e.partition is .Some(p) && p.topic == t.topic.name { c.problem = .None }
             }
             let epoch = epoch_of(t, c.positions[i].partition)
             // This broker has old metadata. An old leader can have fewer records.
@@ -1356,7 +1438,7 @@ priv fn Consumer.commit_once(mut c: Consumer, group: str, until: u64)
     if c.not_saved().is_empty() { return }
     // An old broker gets only the topic name, not its ID. If the topic was deleted and created again, this
     // removes the old offsets.
-    c.refresh(until)?
+    let _ = c.refresh(until)?
     let wanted = c.not_saved()
     if wanted.is_empty() { return }
     let i = c.coordinator_peer(group, until)?
@@ -1630,7 +1712,7 @@ fn Consumer.move_partitions(mut c: Consumer, until: u64)
     fails { Error }
 {
     if c.member.give_back() {
-        c.drop_positions()
+        c.drop_positions(.GivenBack)
         // Another consumer waits for the next heartbeat.
         if !c.cooperates() { return }
     }
@@ -1684,33 +1766,38 @@ priv fn Consumer.lost_place(mut c: Consumer, e: Error) -> bool {
     }
     // For always.
     if c.member.is_fenced { c.removed = .Some(e) }
-    c.drop_positions()
+    c.drop_positions(.Lost)
+    // No problem with a broker must hide that this consumer lost its place.
+    c.problem = .None
+    c.changes.lose()
     true
 }
 
 /// If a topic was deleted and created again, Kafka shares the new partitions with a heartbeat.
 priv fn Consumer.drop_old_topics(mut c: Consumer, m: Metadata) {
+    let replaced = c.replaced_topics(m)
+    if replaced.is_empty() { return }
     let old: Vec<[u8; 16]> = []
-    for p in c.positions {
-        if m.topics.find_index({ t => t.error_code == 0 && t.topic.name == p.topic.name && t.topic.id != p.topic.id }) is .Some(_) {
-            old.push(p.topic.id)
-        }
-    }
-    if old.is_empty() { return }
+    for p in c.positions { if replaced.contains(p.topic.name) { old.push(p.topic.id) } }
     c.member.owned.retain { p => !old.contains(p.topic_id) }
     c.member.assigned.retain { p => !old.contains(p.topic_id) }
     c.member.heartbeat_at = 0
     c.member.find_ids_at = 0
-    c.drop_positions()
+    c.drop_positions(.Lost)
 }
 
 /// Removes the positions of the partitions that the member does not own any more.
-fn Consumer.drop_positions(mut c: Consumer) {
+fn Consumer.drop_positions(mut c: Consumer, why: PartitionChangeKind) {
     let owned = c.member.owned.clone()
-    for p in c.positions { if !owned.contains(key_of(p)) && p.used { c.lost_progress = true } }
+    for p in c.positions {
+        if owned.contains(key_of(p)) { continue }
+        if p.used { c.lost_progress = true }
+        c.changes.remove(p.topic.name, p.partition, why)
+    }
     c.positions.retain { p => owned.contains(key_of(p)) }
     c.order = []
     for i in 0..c.positions.len() { c.order.push(i) }
-    // It can be about a partition that is gone. If not, `poll` finds it again.
-    c.problem = .None
+    if c.problem is .Some(e) && e.partition is .Some(p) && position_of(c.positions, p.topic, p.partition) is .None {
+        c.problem = .None
+    }
 }

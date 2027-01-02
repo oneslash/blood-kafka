@@ -311,6 +311,60 @@ but the old way has some differences:
   consumer also uses the old way while the group has consumers in the old way. If the group already has the new way, a
   consumer that is still in the old way gets `Broker(23)` one time, and then `poll` joins in the new way.
 
+### Keep something for each partition
+
+If your program keeps something for each partition, for example a count or a cache, it must know when its partitions
+change. `take_changes` returns what changed since the last call:
+
+```blood
+// How many records came from each partition since this consumer has it.
+let counts = Map.new<(str, i32), u64>()
+while true {
+    let records = consumer.poll()?
+    for change in consumer.take_changes() {
+        let key = (change.topic.clone(), change.partition)
+        match change.kind {
+            .Added => { let _ = counts.insert(key, 0) }
+            // Another consumer can have it now.
+            .GivenBack | .Lost => { let _ = counts.remove(key) }
+        }
+    }
+    for p in records {
+        let key = (p.topic.clone(), p.partition)
+        let count = (counts.lookup(key) ?? 0) + p.records.len()
+        let _ = counts.insert(key, count)
+    }
+    consumer.commit()?
+}
+```
+
+- Call it after each `poll`, and before you use the records. The first call returns the partitions from `open`.
+- If `poll`, `commit` or `keep_alive` fails, the changes are not lost: the next `take_changes` returns them. `commit`,
+  `seek_all` and `Producer.commit_with_offsets` can also change the partitions if they do not fail.
+- `GivenBack` means that the consumer gave the partition back in time, as far as it knows. `Lost` means that another
+  consumer can already have read it before, for example after a long time without `poll`. Then other consumers usually get
+  the records since the last `commit` again.
+- If somebody deleted a topic and created it again, its partitions are gone too, and then they can come back. Most of the
+  time, this is `Lost`. But it can also be `GivenBack`, if the group gives the partitions back at the same time.
+- In the old way, without `CooperativeSticky`, each change of the group gives back all partitions. The ones that come
+  back are two times in the list: first `GivenBack`, then `Added`. Begin again with them, because another consumer can have
+  had them in the meantime.
+
+Be careful if you save such a state outside of your program, for example in a database, so that the next owner of the
+partition can go on with it:
+
+- Save the state and the next offset together in one atomic write, before each `commit`. When you see `GivenBack` or
+  `Lost`, it is too late, because another consumer can already work with the partition.
+- For `Added`, load both, and do not use records before the saved offset. After a crash or a failed `commit`, they come
+  again, and would count two times.
+- A consumer that lost its place can be slow, and save an old state over a newer one. A version in the database stops
+  this. For `Added`, increase the version in the same step that loads the state. Then write only if the version is still
+  yours. If it is not, another consumer has the partition: forget the state, and do not work with this partition before
+  the next `Added`.
+- It is not enough to compare the offsets, because they can go back after `seek` or `LostRecords`. And if somebody deletes
+  a topic and creates it again, they start again at 0. Then delete the saved states of this topic too.
+- If the results go to Kafka, a transaction does all this for you, see "Read, process and write exactly once".
+
 ### Read on while the group changes
 
 In the old way, the consumers can keep their partitions while the group changes (`CooperativeStickyAssignor` in Java,

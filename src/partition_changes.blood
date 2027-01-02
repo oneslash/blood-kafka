@@ -1,0 +1,56 @@
+/// Which partitions a `Consumer` got, gave back or lost.
+namespace kafka
+
+@derive(Copy, Eq, Show)
+pub enum PartitionChangeKind {
+    /// The consumer reads this partition now.
+    Added,
+    /// The consumer gave this partition back, because the group wanted it, or because all consumers must do this when the
+    /// group changes. As far as the consumer knows, nobody else read it before that. But now another consumer can have it.
+    GivenBack,
+    /// Another consumer can already have read this partition before this one stopped, for example because this one was
+    /// silent for too long. Or somebody deleted the topic and created it again.
+    Lost,
+}
+
+/// See `Consumer.take_changes`.
+@derive(Eq, Show)
+pub struct PartitionChange {
+    pub topic: str,
+    pub partition: i32,
+    pub kind: PartitionChangeKind,
+}
+
+/// The changes that the program did not see yet, by topic and partition. They do not grow without an end if the program
+/// never takes them.
+struct Changes {
+    /// `GivenBack` or `Lost`. Only partitions that the program knows.
+    gone: std.BTreeMap<(str, i32), PartitionChangeKind>,
+    /// After `gone`.
+    added: std.BTreeSet<(str, i32)>,
+}
+
+fn Changes.new() -> Changes { Changes { gone: std.BTreeMap.new(), added: std.BTreeSet.new() } }
+
+fn Changes.add(mut c: Changes, topic: str, partition: i32) { let _ = c.added.insert((topic.clone(), partition)) }
+
+fn Changes.remove(mut c: Changes, topic: str, partition: i32, kind: PartitionChangeKind) {
+    let key = (topic.clone(), partition)
+    // The program does not know that the partition was there, or that it was there again.
+    if c.added.remove(key) && (kind != .Lost || !c.gone.contains(key)) { return }
+    c.gone.insert(key, kind)
+}
+
+/// The consumer lost its place in the group. It can have been so before it gave the partitions back.
+fn Changes.lose(mut c: Changes) { for key in c.gone.keys_cloned() { c.gone.insert(key.clone(), .Lost) } }
+
+fn Changes.take(mut c: Changes) -> Vec<PartitionChange> {
+    let all: Vec<PartitionChange> = []
+    while c.gone.pop_first() is .Some((key, kind)) {
+        all.push(PartitionChange { topic: key.0.clone(), partition: key.1, kind })
+    }
+    while c.added.pop_first() is .Some(key) {
+        all.push(PartitionChange { topic: key.0.clone(), partition: key.1, kind: .Added })
+    }
+    all
+}
